@@ -159,6 +159,29 @@ int main()
         CHECK(page.fallback_reasons.size() == 1);
     }
 
+    // P4 预算：捕获阶段达到图元上限后停止追加并标记 budget_exceeded。
+    {
+        model::PageIR page;
+        page.op_limit = 2;
+        for (int i = 0; i < 4; ++i) {
+            model::PathOp p;
+            p.fill = true;
+            p.cmds.push_back(model::PathCmd{'M', 2, {0.0, 0.0, 0, 0, 0, 0}});
+            p.cmds.push_back(model::PathCmd{'L', 2, {1.0 + i, 0.0, 0, 0, 0, 0}});
+            p.cmds.push_back(model::PathCmd{'L', 2, {1.0 + i, 1.0, 0, 0, 0, 0}});
+            p.bbox[0] = 0.0;
+            p.bbox[1] = 0.0;
+            p.bbox[2] = 1.0 + i;
+            p.bbox[3] = 1.0;
+            page.push_path(std::move(p));
+        }
+        CHECK(page.budget_exceeded);
+        CHECK(page.operation_count() == 2);
+        CHECK(page.counts.paths == 2);
+        std::string error;
+        CHECK(ofd::preflight_page(page, error));
+    }
+
     // 报告 JSON 契约关键字段与字符串转义。
     {
         model::Report report;

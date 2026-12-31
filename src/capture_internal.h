@@ -11,6 +11,6 @@
 namespace ofdium::engine::detail {
 
 bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::string& error,
-                       ofdium::ofdium_font_policy font_policy);
+                       ofdium::ofdium_font_policy font_policy, uint32_t max_ops_per_page);
 
 }  // namespace ofdium::engine::detail

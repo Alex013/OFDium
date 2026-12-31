@@ -502,10 +502,11 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
 
         PageIR captured;
         engine::EngineError cap_err;
-        if (!doc->capture_page(static_cast<int>(source_idx), captured, cap_err, options.font_policy)) {
+        if (!doc->capture_page(static_cast<int>(source_idx), captured, cap_err, options.font_policy,
+                               options.max_ops_per_page)) {
             throw Fatal{cap_err.code, cap_err.message};
         }
-        if (captured.operation_count() > options.max_ops_per_page) {
+        if (captured.budget_exceeded || captured.operation_count() > options.max_ops_per_page) {
             captured.add_fallback(reason::kPageBudgetExceeded);
         }
         if (captured.fallback_reasons.empty()) {

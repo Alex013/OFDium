@@ -35,7 +35,8 @@ public:
 
     // 捕获页面绘制事件为 IR；不处理 planner 回退。font_policy 决定字体嵌入/替换/轮廓化。
     bool capture_page(int page_index, model::PageIR& out, EngineError& error,
-                      ofdium::ofdium_font_policy font_policy = OFDIUM_FONT_POLICY_AUTO) const;
+                      ofdium::ofdium_font_policy font_policy = OFDIUM_FONT_POLICY_AUTO,
+                      uint32_t max_ops_per_page = 0) const;
 
     // 整页渲染为 PNG/JPEG 字节。
     bool render_page(int page_index, int dpi, ofdium_raster_format format, int jpeg_quality, model::RenderedImage& out,

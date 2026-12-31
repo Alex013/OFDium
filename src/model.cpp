@@ -34,8 +34,18 @@ void PageIR::add_font_usage(std::string name, std::string strategy)
     font_usages.push_back(FontUsage{std::move(name), std::move(strategy)});
 }
 
+bool PageIR::can_push_op()
+{
+    if (op_limit > 0 && z_order.size() >= static_cast<size_t>(op_limit)) {
+        budget_exceeded = true;
+        return false;
+    }
+    return true;
+}
+
 void PageIR::push_path(PathOp&& op)
 {
+    if (!can_push_op()) return;
     const uint32_t index = static_cast<uint32_t>(paths.size());
     paths.push_back(std::move(op));
     z_order.push_back(OpRef{OpKind::Path, index});
@@ -46,6 +56,7 @@ void PageIR::push_path(PathOp&& op)
 
 void PageIR::push_text(TextOp&& op)
 {
+    if (!can_push_op()) return;
     const uint32_t index = static_cast<uint32_t>(texts.size());
     texts.push_back(std::move(op));
     z_order.push_back(OpRef{OpKind::Text, index});
@@ -56,6 +67,7 @@ void PageIR::push_text(TextOp&& op)
 
 void PageIR::push_image(ImageOp&& op)
 {
+    if (!can_push_op()) return;
     const uint32_t index = static_cast<uint32_t>(images.size());
     images.push_back(std::move(op));
     z_order.push_back(OpRef{OpKind::Image, index});
@@ -64,6 +76,7 @@ void PageIR::push_image(ImageOp&& op)
 
 void PageIR::push_shading(ShadingOp&& op)
 {
+    if (!can_push_op()) return;
     const uint32_t index = static_cast<uint32_t>(shadings.size());
     shadings.push_back(std::move(op));
     z_order.push_back(OpRef{OpKind::Shading, index});

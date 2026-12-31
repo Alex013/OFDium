@@ -201,7 +201,10 @@ struct PageIR {
     std::vector<PageWarning> warnings;
     std::vector<FontUsage> font_usages;  // 按首次使用顺序去重；供报告与字体策略统计
     bool scan_page = false;
+    uint32_t op_limit = 0;          // >0 时捕获阶段达到图元上限后停止追加（提前控内存/耗时）
+    bool budget_exceeded = false;   // 捕获阶段已触发图元上限
 
+    bool can_push_op();
     void add_fallback(std::string_view reason);
     void add_warning(std::string_view code, std::string message);
     void add_font_usage(std::string name, std::string strategy);

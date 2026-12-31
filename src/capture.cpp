@@ -476,6 +476,7 @@ void record_path(fz_context* ctx, CaptureDevice* dev, const fz_path* path, bool 
                  const float* color, float alpha)
 {
     PageIR& page = *dev->page;
+    if (page.budget_exceeded) return;
     if (!active_soft_masks(dev).empty()) {
         page.add_fallback(reason::kImageClip);
     }
@@ -810,6 +811,7 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
                  const float* color, float alpha, bool stroke, const fz_stroke_state* stroke_state)
 {
     PageIR& page = *dev->page;
+    if (page.budget_exceeded) return;
     if (!active_soft_masks(dev).empty()) {
         page.add_fallback(reason::kImageClip);
     }
@@ -1050,6 +1052,7 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
 void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix ctm, float alpha)
 {
     PageIR& page = *dev->page;
+    if (page.budget_exceeded) return;
     ImageOp item;
     item.alpha = alpha;
     item.clip_set = dev->current_clip_set;
@@ -1382,6 +1385,7 @@ void cb_ignore_text(fz_context* ctx, fz_device* dev_, const fz_text*, fz_matrix)
 void cb_fill_shade(fz_context* ctx, fz_device* dev_, fz_shade* shade, fz_matrix ctm, float alpha, fz_color_params)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
+    if (dev->page->budget_exceeded) return;
     dev->page->counts.shadings++;
     if (shade == nullptr || (shade->type != FZ_LINEAR && shade->type != FZ_RADIAL)) {
         dev->page->add_fallback(reason::kMeshShading);
@@ -2045,9 +2049,10 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
 }  // namespace
 
 bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::string& error,
-                       ofdium_font_policy font_policy)
+                       ofdium_font_policy font_policy, uint32_t max_ops_per_page)
 {
     out = model::PageIR{};
+    out.op_limit = max_ops_per_page;
     const fz_rect bound = fz_bound_page(ctx, page);
     out.box_pt[0] = bound.x0;
     out.box_pt[1] = bound.y0;
