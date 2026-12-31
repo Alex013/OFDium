@@ -25,6 +25,7 @@
 | D-17 | 默认字体策略：源 PDF 有嵌入字体则嵌入，没有则写逻辑字体引用系统字体（不嵌入，依赖阅读环境） |
 | D-07 | 验收阈值后置，基线驱动；转换器必须输出可机读降级报告 |
 | D-08 | DLL 使用纯 C ABI、UTF-8 字符串、`struct_size` 可扩展结构体 |
+| D-20 | 规范依据为 GB/T 33190-2016 原文与附录 A XSD；两者冲突时以 XSD 为准，歧义字段显式写出取值 |
 | D-13 | 主参考渲染器选用 OFDRW，用于 CI 自动逐页像素比对 |
 | D-15 | 本期目标平台仅 Windows x64 |
 | D-16 | MuPDF 版本固定为 1.28.7 |
@@ -35,7 +36,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-19） |
+| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-20） |
 | [docs/01-requirements-and-scope.md](docs/01-requirements-and-scope.md) | 背景、目标、范围、非目标、关键需求与验收原则 |
 | [docs/02-architecture.md](docs/02-architecture.md) | 总体架构、模块划分、IR、转换流程、错误模型、目录规划 |
 | [docs/03-mupdf-integration.md](docs/03-mupdf-integration.md) | MuPDF 设备捕获、字体/图像/渐变获取、回退渲染、P0 验证清单 |
@@ -49,6 +50,7 @@
 ```
 Pdf2Ofd/
 ├─ docs/                    设计文档
+├─ references/              本地规范原文与提取文本（不入库，仅 README 入库）
 ├─ include/pdf2ofd/         公开 C ABI 头文件（pdf2ofd.h）
 ├─ src/                     实现（abi / pipeline / engine / model / planner / ofd / report）
 ├─ tests/                   单元测试、集成测试、小型固定样本
@@ -58,7 +60,7 @@ Pdf2Ofd/
 └─ vcpkg.json               小型宽松许可依赖的清单（P1 阶段确定）
 ```
 
-MuPDF 商业 SDK 不纳入版本库，由本机路径或外部包提供（P1 阶段确定具体接入方式）。
+MuPDF 商业 SDK 不纳入版本库，由本机路径或外部包提供（P1 阶段确定具体接入方式）。GB/T 33190-2016 标准原文由用户提供，已保存到本地 `references/`（不入库，说明见 `references/README.md`）。
 
 ## 当前步骤
 

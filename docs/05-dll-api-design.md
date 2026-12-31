@@ -309,7 +309,7 @@ PDF2OFD_API void pdf2ofd_free_buffer(void* buffer); /* 只能释放 convert_memo
   │   for each page:                        │
   │ <──── on_progress { CONVERTING, i } ────│ 捕获 -> 规划 -> 写出（或回退渲染）
   │ <──── on_progress { CONVERTING, i+1 } ──│ （或结束回调）
-  │ <──── on_progress { FINALIZING } ───────│ 收尾写 DocumentRes/Document/OFD.xml，提交
+  │ <──── on_progress { FINALIZING } ───────│ 收尾写 PublicRes/DocumentRes/Document/OFD.xml，提交
   │ <──── on_progress { WRITING_REPORT } ───│ 写报告
   │ <──── 返回值 + error_message ────────────│
   │  convert_memory: pdf2ofd_free_buffer     │

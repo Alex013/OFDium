@@ -24,6 +24,10 @@
 /corpus/
 /local/
 
+# 本地规范原文与提取文本（仅保留说明文件）
+/references/*
+!/references/README.md
+
 # 临时文件
 *.tmp
 *.log

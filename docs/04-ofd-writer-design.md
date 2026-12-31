@@ -2,7 +2,7 @@
 
 ## 1. 规范依据与目标
 
-- 依据：GB/T 33190-2016《电子文件存储与交换格式 版式文档》及其附录 A 的 XML Schema。
+- 依据：GB/T 33190-2016《电子文件存储与交换格式 版式文档》及其附录 A 的 XML Schema。规范原文（用户提供）保存在本地 `references/GBT-33190-2016.pdf`（不入库），检索用提取文本为 `references/GBT-33190-2016.txt`。
 - 命名空间：`http://www.ofdspec.org/2016`，统一使用 `ofd:` 前缀并在各 XML 根节点声明。
 - 输出声明：`<ofd:OFD DocType="OFD" Version="1.0" ...>`，不写签名、加密、附件、自定义标引、扩展。
 - 输入：`model` 模块的 `PageIR`（页面毫米绝对坐标）与资源表；本模块不接触 MuPDF。
@@ -16,8 +16,9 @@
 <output>.ofd (ZIP)
 ├─ OFD.xml                          包入口：DocInfo + DocRoot
 └─ Doc_0/
-   ├─ Document.xml                  文档根：CommonData（MaxUnitID/PageArea/DocumentRes）+ Pages
-   ├─ DocumentRes.xml               文档资源索引：Fonts、MultiMedias 等
+   ├─ Document.xml                  文档根：CommonData（MaxUnitID/PageArea/PublicRes/DocumentRes）+ Pages
+   ├─ PublicRes.xml                 公共资源：Fonts（嵌入/逻辑字体）、ColorSpaces
+   ├─ DocumentRes.xml               文档资源：MultiMedias（图片）、DrawParams
    ├─ Pages/
    │  ├─ Page_0/Content.xml         第 1 页内容
    │  └─ ...
@@ -30,14 +31,16 @@
 | 文件 | 内容要点 |
 |---|---|
 | `OFD.xml` | `OFD` 根（`DocType="OFD"`、`Version="1.0"`）→ `DocBody` → `DocInfo`（`DocID` 等元数据）与 `DocRoot`（`Doc_0/Document.xml`） |
-| `Document.xml` | `CommonData`：`MaxUnitID`、`PageArea/PhysicalBox`（文档默认页面尺寸）、`DocumentRes`（`DocumentRes.xml`）；`Pages`：按输出顺序的 `Page`（`ID`、`BaseLoc="Pages/Page_N/Content.xml"`） |
-| `DocumentRes.xml` | 文档级资源：`Fonts/Font`（含 `FontFile`）、`MultiMedias/MultiMedia`（图片），必要时含 `ColorSpaces`、`DrawParams` |
+| `Document.xml` | `CommonData`：`MaxUnitID`、`PageArea/PhysicalBox`（文档默认页面尺寸）、`PublicRes`（`PublicRes.xml`）、`DocumentRes`（`DocumentRes.xml`）；`Pages`：按输出顺序的 `Page`（`ID`、`BaseLoc="Pages/Page_N/Content.xml"`） |
+| `PublicRes.xml` | 公共资源：`Fonts/Font`（嵌入字体带 `FontFile`；逻辑字体不带 `FontFile`）、颜色空间 `ColorSpaces`（按需） |
+| `DocumentRes.xml` | 文档资源：`MultiMedias/MultiMedia`（`Type="Image"`、`Format`、`MediaFile`）、`DrawParams`（按需） |
 | `Pages/Page_N/Content.xml` | `Page` → `Area/PhysicalBox`（本页尺寸，支持不同页面尺寸）→ `Content` → `Layer`（`Type="Body"`）→ 各图元对象，顺序即 z 序 |
 | `Res/*` | 字体与图片二进制资源 |
 
 约定：
 
-- 资源全部放在**文档级** `DocumentRes.xml`，不使用 `PublicRes.xml` 与页级 `PageRes.xml`（减少文件与跨页资源重复；若未来超多页场景出现文档级资源索引膨胀，再引入页级资源，不影响图元结构）。
+- 按标准表 6 的建议分文件：**字体与颜色空间放公共资源 `PublicRes.xml`**（“字型和颜色空间等宜在公共资源文件中描述”），**图片（多媒体）与绘制参数放 `DocumentRes.xml`**（“绘制参数、多媒体和矢量图像等宜在文档资源文件中描述”）；不使用页级 `PageRes.xml`。资源 ID 仍由文档级统一分配器分配（同一文档内唯一）。
+- 原理由“全部放 DocumentRes 减少文件”不再采用：标准推荐的分法更利于阅读器与后续资源复用；资源池仍只有一个，只按资源类别输出到对应文件。
 - 不生成 TemplatePage：所有可见内容直接写入页面 Body 图层。
 - 包内文件名固定、由库生成，只使用字母、数字、下划线、点、正斜杠，禁止路径穿越；资源扩展名与实际编码一致。
 - 不写 ZIP 额外字段与目录项；条目顺序固定（见第 9 节）。
@@ -55,19 +58,19 @@
 
 | 资源 | 去重键 | 资源 ID 登记位置 | 说明 |
 |---|---|---|---|
-| 字体 | 嵌入字体：最终字体字节哈希 + 字体名；逻辑字体：规范化后的字体名/族名/标志组合 | `DocumentRes.xml` 的 `Fonts/Font` | 同一嵌入字体或同一逻辑字体定义在多页只登记一次；替换字体按“源字体 → 目标字体”映射复用 |
+| 字体 | 嵌入字体：最终字体字节哈希 + 字体名；逻辑字体：规范化后的字体名/族名/标志组合 | `PublicRes.xml` 的 `Fonts/Font` | 同一嵌入字体或同一逻辑字体定义在多页只登记一次；替换字体按“源字体 → 目标字体”映射复用 |
 | 图片 | 最终输出字节哈希 + 编码格式 | `DocumentRes.xml` 的 `MultiMedias/MultiMedia` | JPEG 直通与 PNG 重编码结果字节不同，不混用 |
-| DrawParam（如使用） | 规范化后的属性组合 | `DrawParams` | 可选优化，P2 视体积决定 |
-| 颜色空间 | 色彩空间类型 + 参数 | `ColorSpaces` | CMYK/ICC 等按需登记 |
+| DrawParam（如使用） | 规范化后的属性组合 | `DocumentRes.xml` 的 `DrawParams` | 可选优化，P2 视体积决定 |
+| 颜色空间 | 色彩空间类型 + 参数 | `PublicRes.xml` 的 `ColorSpaces` | CMYK/ICC 等按需登记 |
 
-- 资源登记必须发生在引用它的 `Content.xml` 写出之前（或至少保证收尾的 `DocumentRes.xml` 包含全部被引用资源）。
+- 资源登记必须发生在引用它的 `Content.xml` 写出之前（或至少保证收尾的 `PublicRes.xml` / `DocumentRes.xml` 包含全部被引用资源）。
 - 资源池支持**检查点回滚**：AUTO 模式下某页矢量写出失败转回退时，恢复到该页开始前的资源池大小与 ID 计数状态（或允许保留无害的未引用资源并统一重编号，二选一在实现时固定，优先回滚以保持确定性）。
-- 强制不变量：`DocumentRes.xml` 中不出现未被任何页面引用的资源；被引用的资源必须存在且可读。
+- 强制不变量：`PublicRes.xml` 与 `DocumentRes.xml` 中不出现未被任何页面引用的资源；被引用的资源必须存在且可读。
 
 ### 3.3 元数据（DocInfo）
 
 - 字段映射：PDF 元数据（标题、作者、主题、关键词、创建器、创建/修改时间等）在 P5 映射到 `DocInfo` 对应字段；缺失时不写空元素。
-- `DocID`：由输入内容与选项确定性派生（如内容哈希的规范化十六进制），同一输入重复转换得到相同值（D-10）；若调用方未来需要随机 ID，再加选项。
+- `DocID`：标准中为可选字段（“采用 UUID 算法生成的由 32 个字符组成的文件标识”）。若写入，使用 32 位十六进制 UUID 字符串，默认采用基于输入内容与选项的确定性 UUID 派生（保证可复现，D-10）；省略该字段同样合规；若未来需要随机或调用方指定 ID，再加选项。
 - 默认不写“当前时间”；需要时间字段时仅使用源文档元数据中的时间，或未来显式选项开启。
 
 ## 4. 坐标与页面
@@ -76,7 +79,7 @@
 - 每页 `Area/PhysicalBox` 写 `0 0 W H`（W/H 为毫米，保留足够小数位，如 3–4 位；不写科学计数法）。文档级 `CommonData/PageArea/PhysicalBox` 取第一页尺寸（当选中页面尺寸不一时，每页以自己的 `Area/PhysicalBox` 为准，P0 需验证阅读器对逐页尺寸覆盖的支持）。
 - 数值格式化统一：小数点为 `.`、无千分位、固定精度、去除 `-0`；所有几何值做有限性检查（NaN/Inf 视为内部错误）。
 - **几何策略**：
-  - 路径、图片、渐变、裁剪区域：在 IR 中已是页面绝对毫米坐标，writer 以“烘焙后的页面坐标”写入（不依赖 CTM，降低 OFD CTM 语义叠加出错的风险）；`Boundary` = 几何外接矩形（`x y w h`，mm）。
+  - 路径、图片、渐变、裁剪区域：在 IR 中已是页面绝对毫米坐标，writer 以“烘焙后的页面坐标”写入（不依赖 CTM，降低 OFD CTM 语义叠加出错的风险）；`Boundary` = 几何外接矩形（`x y w h`，mm），位于当前坐标系（页面坐标）。**注意：规范表 34 规定图元绘制超出 `Boundary` 的部分会被裁剪**，因此 `Boundary` 必须覆盖完整可见范围：描边对象要计入线宽、端点与斜接的外扩，不能只取路径几何外接框。
   - 文字：字形原点为页面绝对坐标；writer 以文本对象的局部坐标（相对 `Boundary` 左上角）写 `TextCode X/Y` 与逐字 `DeltaX/DeltaY`；当基线相对页面有旋转/倾斜时，用 `TextObject` 的 `CTM` 表达旋转，未旋转时省略 CTM。
   - 图片：`Boundary` 为放置区域（页面坐标、轴对齐时）；若原始放置带旋转/翻转，则用 `Boundary`（图像固有宽高，单位换算为 mm）+ `CTM` 表达，或统一写成轴对齐外接框 + `CTM`。具体形式在 P0 用“旋转图片/镜像图片”样本对照参考渲染器验证后固定。
 
@@ -84,17 +87,16 @@
 
 ### 5.1 路径（PathObject）
 
-- 路径命令：IR 的 `M/L/B/C` 直接映射为 `AbbreviatedData` 的 `M/L/B/C`；若出现二次曲线 `Q` 按规范写 `Q`；圆弧由捕获阶段转成三次贝塞尔或使用 `A`（P0 决定，优先转 `B` 降低阅读器兼容风险）。命令数值使用页面毫米坐标。
-- 样式属性：填充/描边开关、填充颜色与 Alpha、描边颜色与 Alpha、线宽（按 CTM 缩放后的页面毫米值）、线帽、连接、斜接限制、虚线数组与相位；可通过图元属性或 `DrawParam` 表达，P1 先直接写在图元属性上，属性名以 XSD 为准。
-- 填充规则（非零/奇偶）：映射为 OFD 对应属性；若 OFD 无法表达则对路径做几何处理或回退整页。
-- `Boundary` 必填，取路径几何外接框；对纯描边对象是否把线宽计入 Boundary，以规范与参考渲染器实测为准（列入 P0）。
+- 路径命令：标准表 36 定义 `S`（子路径起点）、`M`、`L`、`Q`（二次贝塞尔）、`B`（三次贝塞尔）、`A`（圆弧）、`C`（闭合）。IR 的 `M/L/B/C/Q` 直接映射；PDF 的圆弧/曲线在捕获阶段可转为三次贝塞尔 `B`（优先，兼容性风险低），或按规范写 `A`（P0 决定）。命令数值使用页面毫米坐标。
+- 样式属性：`Stroke`（默认 `true`）、`Fill`（默认 `false`）、`FillColor`（默认透明色）、`StrokeColor`（默认黑色）、`Rule`、线宽 `LineWidth`（默认 0.353，按 CTM 缩放后的页面毫米值）、`Cap`（`Butt`/`Round`/`Square`，默认 `Butt`）、`Join`（`Miter`/`Round`/`Bevel`，默认 `Miter`）、`MiterLimit`（默认 4.234）、`DashPattern`、`DashOffset`；可通过图元属性或 `DrawParam` 表达，P1 先直接写在图元属性上，注意显式写出与默认值不同的项（例如只填充不描边时必须写 `Stroke="false"`）。
+- 填充规则：使用 `Rule` 属性，取值为 `NonZero`（非零绕数，默认）或 `Even-Odd`（奇偶）；直接由 PDF 的 even-odd 标志映射，无需几何重算。
+- `Boundary` 必填且会裁剪超出部分，取值规则见第 4 节（描边对象必须计入线宽/端点/斜接的外扩）。
 
 ### 5.2 裁剪（Clips）
 
-- 捕获阶段已把裁剪栈快照为每个图元的 `clips[]`。若只有一个普通路径裁剪：映射为一个 Clip（Area 为路径或区域），坐标按页面毫米。
-- 多个裁剪取交集：按规范 `Clips` 语义把每个裁剪表达为 `Clip`，并利用规范允许的“Clip 内多个 Area 取并集”处理“裁剪是裁剪区并集”的情况。
-- 以下情况 v1 直接回退整页：描边裁剪（需把描边转为填充区域）、文字裁剪、图片裁剪、裁剪路径本身含曲线退化或过于复杂。原因码：`STROKE_CLIP`、`TEXT_CLIP`、`IMAGE_CLIP`、`COMPLEX_CLIP`。
-- 裁剪是否随图元 CTM 变换的语义陷阱（`TransFlag` 等）必须在 P0 验证并写成固定规则 + 单测。
+- 标准语义（第 8.4 节、表 33、表 34、附录 A 的 `CT_Clip`）：`Clips` 是图元的子元素；多个 `Clip` 取**交集**；每个 `Clip` 由若干 `Area` 组成，`Area` 可以是 `Path` 或 `Text`，同一 `Clip` 内各 `Area` 取**并集**；**裁剪区数据采用对象空间坐标系，相对于被修饰图元的外接矩形**；`Area` 可带 `DrawParam`（线宽、连接、端点样式会影响裁剪结果）与 `CTM`。
+- 捕获阶段已把裁剪栈快照为每个图元的 `clips[]`。写出时把 IR 的绝对毫米裁剪区域换算到对应图元的对象空间（相对 `Boundary`），按“Clip 交集 / Area 并集”组织，并正确处理 `Clip`/`Area` 的 CTM 语义；该换算在 P0 用参考渲染器验证并写成单测。
+- 以下情况 v1 直接回退整页：描边裁剪（需把描边转为填充区域，且 `Area` 的 `DrawParam` 线宽等会影响裁剪结果）、文字裁剪（标准支持 `Area/Text`，但实现复杂，后续按样本决定）、图片裁剪、裁剪路径退化或过于复杂。原因码：`STROKE_CLIP`、`TEXT_CLIP`、`IMAGE_CLIP`、`COMPLEX_CLIP`。
 
 ### 5.3 文字（TextObject / TextCode）
 
@@ -105,19 +107,20 @@
   - `DeltaX`：相邻字形原点在 X 方向的前进量序列；`DeltaY` 用于竖排或基线变化；
   - 支持规范的 `g N v` 重复压缩（可选优化，先正确后压缩；压缩器需单测）；
   - 多个 `TextCode` 用于同一对象内换行/不连续位置（按需）。
-- 文本转义：按规范对空格及特殊字符进行转义，禁止输出非法 XML 控制字符；文本内容统一 UTF-8（IR 内部为 Unicode 码点）。
+- 文本转义（规范表 45）：不在 XML 编码字符范围内的字符采用 `\` 加四位十六进制数转义；文本中出现的空格也需要转义；当 `TextCode` 仅作占位符使用（配合 `CGTransform`/`Glyphs`）时一律使用 `¤`（U+00A4）占位；禁止输出非法 XML 控制字符；文本内容统一 UTF-8（IR 内部为 Unicode 码点）。
 - 方向：水平文字默认；竖排使用 `wmode` 与 `ReadDirection/CharDirection`、`DeltaY`；旋转文字用 `CTM`（旋转角来自捕获到的基线方向）。复杂竖排/双向文字样本列入 P0 验证；无法保证正确时走字体/轮廓回退并记录。
-- 字形与字符非一一对应（连字、组合字符）：使用 `CGTransform`/`Glyphs` 表达“多个字符对应同一字形”等关系（GB/T 33190-2016 第 11.4 节）；P0 用 `fi` 连字样本验证“显示、复制、检索”三者一致。
+- 字形与字符非一一对应（连字、组合字符）：使用 `CGTransform`（属性 `CodePosition` 必选、`CodeCount` 默认 1、`GlyphCount` 默认 1，子元素 `Glyphs` 给出字形索引序列）表达“多个字符对应同一字形”等关系（GB/T 33190-2016 第 11.4 节）；P0 用 `fi` 连字样本验证“显示、复制、检索”三者一致。
 
 ### 5.4 字体资源（Font）
 
-- `Font` 资源字段（以 XSD 为准）：`ID`、`FontName`（嵌入字体时**必须等于嵌入字体文件内部的实际字体名/PostScript 名**；逻辑字体时必须与阅读器识别用的字体名一致）、`FamilyName`、`FontFile`（相对本资源的路径，如 `Res/font_0.ttf`；**可选**：省略即不嵌入字体）等。
+- `Font` 资源字段（以 XSD 为准）：`ID`、`FontName`（嵌入字体时**必须等于嵌入字体文件内部的实际字体名/PostScript 名**；逻辑字体时必须与阅读器识别用的字体名一致）、`FamilyName`、`FontFile`（相对本资源的路径，如 `Res/font_0.ttf`；**可选**：省略即不嵌入字体，且嵌入字体应使用 OpenType 格式）等。
+- 表 44 还定义了 `Charset`（`unicode`/`prc`/`big5`/`symbol` 等，默认 `unicode`）、`Serif`、`Bold`、`Italic`、`FixedWidth` 等“用于匹配替代字型”的提示属性；逻辑字体（D-17）应尽量完整填写 `FamilyName` 与这些提示，以提高缺字体环境下的替代匹配质量。
 - **两种字体形态**：OFD 标准既支持嵌入字体（带 `FontFile`，文件自包含），也支持不嵌入的“逻辑字体”（只写字体名/族名，阅读器在本机查找字体，找不到则自行替换）。逻辑字体体积最小、在装有相同字体的环境中与源 PDF 表现一致，但跨机器/跨系统/跨阅读器的外观不可控。
 - 策略执行（由 `ofd` 的字体策略组件按 `font_policy` 决定，逐字体写入报告）：
 
 | 优先级 | 条件 | 处理 | 报告记录 |
 |---|---|---|---|
-| 1 | 源 PDF 有可复用的嵌入字体程序（TTF/OTF），且许可/标志允许嵌入 | 嵌入字体：直接复用或按 P3 能力子集化后嵌入；`FontName` 取字体文件内部名 | `strategy: "embedded"`，可选 `subset: true` |
+| 1 | 源 PDF 有可复用的嵌入字体程序（OpenType 格式，TTF/OTF），且许可/标志允许嵌入 | 嵌入字体：直接复用或按 P3 能力子集化后嵌入；`FontName` 取字体文件内部名 | `strategy: "embedded"`，可选 `subset: true` |
 | 2 | 源 PDF 未嵌入字体 | **系统字体引用（D-17，`AUTO` 默认）**：写逻辑字体资源（`FontName`/`FamilyName` 等，不写 `FontFile`），由阅读器匹配本机字体、缺失时自行替换；字形位置仍按源 PDF 逐字 `DeltaX` 保持 | `strategy: "system_reference"`，告警 `FONT_SYSTEM_REFERENCE`（依赖阅读环境） |
 | 3 | 嵌入字体存在但不可用/无法取得且无可靠字体名（如 Type3），或调用方显式选择 `PREFER_TEXT` 替换 | 替换字体：使用随库分发的开源字体并嵌入，需覆盖所需字符；字形位置仍按源 PDF 逐字 `DeltaX` 保持 | `strategy: "substituted"`，告警 `FONT_SUBSTITUTED` |
 | 4 | 不可嵌入且替换不可行，或调用方显式选择 `PREFER_VISUAL` 轮廓化 | 将本组文字字形轮廓化为 `PathOp`（视觉保持，文本层丢失） | `strategy: "outlined"`，告警 `FONT_OUTLINED` |
@@ -132,12 +135,13 @@
 
 ### 5.5 图片（ImageObject / MultiMedia）
 
-- 资源：`DocumentRes.xml` 的 `MultiMedias/MultiMedia` 登记 `ID` 与 `MediaFile`（如 `Res/image_0.png`）；`ImageObject` 通过 `ResourceID` 引用，`Boundary` 为放置区域，必要时附带 `CTM`。
+- 资源：`DocumentRes.xml` 的 `MultiMedias/MultiMedia` 登记 `ID`、`Type="Image"`、`Format`（如 `PNG`/`JPEG`）与 `MediaFile`（如 `Res/image_0.png`）；`ImageObject` 通过 `ResourceID` 引用（表 43 正文拼写为 `ResouceID`，附录 A 的 XSD 为 `ResourceID`，**以 XSD 为准**），`Boundary` 为放置区域，必要时附带 `CTM`。
 - 编码策略：
+  - 标准表 19 列出的图片格式为 BMP、JPEG、PNG、TIFF（不支持多页）、AVS；本设计只输出 PNG 与 JPEG（阅读器兼容性最好、工具链简单）；JBIG2/CCITT/JPX 等 PDF 内部编码由 MuPDF 解码后转 PNG；
   - JPEG 压缩流可直通且阅读器兼容：保留原始 JPEG 字节（不重编码）；
   - 其余情况解码为 pixmap 后输出 PNG（无损，支持 alpha）；照片类大图在 `fallback_format=JPEG` 且非回退页时是否重编码由选项/策略决定，默认对源图与扫描件优先无损；
-  - JBIG2/CCITT 扫描图或无损需求：解码后 PNG；文件体积可能显著增大，在报告中记录 `IMAGE_REENCODED`（信息级）与体积变化。
-- 掩码与透明：SMask 合并为 PNG alpha；`ImageMask` 用填充色 + alpha 合成 PNG（或等价表达）；无法处理时整页回退。
+  - 无损转 PNG 后文件体积可能显著增大，在报告中记录 `IMAGE_REENCODED`（信息级）与体积变化。
+- 掩码与透明：PDF 软蒙版（SMask）合并为 PNG alpha；OFD 的 `ImageMask` 是指向同尺寸二值图资源的 `ST_RefID`，本设计在解码阶段把 PDF 的 ImageMask/模板图合成进 PNG alpha（或输出二值图资源，P0 决定）；无法处理时整页回退。
 - 色彩：保留 Gray/RGB/CMYK（OFD 支持的颜色空间直接写）；ICC/Indexed/专色等转 RGB 并记录 `COLOR_CONVERTED`；CMYK JPEG 的 Adobe 反转需验证。
 - `Alpha` 显式写出；不写 `Border`（除非源 PDF 的图片边框在视觉上是内容的一部分，P2 评估）。
 
@@ -146,7 +150,7 @@
 - 颜色：IR 中为颜色空间类型 + 分量（0–1 或 0–255，实现时统一约定）+ Alpha。writer 输出为 OFD 对应的 Gray/RGB/CMYK 值；每个图元的效果属性（填充/描边/文字颜色）都附带颜色与透明度信息。
 - Alpha：
   - 图元层与颜色层都可能有透明度；IR 中分别记录，writer 按规范写到对应位置。
-  - **显式写出每个图元的 Alpha**（含 255），规避规范默认值与阅读器实际行为不一致的歧义；P0 在参考渲染器与商业阅读器上验证 alpha=255 与 alpha<255 的显示。
+  - **显式写出每个图元的 Alpha**（含 255）。核对标准原文发现：正文表 34 写“图元透明度默认值为 0（0 表示全透明）”，而附录 A XSD 写 `Alpha default="255"`，两者存在明确冲突；显式赋值可避免不同阅读器对缺省值的不同解释。颜色透明度 `CT_Color/Alpha` 在正文与 XSD 中一致（默认 255），仍显式写出。P0 在参考渲染器与商业阅读器上验证 255 与半透明的显示。
 - 颜色空间资源（如需要）：CMYK 或 ICC 转换时按 XSD 选择合适类型；无法保证一致时优先转换到 RGB 并记录。
 
 ### 5.7 渐变与图案
@@ -232,9 +236,9 @@
 - XML 1.0、UTF-8（无 BOM）；每个文件以 `<?xml version="1.0" encoding="UTF-8"?>` 开头；根节点声明 `xmlns:ofd="http://www.ofdspec.org/2016"`；元素均带 `ofd:` 前缀；不带命名空间的属性（规范要求）不加前缀。
 - 元素顺序严格遵循 XSD 的 `sequence`；可选元素缺省时不写空标签；数值、日期、布尔值按 XSD 类型格式化。
 - XML 特殊字符（`& < > " '`）按上下文转义；文本内容额外执行 OFD 的 TextCode 转义规则；非法控制字符在捕获阶段清理或触发回退。
-- ZIP：DEFLATE 压缩（已压缩的 JPEG 也可存储，按体积策略）；条目名 UTF-8、正斜杠、无前导斜杠、无重复；不写目录条目；先写资源与页面，最后写 `DocumentRes.xml`、`Document.xml`、`OFD.xml`（ZIP 中央目录顺序合理即可，内容顺序以固定为原则）。
-- 所有出包文件在集成测试中通过 XSD 校验；同时检查：无未引用资源、无重复 ID、每页 `BaseLoc` 可解析、所有相对路径大小写与条目一致。
-- 输出写入策略：页面 `Content.xml` 边生成边写入 ZIP；`DocumentRes.xml`、`Document.xml`、`OFD.xml` 在收尾阶段根据已登记的资源/页面写出。若失败或取消，临时输出整体丢弃（D-12）。
+- ZIP：DEFLATE 压缩（已压缩的 JPEG 也可存储，按体积策略）；条目名 UTF-8、正斜杠、无前导斜杠、无重复；不写目录条目；先写资源与页面，最后写 `PublicRes.xml`、`DocumentRes.xml`、`Document.xml`、`OFD.xml`（ZIP 中央目录顺序合理即可，内容顺序以固定为原则）。
+- 所有出包文件在集成测试中通过 XSD 校验（Schema 电子化自标准附录 A，放 `references/xsd/`，并与公开实现交叉核对）；同时检查：无未引用资源、无重复 ID、每页 `BaseLoc` 可解析、所有相对路径大小写与条目一致。
+- 输出写入策略：页面 `Content.xml` 边生成边写入 ZIP；`PublicRes.xml`、`DocumentRes.xml`、`Document.xml`、`OFD.xml` 在收尾阶段根据已登记的资源/页面写出。若失败或取消，临时输出整体丢弃（D-12）。
 
 ## 9. 确定性与可复现
 
