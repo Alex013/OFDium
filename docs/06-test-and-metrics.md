@@ -142,7 +142,7 @@ PDF 侧渲染：使用固定版本 MuPDF 的 draw device，按同一页面范围
 - 编译通过（Debug/Release，`/W4 /WX`）；
 - 单元测试、集成测试通过；
 - 所有生成的 OFD 通过 XSD 校验与结构一致性检查（XSD 电子化自标准附录 A，放 `references/xsd/`，并与公开实现交叉核对）；
-- 报告 JSON 符合 `pdf2ofd.report/1` 契约（含失败/取消场景）；
+- 报告 JSON 符合 `ofdium.report/1` 契约（含失败/取消场景）；
 - 确定性测试：同输入同选项两次运行 OFD 字节一致；
 - 取消/失败路径无残留临时文件与半成品。
 
@@ -175,7 +175,7 @@ PDF 侧渲染：使用固定版本 MuPDF 的 draw device，按同一页面范围
 
 ## 11. 工具规划（开发期，不进入 DLL）
 
-- `tools/cli`：`pdf2ofd` 调试命令行（调用 DLL 或内部库），支持全部选项、报告输出、`VECTOR_ONLY` 诊断。
+- `tools/cli`：`ofdium-cli` 调试命令行（调用 DLL 或内部库），支持全部选项、报告输出、`VECTOR_ONLY` 诊断。
 - `tools/metrics`：编排脚本/小程序（语言在 P1 选择，Python 或 C++ 均可），职责：
   1. 读取语料清单，批量调用转换器，收集报告 JSON；
   2. 用 MuPDF 渲染 PDF、用参考渲染器渲染 OFD（同 DPI）；

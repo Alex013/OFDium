@@ -22,7 +22,7 @@
 
 ### P1 工程骨架与首份基线（约 5–6 人周）
 
-- CMake/Presets/依赖接入（MuPDF、ZIP、JSON、测试框架）；动态库 `pdf2ofd` 与公开头文件；
+- CMake/Presets/依赖接入（MuPDF、ZIP、JSON、测试框架）；动态库 `OFDium` 与公开头文件；
 - C ABI（选项、回调、错误、文件/内存接口、原子输出）；pipeline 状态机；
 - IR、planner、OFD writer 基础版：XML/ZIP/ID/资源池；页面几何与多尺寸页；`RASTER` 模式、扫描件直通页、整页回退；
 - 降级报告 v1；XSD 校验接入测试；调试 CLI；

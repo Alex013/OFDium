@@ -13,7 +13,7 @@
 
 ```
                  调用方（业务系统）
-                       │  C ABI（pdf2ofd.h）
+                       │  C ABI（ofdium.h）
                        ▼
               ┌──────────────────┐
               │      abi         │  参数校验、错误映射、回调转发、内存分配
@@ -48,9 +48,9 @@
 
 ## 3. 转换流程
 
-一次 `pdf2ofd_convert_*` 调用按以下阶段顺序执行（对应进度回调的 `stage`）：
+一次 `ofdium_convert_*` 调用按以下阶段顺序执行（对应进度回调的 `stage`）：
 
-1. **参数与初始化**：校验选项与路径；创建本次调用专属的 `fz_context`（不共享）；准备临时工作目录（默认系统临时目录，可用选项指定）。
+1. **参数与初始化**：校验选项与路径；创建本次调用专属的 `fz_context`（不共享）。文件输出在目标同目录准备临时文件，内存输出在内存构建 ZIP（详见 05 文档 3.9 节）。
 2. **打开（OPENING）**：打开 PDF（文件或内存流），提供口令；失败映射为对应状态码（需要口令/口令错误/无法打开）。
 3. **分析（ANALYZING）**：读取页数、页面边界与旋转、加密状态、元数据；计算选中页范围与输出页映射（`Page_0 … Page_N`）；读取书签/链接（P5 起使用）。
 4. **逐页处理（CONVERTING）**：对每个选中页：
@@ -65,7 +65,7 @@
 **页面级失败处理**：
 
 - `AUTO` 模式下，矢量捕获/规划/写出阶段的“可恢复问题”（见 04 文档回退规则）先转成特性标记；若写出阶段出现未预期的格式错误，且该页尚未提交，可以回滚到页前的资源池检查点并改为整页回退重试一次；仍失败则整次转换失败。
-- `VECTOR_ONLY` 模式下，任何会触发回退的特性都直接返回 `PDF2OFD_ERR_UNSUPPORTED_FEATURE`，错误信息包含页号与原因码。
+- `VECTOR_ONLY` 模式下，任何会触发回退的特性都直接返回 `OFDIUM_ERR_UNSUPPORTED_FEATURE`，错误信息包含页号与原因码。
 - `RASTER` 模式下，跳过捕获，逐页直接渲染为整页图片。
 
 ## 4. IR 设计
@@ -138,13 +138,13 @@ ResourceTable
 - **错误分级**：
   - 致命错误：无法打开输入、口令错误、输出 I/O 失败、预算无法满足、内部错误 → 终止转换，返回非成功状态；
   - 可恢复（仅 `AUTO`）：页面命中回退规则、单页矢量写出失败、单页光栅化超预算（先尝试降低 DPI 至下限并告警）→ 按策略降级并继续；
-  - 取消：进度回调返回非 0 → 返回 `PDF2OFD_ERR_CANCELLED`。
+  - 取消：进度回调返回非 0 → 返回 `OFDIUM_ERR_CANCELLED`。
 - **原子输出**：文件输出先写到同目录临时文件名（`<output>.tmp.<pid>.<seq>`），成功关闭后原子替换目标文件；失败/取消删除临时文件。内存输出只有成功时才回传缓冲区。
-- **临时工作目录**：`%TEMP%\pdf2ofd\<pid>_<seq>\`，进程内唯一；正常、失败、取消路径均清理；进程异常退出残留由调用方或系统清理（文档说明）。
+- **报告临时文件**：报告同样先写目标同目录临时文件再原子替换；临时文件名由库生成（含 PID/序号），正常、失败、取消路径均清理；进程异常退出残留由调用方或系统清理（文档说明）。
 
 ## 7. 并发与线程模型
 
-- `pdf2ofd_convert_file` / `pdf2ofd_convert_memory` 为无状态的一次性调用：每次调用创建独立的 `fz_context` 与全部内部状态，调用之间不共享可变数据。
+- `ofdium_convert_file` / `ofdium_convert_memory` 为无状态的一次性调用：每次调用创建独立的 `fz_context` 与全部内部状态，调用之间不共享可变数据。
 - 不同线程可同时调用（不同文件/不同内存缓冲），无需调用方加锁；同一线程/不同线程对同一输出路径并发写入由调用方负责互斥（库通过临时文件+替换避免写坏内容，但“最后写入者获胜”）。
 - 库内部 v1 逐页串行处理（页内不并行）；后续如需页级并行，以独立 `fz_context` + 独立文档句柄为最小单位，且不改变 C ABI。
 - 回调可能在同一调用线程上同步触发；库不在内部线程调用回调。回调内不得调用同一转换的重入操作。
@@ -166,9 +166,9 @@ ResourceTable
 
 ```
 Pdf2Ofd/
-├─ include/pdf2ofd/pdf2ofd.h      公开 C ABI（唯一对外头文件）
+├─ include/ofdium/ofdium.h        公开 C ABI（唯一对外头文件）
 ├─ src/
-│  ├─ abi/                        pdf2ofd_abi（DLL 导出层）
+│  ├─ abi/                        ofdium_abi（DLL 导出层）
 │  ├─ pipeline/                   转换编排、临时文件、原子替换
 │  ├─ engine/                     MuPDF 上下文、文档、捕获设备、字体/图像提取、回退渲染
 │  ├─ model/                      IR、资源表、原因码、选项（头文件为主）
@@ -189,14 +189,14 @@ Pdf2Ofd/
 └─ vcpkg.json
 ```
 
-**目标划分（P1 落地）**：最终交付动态库目标 `pdf2ofd`（`SHARED`，`PREFIX ""`，输出 `pdf2ofd.dll`）。内部库目标按稳定边界划分（建议 `pdf2ofd_core` 静态库包含 pipeline/engine/model/planner/ofd/report，`pdf2ofd` 仅含 abi 导出层；若单元测试需要单独测试 planner/ofd，可再拆为 `pdf2ofd_model`、`pdf2ofd_ofd` 等静态库）。**任何情况下公开头文件只依赖 C 标准头。**
+**目标划分（P1 落地）**：最终交付动态库目标 `OFDium`（`SHARED`，`PREFIX ""`，输出 `OFDium.dll`）。内部库目标按稳定边界划分（建议 `ofdium_core` 静态库包含 pipeline/engine/model/planner/ofd/report，`OFDium` 仅含 abi 导出层；若单元测试需要单独测试 planner/ofd，可再拆为 `ofdium_model`、`ofdium_ofd` 等静态库）。**任何情况下公开头文件只依赖 C 标准头。**
 
 ## 10. 构建与依赖策略（P1 细化，当前仅定方向）
 
 - 工具链：MSVC v143（VS 2022）、x64、C++20、CMake ≥ 3.28 + Presets；警告 `/W4` 且视为错误；Release 启用优化，Debug 保留符号。
-- MuPDF：商业 SDK 不提交进仓库；通过 CMake 缓存变量（例如 `PDF2OFD_MUPDF_ROOT`）或本机环境提供，`cmake/FindMuPDF.cmake` 负责查找静态库与第三方依赖。许可证文本随交付物。
+- MuPDF：商业 SDK 不提交进仓库；通过 CMake 缓存变量（例如 `OFDIUM_MUPDF_ROOT`）或本机环境提供，`cmake/FindMuPDF.cmake` 负责查找静态库与第三方依赖。许可证文本随交付物。
 - 小型宽松许可依赖优先用 vcpkg 清单模式：ZIP 打包（候选 `libzip` / `miniz`）、JSON 输出（候选 `nlohmann/json` 或自研小型 writer）、单元测试（候选 GoogleTest / Catch2）。最终清单在 P1 固定并记录版本。
-- 运行时库（`/MD` 或 `/MT`）与 MuPDF 预编译静态库保持一致，P0 检查 SDK 产物后确定；目标是交付尽量少的 DLL（理想为单一 `pdf2ofd.dll`，MuPDF 静态链接）。
+- 运行时库（`/MD` 或 `/MT`）与 MuPDF 预编译静态库保持一致，P0 检查 SDK 产物后确定（已确定 `/MD`）；目标是交付尽量少的 DLL（理想为单一 `OFDium.dll`，MuPDF 静态链接）。
 - 格式化与静态检查：`.clang-format`、预提交钩子（格式、尾随空格、冲突标记）在 P1 建立。
 
 ## 11. 安全考量
