@@ -74,7 +74,7 @@
 - [ ] 文本抽取/位置误差指标纳入自动度量（后置到 P4/P5 微调窗口，按用户确认先收尾当前成果再进 P4）
 - [ ] 微调：CID-keyed CFF 的 Private/local subrs 进一步裁剪（当前保留原始 local subrs，大 CJK 子集仍有约 6–8 MB，收益有限后置）
 
-## P4 高级图形与回退判定完善
+## P4 高级图形与回退判定完善（已完成，2027-01-01）
 
 - [x] 渐变完整映射：色标离散化（17 色标）、Extend 位图、径向参数（任意仿射 CTM 的 `Eccentricity/Angle` 椭圆参数，D-41）；函数型/网格着色（type 1/4–7）结论为显式回退 `MESH_SHADING`（OFD Gouraud/LaGouraud 不完整覆盖其语义）
 - [x] Pattern/平铺图案、软蒙版、混合模式/透明组/隔离/挖空组的原生映射或逐项结论：normal 混合 + alpha=1 + 非挖空透明组（含隔离/声明色彩空间）等价展平（D-40）；Pattern/软蒙版/非 Normal 混合/alpha<1/挖空组保持显式回退（D-34）。镜像/反射文字改用 `TextObject CTM` 原生输出（D-40）

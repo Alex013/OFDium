@@ -2,7 +2,7 @@
 
 将 PDF 转换为 OFD（GB/T 33190-2016《电子文件存储与交换格式 版式文档》）的 Windows C++ 动态库项目。
 
-> 当前状态：**P3 字体管线完成（2026-12-31，含收尾 D-39）；P4 进行中（D-40）**（TrueType/OpenType-CFF 嵌入、保留 GID 的字体子集化、CGTransform 连字、PREFER_TEXT/PREFER_VISUAL、内置开源替换字体、Type3/无 ToUnicode 显式处理、竖排、字体告警；P4 已完成正常透明组展平与镜像文字 CTM，本地语料回退页 3.62%→0.87%；文本抽取/位置误差指标与 CID CFF local subrs 裁剪后置）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。P1/P2/P3/P4 基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
+> 当前状态：**P3 完成（D-39）、P4 完成（D-40～D-43，2027-01-01）**（TrueType/OpenType-CFF 嵌入与保留 GID 子集化、CGTransform 连字、字体策略与替换、透明组等价展平、镜像文字 CTM、径向渐变椭圆参数、图像编码长尾转 PNG、捕获期预算与自动降 DPI；本地语料回退页 3.62%→0.87%，固定样本 29/29 度量通过；文本抽取/位置误差指标与 CID CFF local subrs 裁剪后置）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。P1～P4 基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
 
 ## 目标
 
@@ -100,8 +100,8 @@ P2 其余能力（轴向/径向渐变、文字裁剪、SMask/ImageMask、颜色�
 
 ## 当前步骤
 
-1. P0 技术验证、P1 工程骨架与首份基线、P2 矢量主链路、P3 字体管线（含子集化与 CGTransform 收尾）均已完成（见 [docs/quality-baseline.md](docs/quality-baseline.md) 与 [docs/backlog.md](docs/backlog.md)）。
+1. P0 技术验证、P1 工程骨架与首份基线、P2 矢量主链路、P3 字体管线（含子集化与 CGTransform 收尾）与 P4 高级图形/回退判定均已完成（见 [docs/quality-baseline.md](docs/quality-baseline.md) 与 [docs/backlog.md](docs/backlog.md)）。
 2. P1 遗留的自动化度量脚本、18 个 XSD 直接校验、ABI 边界回归与 clang-cl 辅助验证已补齐；语料库扩充与商业阅读器抽检按 D-37 取消。
-3. 下一步进入 **P4 高级图形与回退判定完善** / **P5 结构与交付**；P3 剩余的文本抽取/位置误差指标与 CID-keyed CFF local subrs 裁剪作为后续微调项（D-39）。
+3. 下一步进入 **P5 结构与交付打磨**；P3/P4 剩余的文本抽取/位置误差指标与 CID-keyed CFF local subrs 裁剪作为后续微调项（D-39）。
 
 P0 已于 2026-12-31 完成技术验证并通过（见 [docs/poc-report.md](docs/poc-report.md)）。

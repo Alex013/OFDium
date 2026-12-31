@@ -147,6 +147,11 @@ build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
 - 镜像文字样本 `corpus/11.pdf`（6 页，SimSun 系统引用）：OFD 全矢量输出，OFDRW 平均/最大 1.99%/2.69%、MAE 1.13；zc310 5.15%/6.20%、MAE 4.80（单一样本，环境字体与渲染器差异未进一步归类）。
 - 仍保留显式回退：非 Normal 混合模式、组 alpha<1/挖空组、退化/描边裁剪；待后续处理：大文件超时（性能/预算）、Pattern/软蒙版、图像编码长尾。
 
+#### P4 收尾汇总（2027-01-01）
+
+- 固定样本 30 份（29 非加密 + 1 加密），`python tools/ofdium_metrics.py --out out/metrics_p4_final` **29/29 通过**：全部 18 XSD valid、zc310 strict valid。
+- 新增/完成项：D-41 径向渐变椭圆参数、D-42 图像编码长尾、D-43 捕获期图元预算；D-40 透明组展平与镜像文字。Release/Debug `ctest` 均 4/4 通过。
+
 #### P4 图像编码长尾（D-42）
 
 - 新增 `cmyk_jpeg.pdf`（32×32 DeviceCMYK DCTDecode 图像）：OFD 矢量页（B 级），报告 `IMAGE_REENCODED` + `COLOR_CONVERTED`；OFDRW 0.96% / MAE 3.08、zc310 0.93% / MAE 2.67，XSD 与 zc310 strict 通过。
