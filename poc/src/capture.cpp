@@ -1,9 +1,13 @@
 // P0 技术验证原型：自定义 fz_device 捕获页面事件并归一化为 PageCapture。
 #include "capture.h"
 
+#include <mupdf/pdf.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <map>
 #include <stdexcept>
 
 namespace p0 {
@@ -25,7 +29,179 @@ struct CaptureDevice {
     int group_depth = 0;
     int tile_depth = 0;
     int layer_depth = 0;
+    std::vector<ClipPath> clip_stack;      // 当前活动裁剪路径（页面坐标）
+    std::vector<bool> clip_supported;      // 与 clip_depth 对应：该层裁剪是否被原生捕获
+    int current_clip_set = -1;             // 当前对象应引用的裁剪快照索引
+    const std::map<std::string, std::string>* font_families = nullptr;  // 匿名 BaseFont → 内嵌字体真实族名
 };
+
+// ---------- 内嵌 TrueType 字体的族名解析 ----------
+// 某些 PDF（实测 03 Sifter）把 /BaseFont 匿名成 CIDFont+F1…F8，直接写进 OFD 逻辑字体
+// 阅读器无法识别；这里从 FontFile2 的 TrueType name 表取真实族名，仅用于逻辑字体匹配。
+
+uint16_t be16(const unsigned char* p)
+{
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+uint32_t be32(const unsigned char* p)
+{
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+void append_utf16be(std::string& out, const unsigned char* p, size_t bytes)
+{
+    size_t i = 0;
+    while (i + 2 <= bytes) {
+        uint32_t cp = be16(p + i);
+        i += 2;
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 2 <= bytes) {
+            uint32_t lo = be16(p + i);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                i += 2;
+            }
+        }
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        }
+        else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+        else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+        else if (cp <= 0x10FFFF) {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+}
+
+std::string ttf_family_from_name_table(const unsigned char* data, size_t len)
+{
+    if (data == nullptr || len < 12) return {};
+    if (!(data[0] == 0x00 && data[1] == 0x01 && data[2] == 0x00 && data[3] == 0x00)) return {};
+    size_t num_tables = be16(data + 4);
+    if (12 + num_tables * 16 > len) return {};
+    size_t name_off = 0, name_len = 0;
+    for (size_t i = 0; i < num_tables; ++i) {
+        const unsigned char* rec = data + 12 + i * 16;
+        if (std::memcmp(rec, "name", 4) == 0) {
+            name_off = be32(rec + 8);
+            name_len = be32(rec + 12);
+            break;
+        }
+    }
+    if (name_off == 0 || name_len < 6 || name_off + name_len > len) return {};
+    const unsigned char* nt = data + name_off;
+    uint16_t count = be16(nt + 2);
+    uint16_t str_off = be16(nt + 4);
+    if (6 + static_cast<size_t>(count) * 12 > name_len) return {};
+
+    std::string best;
+    int best_score = -1;
+    for (uint16_t i = 0; i < count; ++i) {
+        const unsigned char* rec = nt + 6 + i * 12;
+        uint16_t platform = be16(rec + 0);
+        uint16_t encoding = be16(rec + 2);
+        uint16_t language = be16(rec + 4);
+        uint16_t name_id = be16(rec + 6);
+        uint16_t length = be16(rec + 8);
+        uint16_t offset = be16(rec + 10);
+        if (name_id != 1) continue;
+        if (static_cast<size_t>(str_off) + offset + length > name_len) continue;
+        const unsigned char* raw = nt + str_off + offset;
+        std::string value;
+        int score = 0;
+        if (platform == 3 || platform == 0) {
+            append_utf16be(value, raw, length);
+            score = platform == 3 ? 30 : 20;
+            if (language == 0x0409) score += 5;
+        }
+        else if (platform == 1) {
+            value.assign(reinterpret_cast<const char*>(raw), length);
+            score = 10;
+        }
+        else {
+            continue;
+        }
+        if (value.empty()) continue;
+        if (score > best_score) {
+            best_score = score;
+            best = value;
+        }
+    }
+    return best;
+}
+
+std::map<std::string, std::string> build_font_family_map(fz_context* ctx, fz_page* page)
+{
+    std::map<std::string, std::string> out;
+    if (page == nullptr || page->doc == nullptr || pdf_specifics(ctx, page->doc) == nullptr) return out;
+    std::string err;
+    fz_try(ctx) {
+        pdf_page* ppage = pdf_page_from_fz_page(ctx, page);
+        pdf_obj* res = pdf_page_resources(ctx, ppage);
+        pdf_obj* fonts = res != nullptr ? pdf_dict_gets(ctx, res, "Font") : nullptr;
+        int n = pdf_is_dict(ctx, fonts) ? pdf_dict_len(ctx, fonts) : 0;
+        for (int i = 0; i < n; ++i) {
+            pdf_obj* font = pdf_resolve_indirect(ctx, pdf_dict_get_val(ctx, fonts, i));
+            if (!pdf_is_dict(ctx, font)) continue;
+            const char* base = pdf_to_name(ctx, pdf_dict_gets(ctx, font, "BaseFont"));
+            if (base == nullptr || *base == '\0') continue;
+            pdf_obj* desc = pdf_dict_gets(ctx, font, "FontDescriptor");
+            if (desc == nullptr) {
+                const char* subtype = pdf_to_name(ctx, pdf_dict_gets(ctx, font, "Subtype"));
+                if (subtype != nullptr && std::strcmp(subtype, "Type0") == 0) {
+                    pdf_obj* df = pdf_dict_gets(ctx, font, "DescendantFonts");
+                    if (pdf_is_array(ctx, df) && pdf_array_len(ctx, df) > 0) {
+                        pdf_obj* d0 = pdf_resolve_indirect(ctx, pdf_array_get(ctx, df, 0));
+                        desc = pdf_dict_gets(ctx, d0, "FontDescriptor");
+                    }
+                }
+            }
+            if (desc == nullptr) continue;
+            desc = pdf_resolve_indirect(ctx, desc);
+            pdf_obj* stream = pdf_dict_gets(ctx, desc, "FontFile2");
+            if (stream == nullptr || !pdf_is_stream(ctx, stream)) continue;
+            fz_buffer* buf = nullptr;
+            fz_try(ctx) {
+                buf = pdf_load_stream(ctx, stream);
+            }
+            fz_catch(ctx) {
+                buf = nullptr;
+            }
+            if (buf == nullptr) continue;
+            unsigned char* data = nullptr;
+            size_t len = fz_buffer_storage(ctx, buf, &data);
+            std::string family = ttf_family_from_name_table(data, len);
+            fz_drop_buffer(ctx, buf);
+            if (!family.empty()) out[base] = family;
+        }
+    }
+    fz_catch(ctx) {
+        err = fz_caught_message(ctx);
+    }
+    (void)err;
+    return out;
+}
+
+void update_clip_snapshot(CaptureDevice* dev)
+{
+    if (dev->clip_stack.empty()) {
+        dev->current_clip_set = -1;
+        return;
+    }
+    dev->page->clip_sets.push_back(dev->clip_stack);
+    dev->current_clip_set = static_cast<int>(dev->page->clip_sets.size()) - 1;
+}
 
 Rgb to_rgb(fz_context* ctx, fz_colorspace* cs, const float* color)
 {
@@ -125,6 +301,7 @@ void record_path(fz_context* ctx, CaptureDevice* dev, const fz_path* path, bool 
 {
     PageCapture& page = *dev->page;
     PathItem item;
+    item.clip_set = dev->current_clip_set;
     item.fill = fill;
     item.stroke = stroke;
     item.even_odd = even_odd;
@@ -171,13 +348,13 @@ void record_path(fz_context* ctx, CaptureDevice* dev, const fz_path* path, bool 
 // ---------- 文字 ----------
 
 void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_matrix ctm,
-                 fz_colorspace* cs, const float* color, float alpha, bool stroke)
+                 fz_colorspace* cs, const float* color, float alpha, bool stroke,
+                 const fz_stroke_state* stroke_state)
 {
     PageCapture& page = *dev->page;
     page.counts.texts++;
     if (stroke) {
         page.counts.stroke_texts++;
-        page.add_fallback("STROKE_TEXT");
     }
 
     for (fz_text_span* span = text->head; span != nullptr; span = span->next) {
@@ -185,8 +362,31 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             continue;
         }
         TextItem item;
+        item.clip_set = dev->current_clip_set;
+        item.fill = !stroke;
+        item.stroke = stroke;
+        if (stroke) {
+            // 与 PathObject 相同：stroke_state 的线宽/虚线在本地坐标，需乘 CTM 缩放换成页面 pt。
+            float scale = fz_matrix_expansion(ctm);
+            if (!(scale > 0)) scale = 1.0f;
+            float lw = stroke_state != nullptr ? stroke_state->linewidth : 1.0f;
+            item.line_width = lw * scale;
+            if (stroke_state != nullptr) {
+                item.cap = stroke_state->start_cap;
+                item.join = stroke_state->linejoin;
+                item.miter = stroke_state->miterlimit;
+                item.dash_phase = stroke_state->dash_phase * scale;
+                for (int i = 0; i < stroke_state->dash_len; ++i) {
+                    item.dashes.push_back(stroke_state->dash_list[i] * scale);
+                }
+            }
+        }
         const char* font_name = fz_font_name(ctx, span->font);
         item.font_name = font_name != nullptr ? font_name : "";
+        if (dev->font_families != nullptr) {
+            auto it = dev->font_families->find(item.font_name);
+            if (it != dev->font_families->end()) item.font_name = it->second;
+        }
         fz_font_flags_t* flags = fz_font_flags(span->font);
         if (flags != nullptr) {
             item.bold = flags->is_bold != 0;
@@ -290,6 +490,7 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
 
     ImageItem item;
     item.alpha = alpha;
+    item.clip_set = dev->current_clip_set;
 
     fz_point p00 = page_point(0, 0, ctm);
     fz_point p10 = page_point(1, 0, ctm);
@@ -387,13 +588,34 @@ void cb_stroke_path(fz_context* ctx, fz_device* dev_, const fz_path* path, const
 void cb_clip_path(fz_context* ctx, fz_device* dev_, const fz_path* path, int even_odd, fz_matrix ctm, fz_rect)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
-    (void)ctx;
-    (void)path;
-    (void)even_odd;
-    (void)ctm;
     dev->clip_depth++;
-    dev->page->counts.clips++;
-    dev->page->add_fallback("CLIP_PATH");
+
+    // 原生支持的裁剪：路径裁剪。捕获为页面坐标的 ClipPath，放入活动裁剪栈。
+    PathItem tmp;
+    PathWalkCtx wc{ctm, &tmp};
+    fz_path_walker walker{};
+    walker.moveto = walk_moveto;
+    walker.lineto = walk_lineto;
+    walker.curveto = walk_curveto;
+    walker.closepath = walk_closepath;
+    fz_walk_path(ctx, path, &walker, &wc);
+    fz_rect r = fz_bound_path(ctx, path, nullptr, ctm);
+    if (!tmp.cmds.empty() && rect_valid(r)) {
+        ClipPath cp;
+        cp.cmds = std::move(tmp.cmds);
+        cp.even_odd = even_odd != 0;
+        cp.bbox[0] = r.x0;
+        cp.bbox[1] = r.y0;
+        cp.bbox[2] = r.x1;
+        cp.bbox[3] = r.y1;
+        dev->clip_stack.push_back(std::move(cp));
+        dev->clip_supported.push_back(true);
+        dev->page->counts.clips++;
+        update_clip_snapshot(dev);
+    }
+    else {
+        dev->clip_supported.push_back(false);
+    }
 }
 
 void cb_clip_stroke_path(fz_context* ctx, fz_device* dev_, const fz_path*, const fz_stroke_state*, fz_matrix, fz_rect)
@@ -401,6 +623,7 @@ void cb_clip_stroke_path(fz_context* ctx, fz_device* dev_, const fz_path*, const
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     dev->clip_depth++;
+    dev->clip_supported.push_back(false);
     dev->page->counts.clips++;
     dev->page->counts.stroke_clips++;
     dev->page->add_fallback("STROKE_CLIP");
@@ -410,14 +633,14 @@ void cb_fill_text(fz_context* ctx, fz_device* dev_, const fz_text* text, fz_matr
                   fz_colorspace* cs, const float* color, float alpha, fz_color_params)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
-    record_text(ctx, dev, text, ctm, cs, color, alpha, false);
+    record_text(ctx, dev, text, ctm, cs, color, alpha, false, nullptr);
 }
 
-void cb_stroke_text(fz_context* ctx, fz_device* dev_, const fz_text* text, const fz_stroke_state*, fz_matrix ctm,
+void cb_stroke_text(fz_context* ctx, fz_device* dev_, const fz_text* text, const fz_stroke_state* stroke, fz_matrix ctm,
                     fz_colorspace* cs, const float* color, float alpha, fz_color_params)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
-    record_text(ctx, dev, text, ctm, cs, color, alpha, true);
+    record_text(ctx, dev, text, ctm, cs, color, alpha, true, stroke);
 }
 
 void cb_clip_text(fz_context* ctx, fz_device* dev_, const fz_text*, fz_matrix, fz_rect)
@@ -425,6 +648,7 @@ void cb_clip_text(fz_context* ctx, fz_device* dev_, const fz_text*, fz_matrix, f
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     dev->clip_depth++;
+    dev->clip_supported.push_back(false);
     dev->page->counts.clips++;
     dev->page->counts.text_clips++;
     dev->page->add_fallback("TEXT_CLIP");
@@ -435,6 +659,7 @@ void cb_clip_stroke_text(fz_context* ctx, fz_device* dev_, const fz_text*, const
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     dev->clip_depth++;
+    dev->clip_supported.push_back(false);
     dev->page->counts.clips++;
     dev->page->counts.text_clips++;
     dev->page->add_fallback("TEXT_CLIP");
@@ -479,6 +704,7 @@ void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image*, fz_matrix, 
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     dev->clip_depth++;
+    dev->clip_supported.push_back(false);
     dev->page->counts.clips++;
     dev->page->counts.image_clips++;
     dev->page->add_fallback("IMAGE_CLIP");
@@ -489,6 +715,14 @@ void cb_pop_clip(fz_context* ctx, fz_device* dev_)
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     if (dev->clip_depth > 0) dev->clip_depth--;
+    if (!dev->clip_supported.empty()) {
+        bool supported = dev->clip_supported.back();
+        dev->clip_supported.pop_back();
+        if (supported && !dev->clip_stack.empty()) {
+            dev->clip_stack.pop_back();
+            update_clip_snapshot(dev);
+        }
+    }
 }
 
 void cb_begin_mask(fz_context* ctx, fz_device* dev_, fz_rect, int, fz_colorspace*, const float*, fz_color_params)
@@ -572,7 +806,20 @@ PageCapture capture_page(fz_context* ctx, fz_page* page)
     cap.bound[3] = bound.y1;
 
     CaptureDevice* dev = fz_new_derived_device(ctx, CaptureDevice);
+    // 注意：fz_new_device_of_size 用 calloc 分配内存，不会执行 C++ 默认成员初始化；
+    // 这里显式初始化状态，尤其 current_clip_set 必须为 -1，否则首批对象会被错误关联到
+    // 之后才出现的 clip_sets[0]（实测导致 03 第 2 页文字被图片裁剪区截断）。
     dev->page = &cap;
+    dev->clip_depth = 0;
+    dev->mask_depth = 0;
+    dev->group_depth = 0;
+    dev->tile_depth = 0;
+    dev->layer_depth = 0;
+    dev->current_clip_set = -1;
+    dev->clip_stack.clear();
+    dev->clip_supported.clear();
+    std::map<std::string, std::string> font_families = build_font_family_map(ctx, page);
+    dev->font_families = &font_families;
     dev->super.fill_path = cb_fill_path;
     dev->super.stroke_path = cb_stroke_path;
     dev->super.clip_path = cb_clip_path;

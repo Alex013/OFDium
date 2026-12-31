@@ -281,16 +281,17 @@ std::string box_string(const BoxMm& b)
     return fmt_num(b.x) + " " + fmt_num(b.y) + " " + fmt_num(b.w) + " " + fmt_num(b.h);
 }
 
-// 规范 8.1.4：路径数据属于对象空间，以外接矩形 Boundary 的左上角为原点（单位毫米），
-// 不是页面坐标。这里先换算到页面毫米，再减去 Boundary 的 x/y 得到对象空间局部坐标。
-std::string abbreviated_data(const PathItem& p, const float bound[4], const BoxMm& box)
+// 规范 8.1.4：路径/裁剪数据以各自外接矩形左上角为原点（毫米）。这里从页面坐标 pt 换算到毫米，
+// 再减去指定原点（对象 Boundary 或裁剪 Path 自身的 Boundary）得到局部坐标。
+std::string abbreviated_commands(const std::vector<PathCmd>& cmds, const float bound[4], double origin_x_mm,
+                                 double origin_y_mm)
 {
     std::string out;
     auto to_mm = [&](double v, bool is_y) {
         double page_mm = (is_y ? (v - bound[1]) : (v - bound[0])) * kMmPerPt;
-        return page_mm - (is_y ? box.y : box.x);
+        return page_mm - (is_y ? origin_y_mm : origin_x_mm);
     };
-    for (const PathCmd& c : p.cmds) {
+    for (const PathCmd& c : cmds) {
         if (!out.empty()) out += ' ';
         out += c.op;
         for (int i = 0; i < c.n; ++i) {
@@ -299,6 +300,68 @@ std::string abbreviated_data(const PathItem& p, const float bound[4], const BoxM
         }
     }
     return out;
+}
+
+std::string abbreviated_data(const PathItem& p, const float bound[4], const BoxMm& box)
+{
+    return abbreviated_commands(p.cmds, bound, box.x, box.y);
+}
+
+// 生成图元的 <ofd:Clips TransFlag="false"> 片段（没有裁剪时返回空串）。
+// 规范表 33 / 8.1.4：裁剪数据相对于被修饰图元的 Boundary；每个 Clip 取交集，Clip 内 Area 取并集。
+// Area 内 Path 的 Boundary 同样以被修饰对象的 Boundary 为原点（可为负值），其 AbbreviatedData 相对于
+// 该 Path 自己的 Boundary。TransFlag=false 表示裁剪坐标已经是图元局部毫米坐标，不再叠加图元 CTM
+// （对带 CTM="w 0 0 h 0 0" 的 ImageObject 尤其重要）。
+std::string clips_xml(const PageCapture& cap, int clip_set, const BoxMm& obj_box)
+{
+    if (clip_set < 0 || static_cast<size_t>(clip_set) >= cap.clip_sets.size()) {
+        return {};
+    }
+    const std::vector<ClipPath>& clips = cap.clip_sets[static_cast<size_t>(clip_set)];
+    if (clips.empty()) {
+        return {};
+    }
+    const float* bound = cap.bound;
+    std::string out;
+    for (const ClipPath& cp : clips) {
+        if (cp.cmds.empty()) continue;
+        double cx0 = (cp.bbox[0] - bound[0]) * kMmPerPt;
+        double cy0 = (cp.bbox[1] - bound[1]) * kMmPerPt;
+        double cx1 = (cp.bbox[2] - bound[0]) * kMmPerPt;
+        double cy1 = (cp.bbox[3] - bound[1]) * kMmPerPt;
+        if (!(cx1 > cx0) || !(cy1 > cy0)) continue;
+        if (out.empty()) out = "<ofd:Clips TransFlag=\"false\">";
+        double pbx = cx0 - obj_box.x;
+        double pby = cy0 - obj_box.y;
+        std::string ad = abbreviated_commands(cp.cmds, bound, cx0, cy0);
+        out += "<ofd:Clip><ofd:Area><ofd:Path Boundary=\"" + fmt_num(pbx) + " " + fmt_num(pby) + " " +
+               fmt_num(cx1 - cx0) + " " + fmt_num(cy1 - cy0) + "\" Stroke=\"false\" Fill=\"true\" Rule=\"" +
+               (cp.even_odd ? "Even-Odd" : "NonZero") + "\"><ofd:AbbreviatedData>" + ad +
+               "</ofd:AbbreviatedData></ofd:Path></ofd:Area></ofd:Clip>";
+    }
+    if (!out.empty()) out += "</ofd:Clips>";
+    return out;
+}
+
+// 描边样式属性片段（PathObject 与描边 TextObject 共用；单位从页面 pt 换算为毫米）。
+std::string stroke_style_attrs(float line_width_pt, int cap, int join, float miter, float dash_phase_pt,
+                               const std::vector<float>& dashes_pt)
+{
+    std::string attrs;
+    attrs += " LineWidth=\"" + fmt_num(static_cast<double>(line_width_pt) * kMmPerPt) + "\"";
+    attrs += " Cap=\"" + cap_string(cap) + "\"";
+    attrs += " Join=\"" + join_string(join) + "\"";
+    attrs += " MiterLimit=\"" + fmt_num(miter) + "\"";
+    if (!dashes_pt.empty()) {
+        std::string dashes;
+        for (size_t i = 0; i < dashes_pt.size(); ++i) {
+            if (i) dashes += ' ';
+            dashes += fmt_num(static_cast<double>(dashes_pt[i]) * kMmPerPt);
+        }
+        attrs += " DashPattern=\"" + dashes + "\"";
+        attrs += " DashOffset=\"" + fmt_num(static_cast<double>(dash_phase_pt) * kMmPerPt) + "\"";
+    }
+    return attrs;
 }
 
 uint64_t fnv1a64(const uint8_t* data, size_t len, uint64_t seed = 1469598103934665603ULL)
@@ -519,21 +582,10 @@ void OfdBuilder::add_page(PageOut&& page)
                 obj += " Rule=\"" + std::string(p.even_odd ? "Even-Odd" : "NonZero") + "\"";
             }
             if (p.stroke) {
-                obj += " LineWidth=\"" + fmt_num(static_cast<double>(p.line_width) * kMmPerPt) + "\"";
-                obj += " Cap=\"" + cap_string(p.cap) + "\"";
-                obj += " Join=\"" + join_string(p.join) + "\"";
-                obj += " MiterLimit=\"" + fmt_num(p.miter) + "\"";
-                if (!p.dashes.empty()) {
-                    std::string dashes;
-                    for (size_t i = 0; i < p.dashes.size(); ++i) {
-                        if (i) dashes += ' ';
-                        dashes += fmt_num(static_cast<double>(p.dashes[i]) * kMmPerPt);
-                    }
-                    obj += " DashPattern=\"" + dashes + "\"";
-                    obj += " DashOffset=\"" + fmt_num(static_cast<double>(p.dash_phase) * kMmPerPt) + "\"";
-                }
+                obj += stroke_style_attrs(p.line_width, p.cap, p.join, p.miter, p.dash_phase, p.dashes);
             }
             obj += " Alpha=\"" + alpha_value(p.alpha) + "\">";
+            obj += clips_xml(cap, p.clip_set, box);
             if (p.stroke) obj += "<ofd:StrokeColor Value=\"" + rgb_value(p.color) + "\"/>";
             if (p.fill) obj += "<ofd:FillColor Value=\"" + rgb_value(p.color) + "\"/>";
             obj += "<ofd:AbbreviatedData>" + abbreviated_data(p, bound, box) + "</ofd:AbbreviatedData>";
@@ -566,9 +618,16 @@ void OfdBuilder::add_page(PageOut&& page)
 
             std::string obj = "<ofd:TextObject ID=\"" + std::to_string(id) + "\" Boundary=\"" + box_string(box) +
                               "\" Font=\"" + std::to_string(font_id) + "\" Size=\"" +
-                              fmt_num(static_cast<double>(t.size_pt) * kMmPerPt) +
-                              "\" Stroke=\"false\" Fill=\"true\" Alpha=\"" + alpha_value(t.alpha) + "\">";
-            obj += "<ofd:FillColor Value=\"" + rgb_value(t.color) + "\"/>";
+                              fmt_num(static_cast<double>(t.size_pt) * kMmPerPt) + "\" Stroke=\"" +
+                              (t.stroke ? "true" : "false") + "\" Fill=\"" + (t.fill ? "true" : "false") + "\"";
+            if (t.stroke) {
+                obj += stroke_style_attrs(t.line_width, t.cap, t.join, t.miter, t.dash_phase, t.dashes);
+            }
+            obj += " Alpha=\"" + alpha_value(t.alpha) + "\">";
+            obj += clips_xml(cap, t.clip_set, box);
+            // CT_Text 子元素顺序：Clips? -> FillColor? -> StrokeColor? -> (CGTransform* TextCode)+
+            if (t.fill) obj += "<ofd:FillColor Value=\"" + rgb_value(t.color) + "\"/>";
+            if (t.stroke) obj += "<ofd:StrokeColor Value=\"" + rgb_value(t.color) + "\"/>";
             obj += "<ofd:TextCode X=\"" + fmt_num(first_x) + "\" Y=\"" + fmt_num(first_y) + "\"";
             if (t.glyphs.size() > 1) {
                 obj += " DeltaX=\"" + dx + "\"";
@@ -587,10 +646,18 @@ void OfdBuilder::add_page(PageOut&& page)
             double w = std::max((img.rect[2] - img.rect[0]) * kMmPerPt, 0.02);
             double h = std::max((img.rect[3] - img.rect[1]) * kMmPerPt, 0.02);
             std::string ctm = fmt_num(w) + " 0 0 " + fmt_num(h) + " 0 0";
+            BoxMm ibox{x0, y0, w, h};
+            std::string img_clips = clips_xml(cap, img.clip_set, ibox);
             std::string obj = "<ofd:ImageObject ID=\"" + std::to_string(id) + "\" Boundary=\"" + fmt_num(x0) + " " +
                               fmt_num(y0) + " " + fmt_num(w) + " " + fmt_num(h) + "\" CTM=\"" + ctm +
                               "\" ResourceID=\"" + std::to_string(img_id) + "\" Alpha=\"" +
-                              alpha_value(img.alpha) + "\"/>";
+                              alpha_value(img.alpha) + "\"";
+            if (img_clips.empty()) {
+                obj += "/>";
+            }
+            else {
+                obj += ">" + img_clips + "</ofd:ImageObject>";
+            }
             objects += obj;
         }
     }

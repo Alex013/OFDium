@@ -99,11 +99,13 @@
 
 - 标准语义（第 8.4 节、表 33、表 34、附录 A 的 `CT_Clip`）：`Clips` 是图元的子元素；多个 `Clip` 取**交集**；每个 `Clip` 由若干 `Area` 组成，`Area` 可以是 `Path` 或 `Text`，同一 `Clip` 内各 `Area` 取**并集**；**裁剪区数据采用对象空间坐标系，相对于被修饰图元的外接矩形**；`Area` 可带 `DrawParam`（线宽、连接、端点样式会影响裁剪结果）与 `CTM`。
 - 捕获阶段已把裁剪栈快照为每个图元的 `clips[]`。写出时把 IR 的绝对毫米裁剪区域换算到对应图元的对象空间（相对 `Boundary`），按“Clip 交集 / Area 并集”组织，并正确处理 `Clip`/`Area` 的 CTM 语义；该换算在 P0 用参考渲染器验证并写成单测。
-- 以下情况 v1 直接回退整页：描边裁剪（需把描边转为填充区域，且 `Area` 的 `DrawParam` 线宽等会影响裁剪结果）、文字裁剪（标准支持 `Area/Text`，但实现复杂，后续按样本决定）、图片裁剪、裁剪路径退化或过于复杂。原因码：`STROKE_CLIP`、`TEXT_CLIP`、`IMAGE_CLIP`、`COMPLEX_CLIP`。
+- **P0 增量实现约定**（已在 CMP 29 页与 Sifter 4 页上通过 zc310 strict 校验及 OFDRW/zc310 渲染比对）：每个活动裁剪路径写成一个 `<ofd:Clip><ofd:Area><ofd:Path .../></ofd:Area></ofd:Clip>`，`Clips` 上写 `TransFlag="false"`（裁剪坐标已是图元局部毫米坐标，不再叠加图元 CTM；与 zc310/ofd 输出一致）；裁剪 `Path` 的 `Boundary` 相对于被修饰图元的 `Boundary`（可为负值/超出图元），其 `AbbreviatedData` 再相对于裁剪 `Path` 自己的 `Boundary` 左上角，填充规则写 `Rule="Even-Odd"/"NonZero"`、`Stroke="false"`、`Fill="true"`。该写法在 OFDRW/zc310 与 MuPDF 渲染对比中一致，数科/福昕/WPS 兼容性仍需复核。
+- 以下情况仍回退整页：描边裁剪（需把描边转为填充区域，且 `Area` 的 `DrawParam` 线宽等会影响裁剪结果）、文字裁剪（标准支持 `Area/Text`，但实现复杂，后续按样本决定）、图片裁剪、裁剪路径退化或过于复杂。原因码：`STROKE_CLIP`、`TEXT_CLIP`、`IMAGE_CLIP`、`COMPLEX_CLIP`。
 
 ### 5.3 文字（TextObject / TextCode）
 
 - 一个 `TextOp` 对应一个 `TextObject`（同一基线、同一字体、同一样式的连续字形）；`Boundary` 为该组字形外接框（mm）。
+- **描边文字（P0 增量）**：MuPDF 对 PDF `Tr=2`（填充+描边）会分别触发一次 `fill_text` 和一次 `stroke_text`；writer 分别写出填充 `TextObject`（`Fill="true"`）与描边 `TextObject`（`Stroke="true" Fill="false"`，带 `LineWidth`/`Cap`/`Join`/`MiterLimit`/`DashPattern`/`DashOffset`）。两者位置一致、绘制顺序按回调顺序，组合后等价于 PDF 的填充+描边效果；描边线宽单位换算为页面毫米。
 - 属性：`Font` 指向字体资源 ID；`Size` 为字号（mm，`pt × 25.4 / 72`）；填充/描边颜色与 Alpha；`Weight`/斜体等由字体元数据决定是否写；`Alpha` 显式写出（见 5.6）。
 - `TextCode`：
   - `X`、`Y`：首字形原点相对 `Boundary` 左上角的位置（mm）；
@@ -129,7 +131,7 @@
 | 4 | 不可嵌入且替换不可行，或调用方显式选择 `PREFER_VISUAL` 轮廓化 | 将本组文字字形轮廓化为 `PathOp`（视觉保持，文本层丢失） | `strategy: "outlined"`，告警 `FONT_OUTLINED` |
 
 - **默认策略（`AUTO`，D-17）**：源有嵌入则嵌入，没有则系统字体引用。系统引用不改变源 PDF 依赖本机字体的性质——在装有相同字体的环境中与源文档表现一致；在缺字体环境或不同阅读器中，外观由阅读器的替代策略决定。转换器不因系统字体缺失而回退或报错，但必须输出 `FONT_SYSTEM_REFERENCE` 并计入报告。
-- **逻辑字体名的规范化**：由 `engine` 提供源字体名/族名/标志位；`ofd` 去掉子集前缀、把 PostScript 名/样式后缀规范为常见字体族名（P0 已实测：`ArialMT`→`Arial`、`Arial-BoldMT`→`Arial`+Bold、`Calibri-Bold`→`Calibri`+Bold、带 `,Bold` 后缀的中文名拆分；中文名如“微软雅黑”→`Microsoft YaHei`）后写入 `FontName`/`FamilyName`。名称映射表在 P0/P3 实测后固化；无法确定任何可识别名称时才进入替换/轮廓化/回退。注意：OFDRW 对逻辑字体的匹配依赖其内部字体表（实测 `FontLoader.Preload/enableSimilarFontReplace` 不改变结果，名称必须是它认识的族名），这属于渲染器行为（D-22），不要求为标准妥协，但规范化后的族名对多数阅读器都更通用。
+- **逻辑字体名的规范化**：由 `engine` 提供源字体名/族名/标志位；`ofd` 去掉子集前缀、把 PostScript 名/样式后缀规范为常见字体族名（P0 已实测：`ArialMT`→`Arial`、`Arial-BoldMT`→`Arial`+Bold、`Calibri-Bold`→`Calibri`+Bold、带 `,Bold` 后缀的中文名拆分；中文名如“微软雅黑”→`Microsoft YaHei`）后写入 `FontName`/`FamilyName`。**匿名 BaseFont 处理（P0 实测）**：部分 PDF 将 `/BaseFont` 匿名为 `CIDFont+F1…F8` 等不可识别名称；若源字体已嵌入 TrueType（`FontFile2`），从字体 `name` 表（nameID 1）解析真实族名（如 Calibri、Microsoft YaHei、SimSun、PMingLiU、Wingdings 3、Arial）用于逻辑字体匹配；CFF/`FontFile3` 无 name 表时需另行解析 CFF Name INDEX，否则只能走替换/轮廓化。名称映射表在 P0/P3 实测后固化；无法确定任何可识别名称时才进入替换/轮廓化/回退。注意：OFDRW 对逻辑字体的匹配依赖其内部字体表（实测 `FontLoader.Preload/enableSimilarFontReplace` 不改变结果，名称必须是它认识的族名），这属于渲染器行为（D-22），不要求为标准妥协，但规范化后的族名对多数阅读器都更通用。
 - **策略差异**：`PREFER_TEXT` 对无法嵌入的字体优先替换为内置开源字体并嵌入（保留文本层且自包含），无合适替换时退回系统引用；`PREFER_VISUAL` 对无法嵌入的字体优先轮廓化；`AUTO` 按上表（D-17）。任何策略都不允许输出“错误字符”或让文字缺字。
 - **系统字体引用对验收的影响**：参考渲染器与多阅读器测试环境的字体清单是基线的一部分（见 06 文档）；测试机必须安装源文档依赖的常见字体，否则像素差异应归因于环境而非转换缺陷。
 - 嵌入字体字节来源与许可：只嵌入源文档中已嵌入的字体或随库分发的开源字体；不从系统字体目录随意抓取商业字体（避免再分发许可问题）。

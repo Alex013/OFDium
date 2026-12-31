@@ -28,9 +28,10 @@ p0_probe convert <pdf> <out.ofd> [--pages a-b] [--dpi N] [--raster] [--password 
 p0_probe render  <pdf> <page> <out.png> [--dpi N] [--password pwd]
 ```
 
-- `convert` 默认 `AUTO`：捕获后若命中任一未实现特性（裁剪、渐变、Pattern、透明组、软蒙版、描边文字、旋转文字/图片、Type3 等）则整页回退为 150 DPI PNG；`--raster` 强制整页回退；`--pages` 为 1 起始闭区间/列表（如 `1`、`2-4`、`1,3`）。
+- `convert` 默认 `AUTO`：捕获后若命中任一未实现特性（描边裁剪、文字裁剪、图片裁剪、渐变、Pattern、透明组、软蒙版、旋转文字/图片、Type3 等）则整页回退为 150 DPI PNG；`--raster` 强制整页回退；`--pages` 为 1 起始闭区间/列表（如 `1`、`2-4`、`1,3`）。
+- 已支持的矢量特性：填充/描边路径、水平填充文字、水平描边文字（`stroke_text` → 独立描边 `TextObject`）、图片（JPEG 直通/PNG 解码重编码）、路径裁剪（`clip_path` → `<ofd:Clips>`，支持嵌套活动裁剪栈）。
 - 输出 OFD 只包含所选页面，并在包内重新编号为 `Page_0…`。
-- 原型暂未实现嵌入字体（只写逻辑字体引用）、裁剪、渐变等的原生映射。
+- 原型暂未实现嵌入字体（只写逻辑字体引用；对匿名 `BaseFont` 会从内嵌 TrueType 的 name 表解析真实族名）、渐变/蒙版等的原生映射。
 
 ## 工具
 
@@ -51,7 +52,7 @@ $jdk = "D:\Workspace\Tools\jdk-21\bin"
 
 ## 运行产物
 
-`poc/out/`（已被 Git 忽略）保存原型输出、度量结果与 `deliver/` 人工对比包；`poc/out/P0-samples-for-review.zip` 为打好的样例包。
+`poc/out/`（已被 Git 忽略）保存原型输出、度量结果与 `deliver/` 人工对比包；`poc/out/P0-samples-for-review.zip` 为打好的样例包。`poc/out/full_export_02_03_vector/` 是 02/03 全页矢量版（29/29、4/4 页）及其渲染对比与 `P0-full-export-02-03-vector.zip`。
 
 ## 重要说明
 

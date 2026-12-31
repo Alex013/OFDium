@@ -21,8 +21,16 @@ struct PathCmd {
     float p[6] = {0, 0, 0, 0, 0, 0};
 };
 
+// 活动裁剪路径快照（页面坐标 pt）。IR 中每个图元记录其绘制时生效的裁剪集合索引。
+struct ClipPath {
+    std::vector<PathCmd> cmds;
+    bool even_odd = false;
+    float bbox[4] = {0, 0, 0, 0};  // 页面坐标 pt: x0 y0 x1 y1
+};
+
 struct PathItem {
     std::vector<PathCmd> cmds;
+    int clip_set = -1;  // 索引 PageCapture::clip_sets；-1 表示无裁剪
     bool fill = false;
     bool stroke = false;
     bool even_odd = false;
@@ -48,8 +56,18 @@ struct TextItem {
     std::string font_name;
     bool bold = false, italic = false, serif = false, mono = false, type3 = false;
     float size_pt = 0;  // 字号（页面坐标 pt）
-    Rgb color;
+    Rgb color;          // 填充文字为填充色，描边文字为描边色
     float alpha = 1.0f;
+    bool fill = true;
+    bool stroke = false;
+    int clip_set = -1;
+    // 描边文字（PDF Tr 1/2 的 stroke 部分）的描边样式，单位与 PathItem 一致（页面 pt）
+    float line_width = 1.0f;
+    int cap = FZ_LINECAP_BUTT;
+    int join = FZ_LINEJOIN_MITER;
+    float miter = 10.0f;
+    float dash_phase = 0.0f;
+    std::vector<float> dashes;
     bool vertical = false;
     bool rotated = false;
     float bbox[4] = {0, 0, 0, 0};  // 页面坐标 pt
@@ -62,6 +80,7 @@ struct ImageItem {
     int width = 0, height = 0;
     float rect[4] = {0, 0, 0, 0};  // 页面坐标 pt: x0 y0 x1 y1
     float alpha = 1.0f;
+    int clip_set = -1;
     bool rotated = false;
     std::string codec;  // "jpeg-passthrough" 或 "png-reencoded"
 };
@@ -82,6 +101,7 @@ struct PageCapture {
     std::vector<PathItem> paths;
     std::vector<TextItem> texts;
     std::vector<ImageItem> images;
+    std::vector<std::vector<ClipPath>> clip_sets;  // 裁剪栈快照池（对象空间换算在写出阶段完成）
     Counts counts;
     std::vector<std::string> fallbacks;  // 回退原因码（去重）
 
