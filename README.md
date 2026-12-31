@@ -36,7 +36,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-20） |
+| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-21） |
 | [docs/01-requirements-and-scope.md](docs/01-requirements-and-scope.md) | 背景、目标、范围、非目标、关键需求与验收原则 |
 | [docs/02-architecture.md](docs/02-architecture.md) | 总体架构、模块划分、IR、转换流程、错误模型、目录规划 |
 | [docs/03-mupdf-integration.md](docs/03-mupdf-integration.md) | MuPDF 设备捕获、字体/图像/渐变获取、回退渲染、P0 验证清单 |
