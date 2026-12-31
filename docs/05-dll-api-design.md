@@ -241,7 +241,7 @@ PDF2OFD_API void pdf2ofd_free_buffer(void* buffer); /* 只能释放 convert_memo
 ```json
 {
   "schema": "pdf2ofd.report/1",
-  "tool": { "name": "pdf2ofd", "version": "0.1.0", "mupdf_version": "1.x.y" },
+  "tool": { "name": "pdf2ofd", "version": "0.1.0", "mupdf_version": "1.28.7" },
   "result": { "status": "OK", "status_code": 0, "message": "" },
   "input": { "page_count": 12, "selected_pages": 12, "first_page": 1, "last_page": 12, "encrypted": false },
   "output": { "pages_written": 12, "byte_size": 345678 },

@@ -25,6 +25,9 @@
 | D-05 | 字体三级策略：复用嵌入字体 → 替换开源字体 → 字形轮廓化 |
 | D-07 | 验收阈值后置，基线驱动；转换器必须输出可机读降级报告 |
 | D-08 | DLL 使用纯 C ABI、UTF-8 字符串、`struct_size` 可扩展结构体 |
+| D-13 | 主参考渲染器选用 OFDRW，用于 CI 自动逐页像素比对 |
+| D-15 | 本期目标平台仅 Windows x64 |
+| D-16 | MuPDF 版本固定为 1.28.7 |
 
 ## 文档索引
 
@@ -32,7 +35,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-12） |
+| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-16） |
 | [docs/01-requirements-and-scope.md](docs/01-requirements-and-scope.md) | 背景、目标、范围、非目标、关键需求与验收原则 |
 | [docs/02-architecture.md](docs/02-architecture.md) | 总体架构、模块划分、IR、转换流程、错误模型、目录规划 |
 | [docs/03-mupdf-integration.md](docs/03-mupdf-integration.md) | MuPDF 设备捕获、字体/图像/渐变获取、回退渲染、P0 验证清单 |
