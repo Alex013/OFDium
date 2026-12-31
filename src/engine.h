@@ -49,4 +49,10 @@ private:
 
 const char* mupdf_version();
 
+// 对嵌入字体程序做子集化并保留原 GID 编号：TrueType 保留 glyf/loca 的 GID 槽位
+// （未用字形清空），OpenType/CFF 使用 MuPDF CFF 子集器（未用 CharString 写 endchar）。
+// 输入为整个 SFNT（.ttf/.otf）；成功时 out 为更小的字体程序。失败返回 false，调用方保留整字体。
+bool subset_font_program(const model::EmbeddedFont& font, const std::vector<int>& gids,
+                         std::vector<uint8_t>& out, std::string& error);
+
 }  // namespace ofdium::engine

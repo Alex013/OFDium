@@ -15,6 +15,10 @@ if(NOT EXISTS "${PDF2OFD_MUPDF_ROOT}/include/mupdf/fitz.h")
 endif()
 
 set(MUPDF_LIB_DIR "${PDF2OFD_MUPDF_ROOT}/${PDF2OFD_MUPDF_CONFIG}")
+if(NOT EXISTS "${MUPDF_LIB_DIR}/libmupdf.lib" AND
+   EXISTS "${PDF2OFD_MUPDF_ROOT}/lib/${PDF2OFD_MUPDF_CONFIG}/libmupdf.lib")
+    set(MUPDF_LIB_DIR "${PDF2OFD_MUPDF_ROOT}/lib/${PDF2OFD_MUPDF_CONFIG}")
+endif()
 
 add_executable(p0_probe
     src/main.cpp

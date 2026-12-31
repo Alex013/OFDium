@@ -762,6 +762,19 @@ std::shared_ptr<const EmbeddedFont> ensure_substitute_font(fz_context* ctx, Capt
     return slot.font;
 }
 
+int substitute_gid_for_ucs(fz_context* ctx, fz_font* substitute, int ucs)
+{
+    if (substitute == nullptr || ucs <= 0 || ucs == 0xFFFD || ucs > 0x10FFFF) return -1;
+    int gid = -1;
+    fz_try(ctx) {
+        gid = fz_encode_character(ctx, substitute, ucs);
+    }
+    fz_catch(ctx) {
+        gid = -1;
+    }
+    return gid > 0 ? gid : -1;
+}
+
 bool remap_glyphs_for_substitute(fz_context* ctx, fz_font* substitute, TextOp& item, const char*& reason)
 {
     reason = nullptr;
@@ -769,24 +782,20 @@ bool remap_glyphs_for_substitute(fz_context* ctx, fz_font* substitute, TextOp& i
         reason = "replacement font unavailable";
         return false;
     }
-    for (Glyph& g : item.glyphs) {
-        if (g.ucs <= 0 || g.ucs == 0xFFFD || g.ucs > 0x10FFFF) {
-            reason = "unmapped unicode";
-            return false;
-        }
-        int gid = -1;
-        fz_try(ctx) {
-            gid = fz_encode_character(ctx, substitute, g.ucs);
-        }
-        fz_catch(ctx) {
-            gid = -1;
-        }
-        if (gid <= 0) {
+    // 替换字体没有原 PDF 的连字映射，按字符逐个映射（CGTransform 转为 1:1）。
+    std::vector<TextCluster> remapped;
+    remapped.reserve(item.glyphs.size());
+    for (size_t i = 0; i < item.glyphs.size(); ++i) {
+        Glyph& g = item.glyphs[i];
+        const int gid = substitute_gid_for_ucs(ctx, substitute, g.ucs);
+        if (gid < 0) {
             reason = "glyph missing in replacement font";
             return false;
         }
         g.gid = gid;
+        remapped.push_back(TextCluster{gid, static_cast<int>(i), 1});
     }
+    item.clusters = std::move(remapped);
     return true;
 }
 
@@ -864,8 +873,24 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             tm.e = gi.x;
             tm.f = gi.y;
             const fz_matrix gm = fz_concat(tm, ctm);
+            const fz_point origin = page_point(0.0f, 0.0f, gm);
+            const int glyph_index = static_cast<int>(item.glyphs.size());
+
+            // MuPDF 对“一个字形映射为多个 Unicode 字符”（连字）会在真实字形后追加
+            // gid=-1 的占位字符项，它们共享同一个绘制原点；归并为一个字形簇。
+            if (gi.gid < 0 && gi.ucs >= 0) {
+                item.glyphs.push_back(Glyph{gi.gid, gi.ucs, mm_x(dev, origin.x), mm_y(dev, origin.y)});
+                if (!item.clusters.empty()) {
+                    item.clusters.back().char_count++;
+                }
+                else {
+                    item.clusters.push_back(TextCluster{-1, glyph_index, 1});
+                }
+                continue;
+            }
+
             const float size = fz_matrix_expansion(gm);
-            if (i == 0) {
+            if (first_size == 0.0f) {
                 first_size = size;
                 const float xlen0 = std::sqrt(gm.a * gm.a + gm.b * gm.b);
                 if (xlen0 > 1e-6f) {
@@ -882,8 +907,8 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             if (gm.a * gm.d - gm.b * gm.c >= 0.0f) {
                 mirrored = true;
             }
-            const fz_point origin = page_point(0.0f, 0.0f, gm);
             item.glyphs.push_back(Glyph{gi.gid, gi.ucs, mm_x(dev, origin.x), mm_y(dev, origin.y)});
+            item.clusters.push_back(TextCluster{gi.gid, glyph_index, 1});
 
             const int ucs = gi.ucs;
             if (ucs <= 0 || ucs == 0xFFFD || ucs > 0x10FFFF) {
@@ -940,9 +965,21 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             continue;
         }
 
+        bool has_ligature_cluster = false;
+        for (const TextCluster& cluster : item.clusters) {
+            if (cluster.char_count > 1) {
+                has_ligature_cluster = true;
+                break;
+            }
+        }
         enum class FontAction { Embed, System, Substitute, Outline };
         FontAction action = FontAction::System;
         if (unmapped || is_type3 || mirrored) {
+            action = FontAction::Outline;
+        }
+        else if (has_ligature_cluster && item.embedded == nullptr &&
+                 dev->font_policy != OFDIUM_FONT_POLICY_PREFER_TEXT) {
+            // 非内嵌字体无法保证 GID 与阅读环境一致：多字符连字直接轮廓化以保持视觉一致。
             action = FontAction::Outline;
         }
         else if (item.embedded != nullptr) {

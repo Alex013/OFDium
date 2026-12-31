@@ -456,8 +456,10 @@ int main()
         CHECK(indexed_report.find("\"grade\": \"B\"") != std::string::npos);
         const std::string font_report = convert_expect_vector("embedded_font", "");
         CHECK(font_report.find("\"strategy\": \"embedded\"") != std::string::npos);
+        CHECK(font_report.find("\"subset\": true") != std::string::npos);
         CHECK(font_report.find("\"FONT_SYSTEM_REFERENCE\"") == std::string::npos);
         CHECK(font_report.find("\"warnings\": []") != std::string::npos);
+        CHECK(std::filesystem::file_size(work / "embedded_font.ofd") < 150000);
 
         // 显式回退夹具：AUTO 整页光栅回退（报告 C 级）与 VECTOR_ONLY 原因码/诊断（报告 D 级）。
         auto expect_auto_fallback = [&](const char* name, const char* reason) {
@@ -511,8 +513,10 @@ int main()
 
         const std::string cff_otf = convert_font_case("cff_opentype", OFDIUM_FONT_POLICY_AUTO, "cff_otf.ofd");
         CHECK(cff_otf.find("\"strategy\": \"embedded\"") != std::string::npos);
+        CHECK(cff_otf.find("\"subset\": true") != std::string::npos);
         CHECK(cff_otf.find("\"name\": \"NotoSans-Regular\"") != std::string::npos);
         CHECK(cff_otf.find("FONT_SYSTEM_REFERENCE") == std::string::npos);
+        CHECK(std::filesystem::file_size(work / "cff_otf.ofd") < 120000);
 
         const std::string cff_raw_auto = convert_font_case("cff_raw", OFDIUM_FONT_POLICY_AUTO, "cff_raw_auto.ofd");
         CHECK(cff_raw_auto.find("\"strategy\": \"system_reference\"") != std::string::npos);
@@ -527,6 +531,8 @@ int main()
             convert_font_case("cjk_substitute", OFDIUM_FONT_POLICY_PREFER_TEXT, "cjk_text.ofd");
         CHECK(cjk_text.find("\"name\": \"SourceHanSerifSC-Regular\"") != std::string::npos);
         CHECK(cjk_text.find("\"strategy\": \"substituted\"") != std::string::npos);
+        CHECK(cjk_text.find("\"subset\": true") != std::string::npos);
+        CHECK(std::filesystem::file_size(work / "cjk_text.ofd") < 12000000);  // 整字体约 18 MB
 
         const std::string unmapped = convert_font_case("unmapped_unicode", OFDIUM_FONT_POLICY_AUTO, "unmapped.ofd");
         CHECK(unmapped.find("UNICODE_UNMAPPED") != std::string::npos);

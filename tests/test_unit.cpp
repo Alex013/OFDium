@@ -1,10 +1,14 @@
 #include "model.h"
 #include "ofd_writer.h"
 
+#include <zlib.h>
+
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -19,6 +23,55 @@ void check(bool ok, const char* expr, int line)
 }
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
+
+uint16_t le16(const uint8_t* p)
+{
+    return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+
+uint32_t le32(const uint8_t* p)
+{
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+// 仅用于单元测试读取 OFD 内 XML：解析本 writer 生成的 stored/deflate ZIP 条目。
+bool zip_entry(const std::vector<uint8_t>& zip, const std::string& want, std::string& out)
+{
+    size_t pos = 0;
+    while (pos + 30 <= zip.size() && le32(zip.data() + pos) == 0x04034b50u) {
+        const uint16_t method = le16(zip.data() + pos + 8);
+        const uint32_t csize = le32(zip.data() + pos + 18);
+        const uint32_t usize = le32(zip.data() + pos + 22);
+        const uint16_t name_len = le16(zip.data() + pos + 26);
+        const uint16_t extra_len = le16(zip.data() + pos + 28);
+        const size_t header = pos + 30;
+        if (header + name_len + extra_len > zip.size()) return false;
+        const std::string name(reinterpret_cast<const char*>(zip.data() + header), name_len);
+        const size_t data = header + name_len + extra_len;
+        if (data + csize > zip.size()) return false;
+        if (name == want) {
+            out.assign(reinterpret_cast<const char*>(zip.data() + data), csize);
+            if (method == 0) return true;
+            if (method != 8) return false;
+            std::string inflated;
+            inflated.resize(usize);
+            z_stream zs{};
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+            zs.next_in = const_cast<Bytef*>(zip.data() + data);
+            zs.avail_in = csize;
+            zs.next_out = reinterpret_cast<Bytef*>(inflated.data());
+            zs.avail_out = usize;
+            const int rc = inflate(&zs, Z_FINISH);
+            inflateEnd(&zs);
+            if (rc != Z_STREAM_END) return false;
+            out = std::move(inflated);
+            return true;
+        }
+        pos = data + csize;
+    }
+    return false;
+}
 
 }  // namespace
 
@@ -201,6 +254,89 @@ int main()
         good.push_path(std::move(q));
         error.clear();
         CHECK(ofd::preflight_page(good, error));
+    }
+
+    // P3：CGTransform 连字（多字符 -> 单字形）与按绘制字形序列的 DeltaX。
+    {
+        auto font = std::make_shared<model::EmbeddedFont>();
+        font->bytes = {1, 2, 3, 4};
+        font->format = "ttf";
+        font->postscript_name = "UnitFont";
+        font->family = "UnitFont";
+
+        model::PageIR page;
+        page.width_mm = 100.0;
+        page.height_mm = 100.0;
+        model::TextOp t;
+        t.embedded = font;
+        t.size = 5.0;
+        t.fill = true;
+        t.color = model::Rgb{0, 0, 0};
+        t.glyphs = {model::Glyph{42, 'f', 10.0, 20.0}, model::Glyph{-1, 'i', 10.0, 20.0},
+                    model::Glyph{43, 'x', 15.0, 20.0}};
+        t.clusters = {model::TextCluster{42, 0, 2}, model::TextCluster{43, 2, 1}};
+        t.bbox[0] = 10.0;
+        t.bbox[1] = 15.0;
+        t.bbox[2] = 20.0;
+        t.bbox[3] = 25.0;
+        page.push_text(std::move(t));
+
+        const ofd::WriteResult r = ofd::build_ofd({page}, "0123456789abcdef0123456789abcdef");
+        CHECK(r.ok);
+        std::string xml;
+        CHECK(zip_entry(r.bytes, "Doc_0/Pages/Page_0/Content.xml", xml));
+        CHECK(xml.find("<ofd:CGTransform CodePosition=\"0\" CodeCount=\"2\" GlyphCount=\"1\">"
+                       "<ofd:Glyphs>42</ofd:Glyphs></ofd:CGTransform>") != std::string::npos);
+        CHECK(xml.find("<ofd:CGTransform CodePosition=\"2\" CodeCount=\"1\" GlyphCount=\"1\">"
+                       "<ofd:Glyphs>43</ofd:Glyphs></ofd:CGTransform>") != std::string::npos);
+        CHECK(xml.find(">fix</ofd:TextCode>") != std::string::npos);
+        CHECK(xml.find("DeltaX=\"5\"") != std::string::npos);
+        CHECK(xml.find("DeltaX=\"0") == std::string::npos);
+    }
+    {
+        model::PageIR page;
+        page.width_mm = 100.0;
+        page.height_mm = 100.0;
+        model::TextOp t;
+        t.size = 5.0;
+        t.fill = true;
+        t.color = model::Rgb{0, 0, 0};
+        t.glyphs = {model::Glyph{10, 'a', 10.0, 20.0}, model::Glyph{-1, 'b', 10.0, 20.0},
+                    model::Glyph{11, 'c', 15.0, 20.0}};
+        t.clusters = {model::TextCluster{10, 0, 2}, model::TextCluster{11, 2, 1}};
+        t.bbox[0] = 10.0;
+        t.bbox[1] = 15.0;
+        t.bbox[2] = 20.0;
+        t.bbox[3] = 25.0;
+        page.push_text(std::move(t));
+        const ofd::WriteResult r = ofd::build_ofd({page}, "0123456789abcdef0123456789abcdef");
+        CHECK(r.ok);
+        std::string xml;
+        CHECK(zip_entry(r.bytes, "Doc_0/Pages/Page_0/Content.xml", xml));
+        // 系统引用字体（未内嵌）不写 CGTransform，避免把源字体 GID 用于环境字体。
+        CHECK(xml.find("CGTransform") == std::string::npos);
+    }
+    {
+        model::PageIR page;
+        page.width_mm = 100.0;
+        page.height_mm = 100.0;
+        model::TextOp t;
+        t.size = 5.0;
+        t.fill = true;
+        t.color = model::Rgb{0, 0, 0};
+        t.glyphs = {model::Glyph{1, 'a', 10.0, 20.0}, model::Glyph{2, 'b', 15.0, 20.0},
+                    model::Glyph{3, 'c', 20.0, 20.0}};
+        t.bbox[0] = 10.0;
+        t.bbox[1] = 15.0;
+        t.bbox[2] = 25.0;
+        t.bbox[3] = 25.0;
+        page.push_text(std::move(t));
+        const ofd::WriteResult r = ofd::build_ofd({page}, "0123456789abcdef0123456789abcdef");
+        CHECK(r.ok);
+        std::string xml;
+        CHECK(zip_entry(r.bytes, "Doc_0/Pages/Page_0/Content.xml", xml));
+        CHECK(xml.find("CGTransform") == std::string::npos);
+        CHECK(xml.find("DeltaX=\"5 5\"") != std::string::npos);
     }
 
     if (g_failures != 0) {

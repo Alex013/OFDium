@@ -126,5 +126,15 @@ build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
 | `unmapped_unicode.pdf` | vector（无 ToUnicode，字形轮廓化） | outlined（UNICODE_UNMAPPED） | 0.61% / 0.61% / 0.52 | 0.74% / 0.74% / 0.76 | valid 0/0 |
 | `type3.pdf` | raster_fallback / `TYPE3_FONT` | — | 0.18% / 0.18% / 0.07 | 0.29% / 0.29% / 0.18 | valid 0/0 |
 
-- `PREFER_TEXT`（`simple.pdf` 拉丁）替换为 Noto Serif OTF（289,412 B），报告 `substituted` + `FONT_SUBSTITUTED`，OFDRW 差异约 1.20%；`PREFER_TEXT`（`cjk_substitute.pdf`）替换为 Source Han Serif SC OTF（23,613,432 B，从内置 TTC 提取），OFD 约 18.23 MB（整字体嵌入，待子集化）；`PREFER_VISUAL`（`simple.pdf`）全部字形轮廓化，报告 `outlined` + `FONT_OUTLINED`，OFDRW 差异约 0.67%。
-- 已知待优化：整字体嵌入与替换字体会显著增大输出体积；子集化、CGTransform 连字和文本抽取/位置误差指标留待后续阶段。
+- `PREFER_TEXT`（`simple.pdf` 拉丁）替换为 Noto Serif OTF（289,412 B），报告 `substituted` + `FONT_SUBSTITUTED`，OFDRW 差异约 1.20%；`PREFER_TEXT`（`cjk_substitute.pdf`）替换为 Source Han Serif SC OTF（23,613,432 B，从内置 TTC 提取），整字体嵌入时 OFD 约 18.23 MB；`PREFER_VISUAL`（`simple.pdf`）全部字形轮廓化，报告 `outlined` + `FONT_OUTLINED`，OFDRW 差异约 0.67%。
+
+### P3 收尾基线（2026-12-31，D-39：保留 GID 的子集化 + CGTransform）
+
+- Release 构建 `ctest --preset release` 4/4 通过；`python tools/ofdium_metrics.py --out out/metrics_p3_final` 27/27 通过（全部 18 XSD valid、zc310 strict valid，视觉指标与 P3 整字体基线一致）。
+- 体积与视觉回归：
+  - `embedded_font.pdf`：OFD 由整字体约 296 KB 降至 **10,355 B**（报告 `subset:true`），OFDRW 0.60%/0.45、zc310 1.74%/1.20 与基线一致。
+  - `cff_opentype.pdf`：OFD 由 187,783 B 降至 **93,787 B**（报告 `subset:true`），OFDRW 0.46%/0.33、zc310 0.56%/0.66 与基线一致。
+  - `PREFER_TEXT`（`simple.pdf`）：Noto Serif 子集后 OFD **96,412 B**。
+  - `PREFER_TEXT`（`cjk_substitute.pdf`，Source Han Serif SC CID-keyed CFF）：OFD 由 18.23 MB 降至 **约 6.67 MB**（报告 `subset:true`，保留的 Private/local subrs 约 8 MB 未裁剪），OFDRW 1.05%、zc310 1.24%（解压后字体 9.05 MB）。
+- `CGTransform` 连字：单元测试覆盖多字符→单字形 `CGTransform`/`Glyphs` 与按绘制字形序列的 `DeltaX`；非内嵌字体连字强制轮廓化、不写 GID。
+- 仍后置：文本抽取/位置误差指标、CID-keyed CFF local subrs 进一步裁剪。

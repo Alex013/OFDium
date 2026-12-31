@@ -70,6 +70,14 @@ struct Glyph {
     double oy = 0.0;
 };
 
+// 一个实际绘制的字形及其对应的字符序列。通常 1 个字符对应 1 个字形；
+// 连字（如 f+i 映射到单个 fi 字形）时 char_count > 1，需写 CGTransform。
+struct TextCluster {
+    int gid = -1;         // 源字体字形 ID（子集化保持 GID 不变）
+    int char_index = 0;   // 对应 Glyph 数组（字符序列）起始下标
+    int char_count = 1;
+};
+
 struct TextOp {
     std::string font_name;
     std::shared_ptr<const EmbeddedFont> embedded;  // 非空表示可嵌入字体（源嵌入或 PREFER_TEXT 替换字体）
@@ -91,7 +99,8 @@ struct TextOp {
     double dir_x = 1.0;  // 基线方向（页面坐标系单位向量）
     double dir_y = 0.0;
     double bbox[4] = {0, 0, 0, 0};
-    std::vector<Glyph> glyphs;
+    std::vector<Glyph> glyphs;         // 每字符一项（TextCode 字符来源）
+    std::vector<TextCluster> clusters; // 每绘制字形一项；空表示按 1:1 逐字符处理（兼容旧 IR）
 };
 
 struct ImageOp {

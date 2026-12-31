@@ -9,7 +9,9 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <new>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -276,6 +278,90 @@ void collect_font_reports(const PageIR& page, ReportPage& rp, Report& report)
     }
 }
 
+uint64_t fnv1a64_pipeline(const uint8_t* data, size_t len, uint64_t seed)
+{
+    uint64_t h = seed;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string font_content_key(const EmbeddedFont& ef)
+{
+    const uint64_t h1 = fnv1a64_pipeline(ef.bytes.data(), ef.bytes.size(), 1469598103934665603ULL);
+    const uint64_t h2 =
+        fnv1a64_pipeline(ef.bytes.data(), ef.bytes.size(), 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL);
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx|%zu|%s", static_cast<unsigned long long>(h1),
+                  static_cast<unsigned long long>(h2), ef.bytes.size(), ef.postscript_name.c_str());
+    return std::string(buf);
+}
+
+// 收集全部输出页使用的嵌入/替换字体并做保留 GID 的子集化；同一字体（按内容哈希合并）
+// 只子集一次，所有使用它的 TextOp 共享新字体程序。子集失败时保留整字体（不静默改变语义）。
+void optimize_embedded_fonts(std::vector<PageIR>& pages, std::set<std::string>& subset_names)
+{
+    struct FontGroup {
+        std::shared_ptr<const EmbeddedFont> source;
+        std::set<int> gids;
+    };
+    std::map<std::string, FontGroup> groups;
+    std::map<const EmbeddedFont*, std::string> pointer_keys;
+    for (const PageIR& page : pages) {
+        for (const TextOp& text : page.texts) {
+            if (text.embedded == nullptr || text.embedded->bytes.empty()) continue;
+            const EmbeddedFont* raw = text.embedded.get();
+            auto pk = pointer_keys.find(raw);
+            std::string key;
+            if (pk == pointer_keys.end()) {
+                key = font_content_key(*text.embedded);
+                pointer_keys.emplace(raw, key);
+            }
+            else {
+                key = pk->second;
+            }
+            FontGroup& group = groups[key];
+            if (!group.source) group.source = text.embedded;
+            if (!text.clusters.empty()) {
+                for (const TextCluster& cluster : text.clusters) {
+                    if (cluster.gid >= 0) group.gids.insert(cluster.gid);
+                }
+            }
+            else {
+                for (const Glyph& glyph : text.glyphs) {
+                    if (glyph.gid >= 0) group.gids.insert(glyph.gid);
+                }
+            }
+        }
+    }
+
+    std::map<std::string, std::shared_ptr<const EmbeddedFont>> replacements;
+    for (auto& [key, group] : groups) {
+        if (!group.source || group.gids.empty()) continue;
+        std::vector<int> gids(group.gids.begin(), group.gids.end());
+        std::vector<uint8_t> subset_bytes;
+        std::string error;
+        if (!engine::subset_font_program(*group.source, gids, subset_bytes, error)) continue;
+        auto font = std::make_shared<EmbeddedFont>(*group.source);
+        font->bytes = std::move(subset_bytes);
+        const std::string name = font->postscript_name.empty() ? font->family : font->postscript_name;
+        if (!name.empty()) subset_names.insert(name);
+        replacements.emplace(key, std::move(font));
+    }
+    if (replacements.empty()) return;
+    for (PageIR& page : pages) {
+        for (TextOp& text : page.texts) {
+            if (text.embedded == nullptr) continue;
+            const auto pk = pointer_keys.find(text.embedded.get());
+            if (pk == pointer_keys.end()) continue;
+            const auto it = replacements.find(pk->second);
+            if (it != replacements.end()) text.embedded = it->second;
+        }
+    }
+}
+
 std::string make_doc_id(uint64_t h1, uint64_t h2, uint32_t first_page, uint32_t last_page, ofdium_mode mode)
 {
     h1 ^= static_cast<uint64_t>(first_page) * 0x9E3779B97F4A7C15ULL;
@@ -501,6 +587,20 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
         }
         report.pages.push_back(std::move(rp));
         output_pages.push_back(std::move(fallback_page));
+    }
+
+    // 字体子集化在全部页捕获完成后统一做，跨页共享同一字体资源；失败则保留整字体。
+    std::set<std::string> subset_font_names;
+    optimize_embedded_fonts(output_pages, subset_font_names);
+    if (!subset_font_names.empty()) {
+        for (ReportPage& rp : report.pages) {
+            for (ReportFont& rf : rp.fonts) {
+                if ((rf.strategy == "embedded" || rf.strategy == "substituted") &&
+                    subset_font_names.count(rf.name) != 0) {
+                    rf.subset = true;
+                }
+            }
+        }
     }
 
     if (!progress.call(OFDIUM_STAGE_FINALIZING, 0)) {

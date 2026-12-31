@@ -17,7 +17,8 @@
 *.sdf
 *.ipch
 
-# 依赖缓存
+# 依赖缓存（MuPDF 商业 SDK 不纳入版本库）
+/third_party/mupdf/
 /vcpkg_installed/
 /vcpkg_cache/
 /packages/

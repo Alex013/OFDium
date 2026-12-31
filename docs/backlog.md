@@ -1,8 +1,8 @@
 # 未完成任务清单（Backlog）
 
 - 依据：`docs/07-roadmap-and-risks.md`、`docs/04-ofd-writer-design.md`、`docs/05-dll-api-design.md`、`docs/poc-report.md`、`docs/quality-baseline.md`
-- 状态说明：`[x]` 已完成并验证；`[ ]` 未完成；P2 矢量主链路已完成（2026-12-31）
-- 更新：2026-12-31（P1 完成、P2 启动）
+- 状态说明：`[x]` 已完成并验证；`[ ]` 未完成；P2 矢量主链路、P3 字体管线主体已完成（2026-12-31）
+- 更新：2026-12-31（P3 收尾完成，下一步 P4）
 
 ## P0 技术验证（已完成）
 
@@ -59,19 +59,20 @@
 - [x] **矢量覆盖率诊断**：`VECTOR_ONLY` 在错误信息与报告 `pages[].fallback_reasons` 列出该页全部原因码；报告增加 `pages[].grade` 与 `summary.grade_counts`（A/B/C/D 结构预判）
 - [x] **办公/教材/扫描三类样本**视觉质量基线更新到 P2：01 扫描件直通、02 29 页矢量、03 4 页嵌入字体；21 份固定夹具全部通过 zc310 strict 校验并记录 OFDRW/zc310 差异（见 `docs/quality-baseline.md`）
 
-## P3 字体管线（进行中）
+## P3 字体管线（主体完成，细微调后置）
 
 - [x] 嵌入字体完整流程：TrueType（`FontFile2`）与 OpenType/CFF（`FontFile3 /OpenType`）字体程序提取、内部 `name` 表校验、`FontName` 一致性、整字体嵌入（`.ttf`/`.otf`）
 - [x] CFF（`FontFile3` 裸 CFF/Type1）处理策略：OpenType/CFF 直接嵌入；裸 CFF/Type1 明确告警 `FONT_PROGRAM_UNUSABLE`，AUTO 回退系统引用、`PREFER_TEXT` 替换、`PREFER_VISUAL` 轮廓化
-- [ ] 子集化（先测试后启用；保留 GID/文本抽取/像素回归）——留待体积优化阶段（D-38）
+- [x] 子集化（保留 GID 映射；TrueType 清空未用 glyf/OpenType 重建 CharStrings；失败的字体保留整字体并报告 `subset:false`；跨页共享一次子集结果，见 D-39）：`embedded_font.pdf` 295 KB→10 KB、`cff_opentype.pdf` 188 KB→94 KB、PREFER_TEXT CJK 18.2 MB→6.7 MB；OFDRW/zc310 视觉指标与整字体基线持平
 - [x] 字体策略三选项完整实现：`AUTO` / `PREFER_TEXT` / `PREFER_VISUAL`（替换字体嵌入、轮廓化、报告策略与告警）
 - [x] 系统字体引用（D-17）：逻辑字体名/族名规范化与常见中文字体别名扩展（STSong/PingFang SC 等；商业阅读器矩阵按 D-37 取消）
 - [x] `PREFER_TEXT` 内置开源替换字体接入与许可证登记：拉丁 Noto Serif、CJK Source Han Serif SC（内置 TTC 子字体提取），见 `docs/third-party-notices.md`
 - [x] Type3、无 ToUnicode/CMap、竖排文字：Type3 无法轮廓化时显式回退 `TYPE3_FONT`；无 ToUnicode 字形轮廓化并记 `UNICODE_UNMAPPED`；竖排文字输出 `ReadDirection="90"` + `DeltaY`
-- [ ] `CGTransform` 连字（多字符对应单字形）映射
+- [x] `CGTransform` 连字（多字符对应单字形）映射：IR 字形簇 + `CodePosition/CodeCount/GlyphCount/Glyphs` 写出；仅内嵌/替换字体写 GID，`DeltaX/DeltaY` 按绘制字形序列计算；非内嵌字体连字轮廓化（D-39）
 - [x] 字体错误/告警细化：`FONT_PROGRAM_UNUSABLE`、`FONT_SUBSTITUTED`、`FONT_OUTLINED`、`UNICODE_UNMAPPED`
 - [x] 字体专项样本集：TrueType/OTF(CFF)/裸 CFF、未嵌入替换、Type3、无 ToUnicode、竖排（`tests/data/embedded_font.pdf`、`cff_opentype.pdf`、`cff_raw.pdf`、`cjk_substitute.pdf`、`vertical_text.pdf`、`unmapped_unicode.pdf`、`type3.pdf`）
-- [ ] 文本抽取/位置误差指标纳入自动度量（P3/P5 后续）
+- [ ] 文本抽取/位置误差指标纳入自动度量（后置到 P4/P5 微调窗口，按用户确认先收尾当前成果再进 P4）
+- [ ] 微调：CID-keyed CFF 的 Private/local subrs 进一步裁剪（当前保留原始 local subrs，大 CJK 子集仍有约 6–8 MB，收益有限后置）
 
 ## P4 高级图形与回退判定完善
 

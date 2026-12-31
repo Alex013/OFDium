@@ -106,6 +106,81 @@ std::string rgb_value(const Rgb& c)
            std::to_string(static_cast<int>(c.b));
 }
 
+// 实际绘制的字形引用（每项一个字形，可能覆盖多个 TextCode 字符）。
+struct DrawGlyph {
+    const Glyph* glyph = nullptr;
+    int gid = -1;
+    int char_index = 0;
+    int char_count = 1;
+};
+
+std::vector<DrawGlyph> collect_draw_glyphs(const TextOp& t)
+{
+    std::vector<DrawGlyph> out;
+    if (!t.clusters.empty()) {
+        out.reserve(t.clusters.size());
+        for (const TextCluster& c : t.clusters) {
+            if (c.char_index < 0 || static_cast<size_t>(c.char_index) >= t.glyphs.size()) continue;
+            out.push_back(DrawGlyph{&t.glyphs[static_cast<size_t>(c.char_index)], c.gid,
+                                    c.char_index, c.char_count > 0 ? c.char_count : 1});
+        }
+        return out;
+    }
+    // 兼容未填充 clusters 的旧 IR：按 1:1 逐字符绘制。
+    out.reserve(t.glyphs.size());
+    for (size_t i = 0; i < t.glyphs.size(); ++i) {
+        out.push_back(DrawGlyph{&t.glyphs[i], t.glyphs[i].gid, static_cast<int>(i), 1});
+    }
+    return out;
+}
+
+// 需要 CGTransform 的条件：存在多字符对应单字形的连字簇（仅内嵌/替换字体写 GID）。
+bool needs_cg_transform(const std::vector<DrawGlyph>& draws)
+{
+    for (const DrawGlyph& d : draws) {
+        if (d.char_count != 1) return true;
+    }
+    return false;
+}
+
+std::string cg_transform_xml(const std::vector<DrawGlyph>& draws)
+{
+    if (!needs_cg_transform(draws)) return {};
+    std::string out;
+    for (const DrawGlyph& d : draws) {
+        if (d.gid < 0) return {};  // 不可靠 GID 时不写变换，交由字体 cmap 回退
+    }
+    size_t i = 0;
+    while (i < draws.size()) {
+        if (draws[i].char_count != 1) {
+            // 多字符 -> 单字形（连字）。
+            out += "<ofd:CGTransform CodePosition=\"" + std::to_string(draws[i].char_index) +
+                   "\" CodeCount=\"" + std::to_string(draws[i].char_count) + "\" GlyphCount=\"1\"><ofd:Glyphs>" +
+                   std::to_string(draws[i].gid) + "</ofd:Glyphs></ofd:CGTransform>";
+            ++i;
+            continue;
+        }
+        // 合并连续的一对一映射，减少 XML 体积并兼容只按整段映射解析的阅读器。
+        const int start = draws[i].char_index;
+        std::string gids;
+        int codes = 0;
+        int glyphs = 0;
+        int expect = start;
+        while (i < draws.size() && draws[i].char_count == 1 && draws[i].char_index == expect) {
+            if (glyphs > 0) gids += ' ';
+            gids += std::to_string(draws[i].gid);
+            codes++;
+            glyphs++;
+            expect++;
+            ++i;
+        }
+        out += "<ofd:CGTransform CodePosition=\"" + std::to_string(start) + "\" CodeCount=\"" +
+               std::to_string(codes) + "\" GlyphCount=\"" + std::to_string(glyphs) + "\"><ofd:Glyphs>" + gids +
+               "</ofd:Glyphs></ofd:CGTransform>";
+    }
+    return out;
+}
+
 std::string alpha_value(double alpha)
 {
     long n = std::lround(alpha * 255.0);
@@ -540,6 +615,8 @@ std::string Builder::page_xml(const PageIR& page)
             if (ref.index >= page.texts.size()) continue;
             const TextOp& t = page.texts[ref.index];
             if (t.glyphs.empty()) continue;
+            const std::vector<DrawGlyph> draws = collect_draw_glyphs(t);
+            if (draws.empty()) continue;
             const int font_id = intern_font(t);
             const int id = alloc_id();
             const BoxMm box = box_from_bbox(t.bbox, 0.25);
@@ -554,19 +631,21 @@ std::string Builder::page_xml(const PageIR& page)
             const double uy = t.dir_y;
             const double vx = -uy;
             const double vy = ux;
+            const double g0x = draws[0].glyph->ox;
+            const double g0y = draws[0].glyph->oy;
             if (rotated) {
                 const double y0_local = t.size > 0.0 ? t.size : 1.0;
-                const double p0x = t.glyphs[0].ox - box.x;
-                const double p0y = t.glyphs[0].oy - box.y;
+                const double p0x = g0x - box.x;
+                const double p0y = g0y - box.y;
                 const double tx = p0x - y0_local * vx;
                 const double ty = p0y - y0_local * vy;
                 ctm_attr = " CTM=\"" + fmt_num(ux) + " " + fmt_num(uy) + " " + fmt_num(vx) + " " + fmt_num(vy) +
                            " " + fmt_num(tx) + " " + fmt_num(ty) + "\"";
                 first_x = 0.0;
                 first_y = y0_local;
-                for (size_t i = 1; i < t.glyphs.size(); ++i) {
-                    const double rx = t.glyphs[i].ox - t.glyphs[i - 1].ox;
-                    const double ry = t.glyphs[i].oy - t.glyphs[i - 1].oy;
+                for (size_t i = 1; i < draws.size(); ++i) {
+                    const double rx = draws[i].glyph->ox - draws[i - 1].glyph->ox;
+                    const double ry = draws[i].glyph->oy - draws[i - 1].glyph->oy;
                     const double dxi = rx * ux + ry * uy;
                     const double dyi = rx * vx + ry * vy;
                     if (i > 1) {
@@ -579,11 +658,11 @@ std::string Builder::page_xml(const PageIR& page)
                 }
             }
             else {
-                first_x = t.glyphs[0].ox - box.x;
-                first_y = t.glyphs[0].oy - box.y;
-                for (size_t i = 1; i < t.glyphs.size(); ++i) {
-                    const double dxi = t.glyphs[i].ox - t.glyphs[i - 1].ox;
-                    const double dyi = t.glyphs[i].oy - t.glyphs[i - 1].oy;
+                first_x = g0x - box.x;
+                first_y = g0y - box.y;
+                for (size_t i = 1; i < draws.size(); ++i) {
+                    const double dxi = draws[i].glyph->ox - draws[i - 1].glyph->ox;
+                    const double dyi = draws[i].glyph->oy - draws[i - 1].glyph->oy;
                     if (i > 1) {
                         dx += ' ';
                         dy += ' ';
@@ -607,8 +686,10 @@ std::string Builder::page_xml(const PageIR& page)
             obj += clips_xml(page, t.clip_set, box);
             if (t.fill) obj += "<ofd:FillColor Value=\"" + rgb_value(t.color) + "\"/>";
             if (t.stroke) obj += "<ofd:StrokeColor Value=\"" + rgb_value(t.color) + "\"/>";
+            // 只有内嵌/替换字体才写 CGTransform（GID 来自字体程序本身，系统引用不保证一致）。
+            if (t.embedded != nullptr) obj += cg_transform_xml(draws);
             obj += "<ofd:TextCode X=\"" + fmt_num(first_x) + "\" Y=\"" + fmt_num(first_y) + "\"";
-            if (t.glyphs.size() > 1) {
+            if (draws.size() > 1) {
                 if (!t.vertical) obj += " DeltaX=\"" + dx + "\"";
                 if (any_dy) obj += " DeltaY=\"" + dy + "\"";
             }
