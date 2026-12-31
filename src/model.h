@@ -130,6 +130,8 @@ struct Gradient {
     double end[2] = {0, 0};
     double start_radius = 0.0;
     double end_radius = 0.0;
+    double eccentricity = 0.0;  // 径向渐变椭圆离心率（焦距/长半轴），[0,1)
+    double angle = 0.0;         // 径向渐变椭圆长轴与页面 x 正向夹角（度）
     int extend = 0;  // OFD Extend 位图：1=起点方向，2=终点方向
     std::vector<ColorStop> stops;
 };

@@ -1398,22 +1398,52 @@ void cb_fill_shade(fz_context* ctx, fz_device* dev_, fz_shade* shade, fz_matrix 
         dev->page->add_fallback(reason::kShading);
         return;
     }
+    double radial_major_scale = scale;
     if (grad.radial) {
-        // OFD RadialShd 只描述正圆；PDF 着色空间经非均匀缩放/切变后会变成椭圆，需显式回退。
+        // PDF 径向渐变由圆定义，经任意仿射 CTM 后为同离心率/同倾角的椭圆；
+        // 用 OFD RadialShd 的 Eccentricity/Angle 原生表达（不再因非均匀缩放/切变回退）。
+        // A = kMm * [[a, c], [b, d]] 的奇异值给出椭圆半长轴缩放与离心率；
+        // 长轴方向取最大奇异值对应的右奇异向量经 A 映射后的页面方向。
         const double a = static_cast<double>(ctm.a);
         const double b = static_cast<double>(ctm.b);
         const double c = static_cast<double>(ctm.c);
         const double d = static_cast<double>(ctm.d);
-        const double l1 = std::hypot(a, b);
-        const double l2 = std::hypot(c, d);
-        const double dot = a * c + b * d;
-        const bool similarity = l1 > 1e-9 && l2 > 1e-9 &&
-                                std::fabs(l1 - l2) <= 1e-4 * std::max(l1, l2) &&
-                                std::fabs(dot) <= 1e-4 * l1 * l2;
-        if (!similarity) {
+        const double qxx = a * a + b * b;
+        const double qyy = c * c + d * d;
+        const double qxy = a * c + b * d;
+        const double half_diff = 0.5 * (qxx - qyy);
+        const double disc = std::sqrt(std::max(0.0, half_diff * half_diff + qxy * qxy));
+        const double trace_half = 0.5 * (qxx + qyy);
+        const double lmax = trace_half + disc;
+        const double lmin = trace_half - disc;
+        if (!(lmax > 1e-18) || !(lmin > 0.0) || !std::isfinite(lmax) || !std::isfinite(lmin)) {
             dev->page->add_fallback(reason::kShading);
             return;
         }
+        const double ratio = std::clamp(lmin / lmax, 0.0, 1.0);
+        if (ratio < 1.0 - 1e-12) {
+            grad.eccentricity = std::sqrt(std::max(0.0, 1.0 - ratio));
+            if (grad.eccentricity >= 1.0) grad.eccentricity = 0.999999;
+            double vx = 0.0;
+            double vy = 0.0;
+            if (std::fabs(qxy) > 1e-18 || std::fabs(qxx - qyy) > 1e-18) {
+                vx = lmax - qyy;
+                vy = qxy;
+                if (std::fabs(vx) + std::fabs(vy) < 1e-18) {
+                    vx = qxy;
+                    vy = lmax - qxx;
+                }
+            }
+            const double dx = a * vx + c * vy;
+            const double dy = b * vx + d * vy;
+            if (std::hypot(dx, dy) > 1e-15) {
+                double ang = std::atan2(dy, dx) * 180.0 / 3.14159265358979323846;
+                if (ang < 0.0) ang += 180.0;
+                if (ang >= 180.0) ang -= 180.0;
+                grad.angle = ang;
+            }
+        }
+        radial_major_scale = std::sqrt(lmax) * kMmPerPt;
     }
     if (cs != fz_device_rgb(ctx) && cs != fz_device_gray(ctx)) {
         dev->page->add_warning(reason::kColorConverted, "shading color space converted to RGB");
@@ -1425,8 +1455,8 @@ void cb_fill_shade(fz_context* ctx, fz_device* dev_, fz_shade* shade, fz_matrix 
         grad.start[1] = mm_y(dev, p0.y);
         grad.end[0] = mm_x(dev, p1.x);
         grad.end[1] = mm_y(dev, p1.y);
-        grad.start_radius = static_cast<double>(shade->u.l_or_r.coords[0][2]) * scale;
-        grad.end_radius = static_cast<double>(shade->u.l_or_r.coords[1][2]) * scale;
+        grad.start_radius = static_cast<double>(shade->u.l_or_r.coords[0][2]) * radial_major_scale;
+        grad.end_radius = static_cast<double>(shade->u.l_or_r.coords[1][2]) * radial_major_scale;
         if (grad.start_radius < 0.0) grad.start_radius = -grad.start_radius;
         if (grad.end_radius < 0.0) grad.end_radius = -grad.end_radius;
     }

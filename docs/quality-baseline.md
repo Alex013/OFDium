@@ -146,3 +146,7 @@ build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
   - 改造后：回退页 **0.87%**（13 页），`BLEND_MODE` 8、`GROUP_TRANSPARENCY`（alpha<1/挖空）4、`COMPLEX_CLIP` 1；`MIRRORED_TEXT` 已清零（12→0）。
 - 镜像文字样本 `corpus/11.pdf`（6 页，SimSun 系统引用）：OFD 全矢量输出，OFDRW 平均/最大 1.99%/2.69%、MAE 1.13；zc310 5.15%/6.20%、MAE 4.80（单一样本，环境字体与渲染器差异未进一步归类）。
 - 仍保留显式回退：非 Normal 混合模式、组 alpha<1/挖空组、退化/描边裁剪；待后续处理：大文件超时（性能/预算）、Pattern/软蒙版、图像编码长尾。
+
+#### P4 渐变补充（D-41）
+
+- 新增 `radial_shading_eccentric.pdf`（径向渐变经旋转 30° + x 方向 1.5 倍非均匀缩放）：OFD 输出 `RadialShd Eccentricity="0.745356" Angle="150"` 且全矢量；zc310 渲染与 PDF 差异 **0.48% / MAE 0.49**（符合 PDF）；OFDRW 2.5.5 忽略椭圆参数差异 63.86% / MAE 21.45，记为参考渲染器局限。

@@ -746,10 +746,14 @@ std::string Builder::page_xml(const PageIR& page)
             std::string shd;
             if (sh.gradient.radial) {
                 shd = "<ofd:RadialShd StartPoint=\"" + fmt_num(sh.gradient.start[0]) + " " +
-                      fmt_num(sh.gradient.start[1]) + "\" StartRadius=\"" + fmt_num(sh.gradient.start_radius) +
-                      "\" EndPoint=\"" + fmt_num(sh.gradient.end[0]) + " " + fmt_num(sh.gradient.end[1]) +
-                      "\" EndRadius=\"" + fmt_num(sh.gradient.end_radius) + "\" Extend=\"" +
-                      std::to_string(sh.gradient.extend) + "\">";
+                      fmt_num(sh.gradient.start[1]) + "\" StartRadius=\"" + fmt_num(sh.gradient.start_radius);
+                if (sh.gradient.eccentricity > 1e-9) {
+                    shd += "\" Eccentricity=\"" + fmt_num(sh.gradient.eccentricity, 6) + "\" Angle=\"" +
+                           fmt_num(sh.gradient.angle, 4);
+                }
+                shd += "\" EndPoint=\"" + fmt_num(sh.gradient.end[0]) + " " + fmt_num(sh.gradient.end[1]) +
+                       "\" EndRadius=\"" + fmt_num(sh.gradient.end_radius) + "\" Extend=\"" +
+                       std::to_string(sh.gradient.extend) + "\">";
             }
             else {
                 shd = "<ofd:AxialShd StartPoint=\"" + fmt_num(sh.gradient.start[0]) + " " +

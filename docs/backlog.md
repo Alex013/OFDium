@@ -76,7 +76,7 @@
 
 ## P4 高级图形与回退判定完善
 
-- [ ] 渐变完整映射：色标离散化、Extend、径向参数、网格/函数着色
+- [x] 渐变完整映射：色标离散化（17 色标）、Extend 位图、径向参数（任意仿射 CTM 的 `Eccentricity/Angle` 椭圆参数，D-41）；函数型/网格着色（type 1/4–7）结论为显式回退 `MESH_SHADING`（OFD Gouraud/LaGouraud 不完整覆盖其语义）
 - [x] Pattern/平铺图案、软蒙版、混合模式/透明组/隔离/挖空组的原生映射或逐项结论：normal 混合 + alpha=1 + 非挖空透明组（含隔离/声明色彩空间）等价展平（D-40）；Pattern/软蒙版/非 Normal 混合/alpha<1/挖空组保持显式回退（D-34）。镜像/反射文字改用 `TextObject CTM` 原生输出（D-40）
 - [x] 复杂裁剪（文字/图片/描边裁剪）完整判定与实现（P2 已实现文字/图片/偶奇裁剪；P4 结论：描边图案/渐变裁剪保持 `STROKE_CLIP`、退化裁剪保持 `COMPLEX_CLIP` 显式回退）
 - [ ] 图像编码长尾：JBIG2/CCITT/JPX、CMYK/ICC、异常掩码（当前经 MuPDF 解码转 PNG，已记录 `IMAGE_REENCODED`/`IMAGE_DECODE_FALLBACK`；专项优化后置）

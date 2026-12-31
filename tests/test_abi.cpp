@@ -438,6 +438,10 @@ int main()
         CHECK(shade_report.find("\"grade\": \"A\"") != std::string::npos);
         const std::string radial_report = convert_expect_vector("radial_shading", "");
         CHECK(radial_report.find("\"shadings\": 1") != std::string::npos);
+        const std::string radial_ecc_report = convert_expect_vector("radial_shading_eccentric", "");
+        CHECK(radial_ecc_report.find("\"shadings\": 1") != std::string::npos);
+        CHECK(radial_ecc_report.find("\"grade\": \"A\"") != std::string::npos);
+        CHECK(radial_ecc_report.find("SHADING") == std::string::npos);
         const std::string text_clip_report = convert_expect_vector("text_clip", "");
         CHECK(text_clip_report.find("\"clips\": 1") != std::string::npos);
         const std::string stroke_clip_report = convert_expect_vector("stroke_clip", "");
