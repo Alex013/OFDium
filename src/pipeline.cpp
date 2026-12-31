@@ -206,6 +206,7 @@ void make_full_page_image(PageIR& page, RenderedImage&& img)
     page.images.clear();
     page.paths.clear();
     page.texts.clear();
+    page.shadings.clear();
     page.z_order.clear();
     page.clip_sets.clear();
     page.fallback_reasons.clear();
@@ -229,27 +230,61 @@ ReportPage make_report_page(uint32_t out_index, uint32_t source_page, const std:
     return rp;
 }
 
+void append_page_warnings(const PageIR& page, ReportPage& rp, Report& report)
+{
+    for (const PageWarning& pw : page.warnings) {
+        ReportWarning rw;
+        rw.code = pw.code;
+        rw.has_page = false;
+        rw.message = pw.message;
+        rp.warnings.push_back(rw);
+        ReportWarning gw = rw;
+        gw.has_page = true;
+        gw.page = rp.source_page;
+        report.warnings.push_back(std::move(gw));
+    }
+}
+
 void collect_font_reports(const PageIR& page, ReportPage& rp, Report& report)
 {
-    std::vector<std::string> names;
+    struct FontEntry {
+        std::string key;
+        std::string name;
+        bool embedded = false;
+    };
+    std::vector<FontEntry> entries;
     for (const OpRef& ref : page.z_order) {
         if (ref.kind != OpKind::Text || ref.index >= page.texts.size()) continue;
         const TextOp& t = page.texts[ref.index];
+        if (t.embedded != nullptr && !t.embedded->bytes.empty()) {
+            const std::string name = !t.embedded->postscript_name.empty() ? t.embedded->postscript_name
+                                                                            : t.embedded->family;
+            const std::string key = "E|" + name;
+            bool exists = false;
+            for (const FontEntry& e : entries) exists = exists || e.key == key;
+            if (!exists) entries.push_back({key, name, true});
+            continue;
+        }
         std::string name = t.font_name;
         bool bold = t.bold;
         bool italic = t.italic;
         canonicalize_font(name, bold, italic);
         if (name.empty()) name = "Unknown";
-        if (std::find(names.begin(), names.end(), name) == names.end()) {
-            names.push_back(name);
-        }
+        const std::string key = "S|" + name;
+        bool exists = false;
+        for (const FontEntry& e : entries) exists = exists || e.key == key;
+        if (!exists) entries.push_back({key, name, false});
     }
-    for (const std::string& name : names) {
-        rp.fonts.push_back(ReportFont{name, "system_reference", false});
+    for (const FontEntry& e : entries) {
+        if (e.embedded) {
+            rp.fonts.push_back(ReportFont{e.name, "embedded", false});
+            continue;
+        }
+        rp.fonts.push_back(ReportFont{e.name, "system_reference", false});
         ReportWarning w;
         w.code = reason::kFontSystemReference;
         w.has_page = false;
-        w.message = "font '" + name + "' referenced from system fonts";
+        w.message = "font '" + e.name + "' referenced from system fonts";
         rp.warnings.push_back(w);
         ReportWarning gw = w;
         gw.has_page = true;
@@ -404,14 +439,23 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
         if (captured.operation_count() > options.max_ops_per_page) {
             captured.add_fallback(reason::kPageBudgetExceeded);
         }
+        if (captured.fallback_reasons.empty()) {
+            // 页级写出预检；失败时本页尚未进入最终资源池，等价于资源回滚后转整页回退。
+            std::string preflight_error;
+            if (!ofd::preflight_page(captured, preflight_error)) {
+                captured.add_fallback(reason::kVectorWriteFailed);
+            }
+        }
 
         if (captured.fallback_reasons.empty()) {
             ReportPage rp = make_report_page(out_idx, source_page_no, "vector", captured.scan_page, {}, 0,
                                              ReportObjects{static_cast<uint32_t>(captured.texts.size()),
                                                            static_cast<uint32_t>(captured.paths.size()),
-                                                           static_cast<uint32_t>(captured.images.size()), 0,
+                                                           static_cast<uint32_t>(captured.images.size()),
+                                                           static_cast<uint32_t>(captured.shadings.size()),
                                                            captured.counts.clips});
             collect_font_reports(captured, rp, report);
+            append_page_warnings(captured, rp, report);
             report.pages.push_back(std::move(rp));
             output_pages.push_back(std::move(captured));
             continue;
@@ -423,8 +467,10 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
             ReportPage rp = make_report_page(out_idx, source_page_no, "vector", captured.scan_page, reasons, 0,
                                              ReportObjects{static_cast<uint32_t>(captured.texts.size()),
                                                            static_cast<uint32_t>(captured.paths.size()),
-                                                           static_cast<uint32_t>(captured.images.size()), 0,
+                                                           static_cast<uint32_t>(captured.images.size()),
+                                                           static_cast<uint32_t>(captured.shadings.size()),
                                                            captured.counts.clips});
+            append_page_warnings(captured, rp, report);
             report.pages.push_back(std::move(rp));
             bool budget = std::find(reasons.begin(), reasons.end(), reason::kPageBudgetExceeded) != reasons.end();
             std::string reason_list;

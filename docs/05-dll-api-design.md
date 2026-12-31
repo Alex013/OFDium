@@ -322,13 +322,15 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
     "pages_raster_forced": 0,
     "scan_pages": 3,
     "warning_count": 4,
-    "fallback_reason_counts": { "BLEND_MODE": 1 }
+    "fallback_reason_counts": { "BLEND_MODE": 1 },
+    "grade_counts": { "A": 10, "B": 1, "C": 1, "D": 0 }
   },
   "pages": [
     {
       "index": 0,
       "source_page": 1,
       "mode": "vector",
+      "grade": "A",
       "scan_page": false,
       "fallback_reasons": [],
       "raster_dpi": 0,
@@ -365,8 +367,10 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 | `summary.scan_pages` | 判定为扫描件的页数（源页特征统计；`RASTER` 模式不做捕获时可用低成本判定或恒为 0，P1 基线时固化；同一判定在报告中保持一致） |
 | `summary.warning_count` | 顶层 `warnings[]` 条目数 |
 | `summary.fallback_reason_counts` | 原因码 → 含该原因码的页数；每页同一原因只计 1 次；键按字母升序输出 |
+| `summary.grade_counts` | 转换器侧结构预判等级页数分布 `{ "A", "B", "C", "D" }`；规则与 `pages[].grade` 一致；外部视觉/XSD 度量可在基线工具中追加最终等级 |
 | `pages[].index` / `source_page` | 输出页 0 起始序号（对应 `Page_0` 起）/ 源 PDF 1 起始页号 |
 | `pages[].mode` | `vector` / `raster_fallback` / `raster_forced` |
+| `pages[].grade` | 转换器侧结构预判等级：`A` = 矢量页且仅含信息级记录（允许 `FONT_SYSTEM_REFERENCE`、`IMAGE_REENCODED`、`RASTER_DPI_CLAMPED`）；`B` = 矢量页含降级告警（如 `COLOR_CONVERTED` 等）；`C` = `raster_fallback` 或 `raster_forced`；`D` = 未产出页或 `VECTOR_ONLY` 失败页（`mode=vector` 且 `fallback_reasons` 非空）。最终验收等级以 06 文档的视觉/文本/合规度量门禁为准 |
 | `pages[].scan_page` | 是否判定为扫描件页；回退/矢量模式用捕获分析，RASTER 模式按上条约定 |
 | `pages[].fallback_reasons` | 稳定原因码列表（04 文档 7.2 节），仅 `raster_fallback` 页非空；按原因码字母升序去重；`VECTOR_ONLY` 失败时报告记录触发页与原因 |
 | `pages[].raster_dpi` | 整页光栅化（含 AUTO 回退与 RASTER 模式）实际使用的整数 DPI；矢量页为 0 |

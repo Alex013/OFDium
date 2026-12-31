@@ -4,6 +4,7 @@
 #include <ofdium/ofdium.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -53,6 +54,14 @@ struct PathOp {
     double bbox[4] = {0, 0, 0, 0};  // x0 y0 x1 y1（含描边外扩）
 };
 
+struct EmbeddedFont {
+    std::vector<uint8_t> bytes;  // TrueType/OpenType 程序字节（P2 仅 FontFile2 TrueType）
+    std::string postscript_name;
+    std::string family;
+    bool bold = false;
+    bool italic = false;
+};
+
 struct Glyph {
     int gid = -1;
     int ucs = -1;
@@ -62,6 +71,7 @@ struct Glyph {
 
 struct TextOp {
     std::string font_name;
+    std::shared_ptr<const EmbeddedFont> embedded;  // 非空表示可嵌入字体
     bool bold = false;
     bool italic = false;
     bool serif = false;
@@ -95,7 +105,33 @@ struct ImageOp {
     bool rotated = false;
 };
 
-enum class OpKind : uint8_t { Path = 0, Text = 1, Image = 2 };
+enum class OpKind : uint8_t { Path = 0, Text = 1, Image = 2, Shading = 3 };
+
+struct ColorStop {
+    double position = 0.0;
+    Rgb color;
+};
+
+struct Gradient {
+    bool radial = false;
+    double start[2] = {0, 0};  // 页面毫米
+    double end[2] = {0, 0};
+    double start_radius = 0.0;
+    double end_radius = 0.0;
+    int extend = 0;  // OFD Extend 位图：1=起点方向，2=终点方向
+    std::vector<ColorStop> stops;
+};
+
+struct ShadingOp {
+    Gradient gradient;
+    int clip_set = -1;
+    double alpha = 1.0;
+};
+
+struct PageWarning {
+    std::string code;
+    std::string message;
+};
 
 struct OpRef {
     OpKind kind = OpKind::Path;
@@ -137,17 +173,21 @@ struct PageIR {
     std::vector<PathOp> paths;
     std::vector<TextOp> texts;
     std::vector<ImageOp> images;
+    std::vector<ShadingOp> shadings;
     std::vector<OpRef> z_order;  // 绘制顺序（从底到顶）
     std::vector<std::vector<ClipPath>> clip_sets;
 
     Counts counts;
     std::vector<std::string> fallback_reasons;  // 去重后的回退原因码
+    std::vector<PageWarning> warnings;
     bool scan_page = false;
 
     void add_fallback(std::string_view reason);
+    void add_warning(std::string_view code, std::string message);
     void push_path(PathOp&& op);
     void push_text(TextOp&& op);
     void push_image(ImageOp&& op);
+    void push_shading(ShadingOp&& op);
 
     uint32_t operation_count() const { return static_cast<uint32_t>(z_order.size()); }
 };
@@ -252,6 +292,10 @@ inline constexpr const char* kPattern = "PATTERN";
 inline constexpr const char* kGroupTransparency = "GROUP_TRANSPARENCY";
 inline constexpr const char* kBlendMode = "BLEND_MODE";
 inline constexpr const char* kShading = "SHADING";
+inline constexpr const char* kMeshShading = "MESH_SHADING";
+inline constexpr const char* kColorConverted = "COLOR_CONVERTED";
+inline constexpr const char* kImageReencoded = "IMAGE_REENCODED";
+inline constexpr const char* kComplexClip = "COMPLEX_CLIP";
 inline constexpr const char* kUnmappedUnicode = "UNMAPPED_UNICODE";
 inline constexpr const char* kImageDecodeFallback = "IMAGE_DECODE_FALLBACK";
 inline constexpr const char* kPageBudgetExceeded = "PAGE_BUDGET_EXCEEDED";

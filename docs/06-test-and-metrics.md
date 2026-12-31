@@ -104,6 +104,7 @@ PDF 侧渲染：使用固定版本 MuPDF 的 draw device，按同一页面范围
 - **打开成功率**：参考渲染器与阅读器打开率 100%。
 - **页面结构**：页数一致、页面毫米尺寸一致（容差如 ±0.05 mm，校准后确定）、图元计数分布（text/path/image/shading/clip）。
 - **过程**：`pages_vector` 占比、`pages_raster_fallback` 占比及原因直方图、扫描页数量、告警直方图、`VECTOR_WRITE_FAILED` 重试次数、输出/输入字节比、重编码图片数量。
+- **结构预判等级（报告内）**：转换器报告为每页输出 `pages[].grade` 与 `summary.grade_counts`（A/B/C/D），作为自动度量的输入；定义见 05 文档 3.7 节。A 级允许 `FONT_SYSTEM_REFERENCE`、`IMAGE_REENCODED` 等信息级记录，B 级为存在 `COLOR_CONVERTED` 等降级告警的矢量页，C 级为整页光栅页，D 级为未产出页/`VECTOR_ONLY` 失败页。外部视觉与 XSD 校验可将 A/B 进一步降级为 D，最终分布以基线度量工具为准。
 
 ### 5.4 性能与资源
 

@@ -1,7 +1,7 @@
 # 未完成任务清单（Backlog）
 
 - 依据：`docs/07-roadmap-and-risks.md`、`docs/04-ofd-writer-design.md`、`docs/05-dll-api-design.md`、`docs/poc-report.md`、`docs/quality-baseline.md`
-- 状态说明：`[x]` 已完成并验证；`[ ]` 未完成；P2 正在进行中
+- 状态说明：`[x]` 已完成并验证；`[ ]` 未完成；P2 矢量主链路已完成（2026-12-31）
 - 更新：2026-12-31（P1 完成、P2 启动）
 
 ## P0 技术验证（已完成）
@@ -49,15 +49,15 @@
 - [x] **旋转文字**：按基线方向写 `TextObject` 的 `CTM`（支持 0°/90°/180°/270° 与任意旋转；仅镜像 `MIRRORED_TEXT` 回退；`tests/data/rotated_text.pdf`）
 - [x] **旋转图片**：旋转/翻转放置图片的 `Boundary + CTM` 映射（`tests/data/rotated_image.pdf`，与 PDF 渲染差异 0.002%）
 - [x] **捕获设备状态安全**：把 `std::vector`/`std::map` 从 `calloc` 分配的 `CaptureDevice` 移入独立 `CaptureState`（修复 Debug STL 崩溃）
-- **复杂裁剪**：描边裁剪 `STROKE_CLIP`、文字裁剪 `TEXT_CLIP`、图片掩码裁剪 `IMAGE_CLIP`
-- [ ] **裁剪边界**：退化/空裁剪、裁剪区完全在对象外、多 Clip 组合与 `FillRule` 对照测试
-- [ ] **基础渐变**：轴向/径向渐变映射到 OFD（当前 `SHADING` 回退）
-- [ ] **图片透明度/掩码**：SMask/ImageMask 合成到 PNG alpha，或按规范输出二值掩码
-- [ ] **颜色空间**：CMYK/ICC/Indexed/专色转换到 OFD 可表达颜色空间，记录 `COLOR_CONVERTED`
-- [ ] **字体嵌入基础**：源 PDF 嵌入 TrueType 写 `<ofd:FontFile>`（`FontName` 与字体内部名一致）；CFF→OTF 与子集化衔接 P3
-- [ ] **AUTO 页内资源回滚与重试**：单页矢量写出失败时回滚资源池并改整页回退（`VECTOR_WRITE_FAILED`）
-- [ ] **矢量覆盖率诊断**：`VECTOR_ONLY` 准确列出每个未覆盖特性/原因码；A/B/C/D 分布统计
-- [ ] **办公/教材/扫描三类样本**视觉质量达标与基线扩充到更多页/文档
+- [x] **复杂裁剪**：文字裁剪（`TEXT_CLIP` 字形轮廓转 `ClipPath`）、图片软蒙版裁剪（`IMAGE_CLIP` 将 `/SMask` 烘焙进 PNG alpha）、描边裁剪（`STROKE_CLIP` 仅由描边图案/渐变触发，保持显式回退并纳入诊断）
+- [x] **裁剪边界**：退化/空裁剪（`COMPLEX_CLIP` 显式回退）、裁剪区完全在对象外、多 Clip 交集与偶奇 `FillRule` 归一化对照测试（`tests/data/clip_complex.pdf`、`clip_degenerate.pdf`）
+- [x] **基础渐变**：轴向/径向渐变映射到 OFD `AxialShd`/`RadialShd`（17 色标离散化、`Extend` 位图、颜色转换告警；径向非相似变换回退 `SHADING`；`tests/data/shading.pdf`、`radial_shading.pdf`）
+- [x] **图片透明度/掩码**：`/SMask` 与 `/ImageMask` 合成到 RGBA PNG alpha；极小图像/模板最近邻放大避免 OFDRW 双线性模糊（`tests/data/image_smask.pdf`、`image_stencil.pdf`）
+- [x] **颜色空间**：CMYK/Indexed/ICC/专色通过 MuPDF 转换到 RGB 并记录 `COLOR_CONVERTED`；矢量和图像路径均有夹具（`cmyk.pdf`、`cmyk_image.pdf`、`indexed_image.pdf`）
+- [x] **字体嵌入基础**：源 PDF 嵌入 TrueType（`FontFile2`）提取字体程序字节、解析 name 表并以内部 PostScript 名写 `FontName`/`<ofd:FontFile>`；报告 `strategy:"embedded"`（`tests/data/embedded_font.pdf`；CFF/子集化留在 P3）
+- [x] **AUTO 页内资源回滚与重试**：每页写出预检 `preflight_page` 在独立资源池中验证；失败页未登记资源，按 `VECTOR_WRITE_FAILED` 改整页回退（`VECTOR_ONLY` 直接报错）；非有限几何预检有单元测试
+- [x] **矢量覆盖率诊断**：`VECTOR_ONLY` 在错误信息与报告 `pages[].fallback_reasons` 列出该页全部原因码；报告增加 `pages[].grade` 与 `summary.grade_counts`（A/B/C/D 结构预判）
+- [x] **办公/教材/扫描三类样本**视觉质量基线更新到 P2：01 扫描件直通、02 29 页矢量、03 4 页嵌入字体；21 份固定夹具全部通过 zc310 strict 校验并记录 OFDRW/zc310 差异（见 `docs/quality-baseline.md`）
 
 ## P3 字体管线
 

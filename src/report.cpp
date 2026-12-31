@@ -62,6 +62,27 @@ const char* error_name(ofdium_error_code code)
     }
 }
 
+// 转换器侧的结构预判等级（A/B/C/D）；外部视觉/XSD 度量可在其基础上追加最终等级。
+// A：矢量页且仅含信息级记录（允许 FONT_SYSTEM_REFERENCE、IMAGE_REENCODED）；
+// B：矢量页但存在降级类告警（如 COLOR_CONVERTED 等）；C：整页光栅化；
+// D：未产出矢量/光栅页，或 VECTOR_ONLY 失败页。
+std::string page_grade(const model::ReportPage& p)
+{
+    if (p.mode == "vector") {
+        if (!p.fallback_reasons.empty()) return "D";
+        for (const model::ReportWarning& w : p.warnings) {
+            if (w.code == "FONT_SYSTEM_REFERENCE" || w.code == "IMAGE_REENCODED" ||
+                w.code == "RASTER_DPI_CLAMPED") {
+                continue;
+            }
+            return "B";
+        }
+        return "A";
+    }
+    if (p.mode == "raster_fallback" || p.mode == "raster_forced") return "C";
+    return "D";
+}
+
 }  // namespace
 
 std::string to_json(const model::Report& r)
@@ -71,11 +92,20 @@ std::string to_json(const model::Report& r)
     uint32_t pages_forced = 0;
     uint32_t scan_pages = 0;
     std::map<std::string, uint32_t> reason_counts;
+    uint32_t grade_a = 0;
+    uint32_t grade_b = 0;
+    uint32_t grade_c = 0;
+    uint32_t grade_d = 0;
     for (const model::ReportPage& p : r.pages) {
         if (p.mode == "vector") pages_vector++;
         else if (p.mode == "raster_fallback") pages_fallback++;
         else if (p.mode == "raster_forced") pages_forced++;
         if (p.scan_page) scan_pages++;
+        const std::string grade = page_grade(p);
+        if (grade == "A") grade_a++;
+        else if (grade == "B") grade_b++;
+        else if (grade == "C") grade_c++;
+        else grade_d++;
         // 每页同一原因码只计一次（按页去重）。
         std::vector<std::string> unique;
         for (const std::string& reason : p.fallback_reasons) {
@@ -118,7 +148,8 @@ std::string to_json(const model::Report& r)
         first_reason = false;
         os << "\"" << json_escape(reason) << "\": " << count;
     }
-    os << "} },\n";
+    os << "}, \"grade_counts\": { \"A\": " << grade_a << ", \"B\": " << grade_b << ", \"C\": " << grade_c
+       << ", \"D\": " << grade_d << " } },\n";
 
     os << "  \"pages\": [";
     for (size_t i = 0; i < r.pages.size(); ++i) {
@@ -126,8 +157,8 @@ std::string to_json(const model::Report& r)
         os << (i == 0 ? "\n" : ",\n");
         os << "    {\n";
         os << "      \"index\": " << p.index << ", \"source_page\": " << p.source_page << ", \"mode\": \""
-           << json_escape(p.mode) << "\", \"scan_page\": " << (p.scan_page ? "true" : "false")
-           << ", \"fallback_reasons\": [";
+           << json_escape(p.mode) << "\", \"grade\": \"" << page_grade(p) << "\", \"scan_page\": "
+           << (p.scan_page ? "true" : "false") << ", \"fallback_reasons\": [";
         for (size_t j = 0; j < p.fallback_reasons.size(); ++j) {
             if (j > 0) os << ", ";
             os << "\"" << json_escape(p.fallback_reasons[j]) << "\"";

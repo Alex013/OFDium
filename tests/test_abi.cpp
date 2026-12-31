@@ -286,36 +286,41 @@ int main()
         CHECK(cr.find("\"raster_dpi\": 300") == std::string::npos);
     }
 
-    // 5) AUTO 回退与 VECTOR_ONLY 报错。
+    // 5) AUTO 回退（PATTERN）与 VECTOR_ONLY 报错。
     {
         char err[512] = {0};
         ofdium_options opt;
         ofdium_options_init(&opt);
-        const std::filesystem::path report = work / "shading_auto_report.json";
+        const std::filesystem::path report = work / "pattern_auto_report.json";
         const std::string rp = acp(report);
         opt.report_path = rp.c_str();
-        const std::filesystem::path out = work / "shading_auto.ofd";
-        CHECK(convert(shading, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+        const std::filesystem::path out = work / "pattern_auto.ofd";
+        const std::filesystem::path pattern = data_dir() / "pattern_fill.pdf";
+        CHECK(convert(pattern, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
         const std::string r = read_text(report);
         CHECK(r.find("\"pages_raster_fallback\": 1") != std::string::npos);
         CHECK(r.find("\"mode\": \"raster_fallback\"") != std::string::npos);
-        CHECK(r.find("\"SHADING\": 1") != std::string::npos);
+        CHECK(r.find("\"PATTERN\": 1") != std::string::npos);
+        CHECK(r.find("\"grade\": \"C\"") != std::string::npos);
+        CHECK(r.find("\"grade_counts\": { \"A\": 0, \"B\": 0, \"C\": 1, \"D\": 0 }") != std::string::npos);
 
         ofdium_options vector_opt;
         ofdium_options_init(&vector_opt);
         vector_opt.mode = OFDIUM_MODE_VECTOR_ONLY;
-        const std::filesystem::path vreport = work / "shading_vector_report.json";
+        const std::filesystem::path vreport = work / "pattern_vector_report.json";
         const std::string vrp = acp(vreport);
         vector_opt.report_path = vrp.c_str();
-        const std::filesystem::path vout = work / "shading_vector.ofd";
+        const std::filesystem::path vout = work / "pattern_vector.ofd";
         err[0] = '\0';
-        CHECK(convert(shading, vout, &vector_opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
-        CHECK(std::strstr(err, "SHADING") != nullptr);
+        CHECK(convert(pattern, vout, &vector_opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+        CHECK(std::strstr(err, "PATTERN") != nullptr);
         CHECK(std::strstr(err, "page 1") != nullptr);
         CHECK(!std::filesystem::exists(vout));
         const std::string vr = read_text(vreport);
         CHECK(vr.find("\"error\": \"UNSUPPORTED_FEATURE\"") != std::string::npos);
-        CHECK(vr.find("\"SHADING\"") != std::string::npos);
+        CHECK(vr.find("\"PATTERN\"") != std::string::npos);
+        CHECK(vr.find("\"grade\": \"D\"") != std::string::npos);
+        CHECK(vr.find("\"grade_counts\": { \"A\": 0, \"B\": 0, \"C\": 0, \"D\": 1 }") != std::string::npos);
     }
 
     // 5.1) 旋转页面/旋转文字/旋转图片走矢量（P2）。
@@ -337,6 +342,92 @@ int main()
             CHECK(r.find("ROTATED_IMAGE") == std::string::npos);
             CHECK(starts_with_pk(out));
         }
+    }
+
+    // 5.2) P2：渐变、裁剪、SMask/ImageMask、颜色转换、字体嵌入。
+    {
+        char err[512] = {0};
+        auto convert_expect_vector = [&](const char* name, const std::string& expect_warning) {
+            const std::filesystem::path in = data_dir() / (std::string(name) + ".pdf");
+            const std::filesystem::path out = work / (std::string(name) + ".ofd");
+            const std::filesystem::path report = work / (std::string(name) + "_report.json");
+            ofdium_options opt;
+            ofdium_options_init(&opt);
+            const std::string rp = acp(report);
+            opt.report_path = rp.c_str();
+            CHECK(convert(in, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+            const std::string r = read_text(report);
+            CHECK(r.find("\"pages_vector\": 1") != std::string::npos);
+            CHECK(r.find("\"pages_raster_fallback\": 0") != std::string::npos);
+            if (!expect_warning.empty()) {
+                CHECK(r.find("\"" + expect_warning + "\"") != std::string::npos);
+            }
+            CHECK(starts_with_pk(out));
+            return r;
+        };
+        const std::string shade_report = convert_expect_vector("shading", "");
+        CHECK(shade_report.find("\"shadings\": 1") != std::string::npos);
+        CHECK(shade_report.find("\"grade\": \"A\"") != std::string::npos);
+        const std::string radial_report = convert_expect_vector("radial_shading", "");
+        CHECK(radial_report.find("\"shadings\": 1") != std::string::npos);
+        const std::string text_clip_report = convert_expect_vector("text_clip", "");
+        CHECK(text_clip_report.find("\"clips\": 1") != std::string::npos);
+        const std::string stroke_clip_report = convert_expect_vector("stroke_clip", "");
+        CHECK(stroke_clip_report.find("\"clips\": 1") != std::string::npos);
+        const std::string complex_clip_report = convert_expect_vector("clip_complex", "");
+        CHECK(complex_clip_report.find("\"clips\": 3") != std::string::npos);
+        convert_expect_vector("image_smask", "IMAGE_REENCODED");
+        const std::string stencil_report = convert_expect_vector("image_stencil", "IMAGE_REENCODED");
+        CHECK(stencil_report.find("\"grade\": \"A\"") != std::string::npos);
+        const std::string cmyk_report = convert_expect_vector("cmyk", "COLOR_CONVERTED");
+        CHECK(cmyk_report.find("\"grade\": \"B\"") != std::string::npos);
+        const std::string cmyk_image_report = convert_expect_vector("cmyk_image", "COLOR_CONVERTED");
+        CHECK(cmyk_image_report.find("\"IMAGE_REENCODED\"") != std::string::npos);
+        CHECK(cmyk_image_report.find("\"grade\": \"B\"") != std::string::npos);
+        const std::string indexed_report = convert_expect_vector("indexed_image", "COLOR_CONVERTED");
+        CHECK(indexed_report.find("\"grade\": \"B\"") != std::string::npos);
+        const std::string font_report = convert_expect_vector("embedded_font", "");
+        CHECK(font_report.find("\"strategy\": \"embedded\"") != std::string::npos);
+        CHECK(font_report.find("\"FONT_SYSTEM_REFERENCE\"") == std::string::npos);
+        CHECK(font_report.find("\"warnings\": []") != std::string::npos);
+
+        // 显式回退夹具：AUTO 整页光栅回退（报告 C 级）与 VECTOR_ONLY 原因码/诊断（报告 D 级）。
+        auto expect_auto_fallback = [&](const char* name, const char* reason) {
+            const std::filesystem::path in = data_dir() / (std::string(name) + ".pdf");
+            const std::filesystem::path out = work / (std::string(name) + "_auto.ofd");
+            const std::filesystem::path report = work / (std::string(name) + "_auto_report.json");
+            ofdium_options opt;
+            ofdium_options_init(&opt);
+            const std::string rp = acp(report);
+            opt.report_path = rp.c_str();
+            CHECK(convert(in, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+            const std::string r = read_text(report);
+            CHECK(r.find("\"pages_raster_fallback\": 1") != std::string::npos);
+            CHECK(r.find("\"mode\": \"raster_fallback\"") != std::string::npos);
+            CHECK(r.find("\"grade\": \"C\"") != std::string::npos);
+            CHECK(r.find("\"" + std::string(reason) + "\": 1") != std::string::npos);
+            CHECK(starts_with_pk(out));
+
+            ofdium_options vopt;
+            ofdium_options_init(&vopt);
+            vopt.mode = OFDIUM_MODE_VECTOR_ONLY;
+            const std::filesystem::path vreport = work / (std::string(name) + "_vector_report.json");
+            const std::string vrp = acp(vreport);
+            vopt.report_path = vrp.c_str();
+            const std::filesystem::path vout = work / (std::string(name) + "_vector.ofd");
+            err[0] = '\0';
+            CHECK(convert(in, vout, &vopt, nullptr, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+            CHECK(std::strstr(err, reason) != nullptr);
+            CHECK(std::strstr(err, "page 1") != nullptr);
+            CHECK(!std::filesystem::exists(vout));
+            const std::string vr = read_text(vreport);
+            CHECK(vr.find("\"error\": \"UNSUPPORTED_FEATURE\"") != std::string::npos);
+            CHECK(vr.find("\"" + std::string(reason) + "\"") != std::string::npos);
+            CHECK(vr.find("\"grade\": \"D\"") != std::string::npos);
+        };
+        expect_auto_fallback("clip_degenerate", "COMPLEX_CLIP");
+        expect_auto_fallback("stroke_shading_clip", "STROKE_CLIP");
+        expect_auto_fallback("group_softmask", "SOFT_MASK");
     }
 
     // 6) 页范围、密码、IO/OPEN_PDF。
@@ -486,7 +577,8 @@ int main()
         ofdium_options vopt;
         ofdium_options_init(&vopt);
         vopt.mode = OFDIUM_MODE_VECTOR_ONLY;
-        CHECK(convert(shading, existing, &vopt, nullptr, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+        const std::filesystem::path pattern = data_dir() / "pattern_fill.pdf";
+        CHECK(convert(pattern, existing, &vopt, nullptr, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
         CHECK(read_text(existing) == "KEEP-ME");
     }
 

@@ -1,6 +1,9 @@
 #include "model.h"
+#include "ofd_writer.h"
 
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 namespace {
@@ -112,6 +115,76 @@ int main()
         CHECK(json.find("\"error\": \"OK\"") != std::string::npos);
         CHECK(json.find("\"pages_written\": 0") != std::string::npos);
         CHECK(json.find("quote \\\" test") != std::string::npos);
+        CHECK(json.find("\"grade\": \"A\"") != std::string::npos);
+        CHECK(json.find("\"grade_counts\": { \"A\": 1, \"B\": 0, \"C\": 0, \"D\": 0 }") != std::string::npos);
+    }
+
+    // 报告结构分级：B（降级告警）、C（整页光栅）、D（VECTOR_ONLY 失败页）。
+    {
+        model::Report report;
+        model::ReportPage a;
+        a.index = 0;
+        a.source_page = 1;
+        a.mode = "vector";
+        a.warnings.push_back(model::ReportWarning{"FONT_SYSTEM_REFERENCE", false, 0, ""});
+        model::ReportPage b;
+        b.index = 1;
+        b.source_page = 2;
+        b.mode = "vector";
+        b.warnings.push_back(model::ReportWarning{"COLOR_CONVERTED", false, 0, ""});
+        model::ReportPage c;
+        c.index = 2;
+        c.source_page = 3;
+        c.mode = "raster_fallback";
+        c.fallback_reasons.push_back("PATTERN");
+        model::ReportPage d;
+        d.index = 3;
+        d.source_page = 4;
+        d.mode = "vector";
+        d.fallback_reasons.push_back("SOFT_MASK");
+        report.pages = {a, b, c, d};
+        const std::string json = report::to_json(report);
+        CHECK(json.find("\"grade\": \"A\"") != std::string::npos);
+        CHECK(json.find("\"grade\": \"B\"") != std::string::npos);
+        CHECK(json.find("\"grade\": \"C\"") != std::string::npos);
+        CHECK(json.find("\"grade\": \"D\"") != std::string::npos);
+        CHECK(json.find("\"grade_counts\": { \"A\": 1, \"B\": 1, \"C\": 1, \"D\": 1 }") != std::string::npos);
+    }
+
+    // AUTO 页级写出预检：非有限几何必须被捕获，供 planner 回滚并转整页回退。
+    {
+        model::PageIR bad;
+        bad.width_mm = 100.0;
+        bad.height_mm = 100.0;
+        model::PathOp p;
+        p.fill = true;
+        p.cmds.push_back(model::PathCmd{'M', 2,
+                                        {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 0.0, 0.0, 0.0}});
+        p.cmds.push_back(model::PathCmd{'L', 2, {10.0, 0.0, 0.0, 0.0, 0.0, 0.0}});
+        p.bbox[0] = 0.0;
+        p.bbox[1] = 0.0;
+        p.bbox[2] = 10.0;
+        p.bbox[3] = 10.0;
+        bad.push_path(std::move(p));
+        std::string error;
+        CHECK(!ofd::preflight_page(bad, error));
+        CHECK(error.find("non-finite") != std::string::npos);
+
+        model::PageIR good;
+        good.width_mm = 100.0;
+        good.height_mm = 100.0;
+        model::PathOp q;
+        q.fill = true;
+        q.cmds.push_back(model::PathCmd{'M', 2, {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}});
+        q.cmds.push_back(model::PathCmd{'L', 2, {10.0, 0.0, 0.0, 0.0, 0.0, 0.0}});
+        q.cmds.push_back(model::PathCmd{'L', 2, {10.0, 10.0, 0.0, 0.0, 0.0, 0.0}});
+        q.bbox[0] = 0.0;
+        q.bbox[1] = 0.0;
+        q.bbox[2] = 10.0;
+        q.bbox[3] = 10.0;
+        good.push_path(std::move(q));
+        error.clear();
+        CHECK(ofd::preflight_page(good, error));
     }
 
     if (g_failures != 0) {

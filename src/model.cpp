@@ -13,6 +13,17 @@ void PageIR::add_fallback(std::string_view reason_value)
     }
 }
 
+void PageIR::add_warning(std::string_view code, std::string message)
+{
+    const std::string code_str(code);
+    for (const PageWarning& w : warnings) {
+        if (w.code == code_str && w.message == message) {
+            return;
+        }
+    }
+    warnings.push_back(PageWarning{code_str, std::move(message)});
+}
+
 void PageIR::push_path(PathOp&& op)
 {
     const uint32_t index = static_cast<uint32_t>(paths.size());
@@ -39,6 +50,14 @@ void PageIR::push_image(ImageOp&& op)
     images.push_back(std::move(op));
     z_order.push_back(OpRef{OpKind::Image, index});
     counts.images++;
+}
+
+void PageIR::push_shading(ShadingOp&& op)
+{
+    const uint32_t index = static_cast<uint32_t>(shadings.size());
+    shadings.push_back(std::move(op));
+    z_order.push_back(OpRef{OpKind::Shading, index});
+    counts.shadings++;
 }
 
 namespace {

@@ -17,11 +17,24 @@ namespace {
 
 using namespace ofdium::model;
 
+struct CapturedFontInfo {
+    std::string family;
+    std::string ps_name;
+    std::shared_ptr<const EmbeddedFont> embedded;
+};
+
+struct SoftMask {
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> alpha;
+};
+
 // 非平凡 C++ 状态放在独立对象里，不放进由 MuPDF calloc 分配的 CaptureDevice。
 struct CaptureState {
     std::vector<ClipPath> clip_stack;
     std::vector<bool> clip_supported;
-    std::map<std::string, std::string> font_families;
+    std::vector<std::shared_ptr<SoftMask>> clip_masks;  // 与 clip_supported 对齐；软图片掩码裁剪
+    std::map<std::string, CapturedFontInfo> fonts;
 };
 
 struct CaptureDevice {
@@ -56,6 +69,271 @@ void update_clip_snapshot(CaptureDevice* dev)
     }
     dev->page->clip_sets.push_back(dev->state->clip_stack);
     dev->current_clip_set = static_cast<int>(dev->page->clip_sets.size()) - 1;
+}
+
+// ---------- 偶奇裁剪路径归一化 ----------
+// 参考渲染器对 Clip/Area/Path 的 Rule="Even-Odd" 支持不一致（常按 NonZero 处理）。
+// 对偶奇裁剪路径按轮廓包含深度重定向：偶数层正向、奇数层反向，再用 NonZero 写出，
+// 对嵌套/分离的简单轮廓与 Even-Odd 等价，且与 zc310/OFDRW 均兼容。
+
+struct FlatPoint {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+struct ClipContour {
+    std::vector<PathCmd> cmds;
+    std::vector<FlatPoint> poly;
+    double area2 = 0.0;
+    bool closed = false;
+};
+
+void append_bezier_samples(std::vector<FlatPoint>& poly, double x0, double y0, double x1, double y1, double x2,
+                           double y2, double x3, double y3)
+{
+    constexpr int kSamples = 8;
+    for (int i = 1; i <= kSamples; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(kSamples);
+        const double u = 1.0 - t;
+        const double b0 = u * u * u;
+        const double b1 = 3.0 * u * u * t;
+        const double b2 = 3.0 * u * t * t;
+        const double b3 = t * t * t;
+        poly.push_back(FlatPoint{b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3,
+                                 b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3});
+    }
+}
+
+bool parse_contours(const std::vector<PathCmd>& cmds, std::vector<ClipContour>& out)
+{
+    out.clear();
+    for (const PathCmd& c : cmds) {
+        if (c.op == 'M') {
+            ClipContour contour;
+            contour.cmds.push_back(c);
+            contour.poly.push_back(FlatPoint{c.p[0], c.p[1]});
+            out.push_back(std::move(contour));
+        }
+        else if (c.op == 'L' || c.op == 'B') {
+            if (out.empty()) continue;
+            ClipContour& cur = out.back();
+            const FlatPoint prev = cur.poly.empty() ? FlatPoint{c.p[0], c.p[1]} : cur.poly.back();
+            cur.cmds.push_back(c);
+            if (c.op == 'L') {
+                cur.poly.push_back(FlatPoint{c.p[0], c.p[1]});
+            }
+            else {
+                append_bezier_samples(cur.poly, prev.x, prev.y, c.p[0], c.p[1], c.p[2], c.p[3], c.p[4], c.p[5]);
+            }
+        }
+        else if (c.op == 'C') {
+            if (!out.empty()) {
+                out.back().closed = true;
+                out.back().cmds.push_back(c);
+            }
+        }
+    }
+    for (ClipContour& cnt : out) {
+        // 去掉重复的闭合点，避免零长度边影响面积与反向。
+        while (cnt.poly.size() > 1 && std::fabs(cnt.poly.front().x - cnt.poly.back().x) < 1e-9 &&
+               std::fabs(cnt.poly.front().y - cnt.poly.back().y) < 1e-9) {
+            cnt.poly.pop_back();
+        }
+        double area2 = 0.0;
+        const size_t n = cnt.poly.size();
+        for (size_t i = 0; i < n; ++i) {
+            const FlatPoint& a = cnt.poly[i];
+            const FlatPoint& b = cnt.poly[(i + 1) % n];
+            area2 += a.x * b.y - b.x * a.y;
+        }
+        cnt.area2 = area2;
+    }
+    return !out.empty();
+}
+
+bool point_in_contour(const FlatPoint& p, const ClipContour& c)
+{
+    bool inside = false;
+    const size_t n = c.poly.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        const FlatPoint& a = c.poly[i];
+        const FlatPoint& b = c.poly[j];
+        if (((a.y > p.y) != (b.y > p.y)) &&
+            (p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+std::vector<PathCmd> reverse_contour(const ClipContour& c)
+{
+    struct Seg {
+        char op = 'L';
+        double start[2] = {0, 0};
+        double end[2] = {0, 0};
+        double c1[2] = {0, 0};
+        double c2[2] = {0, 0};
+    };
+    std::vector<Seg> segs;
+    if (c.cmds.empty()) return {};
+    double cur[2] = {c.cmds.front().p[0], c.cmds.front().p[1]};
+    for (size_t i = 1; i < c.cmds.size(); ++i) {
+        const PathCmd& cmd = c.cmds[i];
+        if (cmd.op == 'C') continue;
+        Seg s;
+        s.op = cmd.op;
+        s.start[0] = cur[0];
+        s.start[1] = cur[1];
+        if (cmd.op == 'L') {
+            s.end[0] = cmd.p[0];
+            s.end[1] = cmd.p[1];
+        }
+        else if (cmd.op == 'B') {
+            s.c1[0] = cmd.p[0];
+            s.c1[1] = cmd.p[1];
+            s.c2[0] = cmd.p[2];
+            s.c2[1] = cmd.p[3];
+            s.end[0] = cmd.p[4];
+            s.end[1] = cmd.p[5];
+        }
+        else {
+            continue;
+        }
+        cur[0] = s.end[0];
+        cur[1] = s.end[1];
+        segs.push_back(s);
+    }
+    if (segs.empty()) return {};
+    std::vector<PathCmd> rev;
+    PathCmd mv;
+    mv.op = 'M';
+    mv.n = 2;
+    mv.p[0] = segs.back().end[0];
+    mv.p[1] = segs.back().end[1];
+    rev.push_back(mv);
+    for (auto it = segs.rbegin(); it != segs.rend(); ++it) {
+        PathCmd cmd;
+        cmd.op = it->op;
+        if (it->op == 'L') {
+            cmd.n = 2;
+            cmd.p[0] = it->start[0];
+            cmd.p[1] = it->start[1];
+        }
+        else {
+            cmd.op = 'B';
+            cmd.n = 6;
+            cmd.p[0] = it->c2[0];
+            cmd.p[1] = it->c2[1];
+            cmd.p[2] = it->c1[0];
+            cmd.p[3] = it->c1[1];
+            cmd.p[4] = it->start[0];
+            cmd.p[5] = it->start[1];
+        }
+        rev.push_back(cmd);
+    }
+    if (c.closed) {
+        PathCmd close;
+        close.op = 'C';
+        close.n = 0;
+        rev.push_back(close);
+    }
+    return rev;
+}
+
+// 返回 false 表示轮廓退化或无法安全归一化，调用方应回退 COMPLEX_CLIP。
+bool normalize_even_odd_clip(std::vector<PathCmd>& cmds)
+{
+    std::vector<ClipContour> contours;
+    if (!parse_contours(cmds, contours)) return false;
+    std::vector<size_t> active;
+    for (size_t i = 0; i < contours.size(); ++i) {
+        if (contours[i].poly.size() >= 3 && std::fabs(contours[i].area2) > 1e-12) {
+            active.push_back(i);
+        }
+    }
+    if (active.empty()) return false;
+    // 只有一个非退化轮廓时，偶奇与非零对简单闭合轮廓等价，直接按偶奇原样保留也可；
+    // 为兼容对 Rule 支持不全的渲染器，这里同样写成正向 NonZero。
+    std::vector<PathCmd> normalized;
+    for (size_t idx : active) {
+        const ClipContour& c = contours[idx];
+        const FlatPoint probe = c.poly.front();
+        int depth = 0;
+        for (size_t other : active) {
+            if (other == idx) continue;
+            if (point_in_contour(probe, contours[other])) ++depth;
+        }
+        bool need_reverse = false;
+        if (c.area2 > 0.0) {
+            need_reverse = (depth % 2) == 1;
+        }
+        else {
+            need_reverse = (depth % 2) == 0;
+        }
+        const std::vector<PathCmd> piece = need_reverse ? reverse_contour(c) : c.cmds;
+        normalized.insert(normalized.end(), piece.begin(), piece.end());
+    }
+    if (normalized.empty()) return false;
+    cmds = std::move(normalized);
+    return true;
+}
+
+void push_supported_clip(CaptureDevice* dev, std::vector<PathCmd>&& cmds, const double bbox[4], bool even_odd)
+{
+    ClipPath cp;
+    cp.cmds = std::move(cmds);
+    cp.even_odd = even_odd;
+    cp.bbox[0] = bbox[0];
+    cp.bbox[1] = bbox[1];
+    cp.bbox[2] = bbox[2];
+    cp.bbox[3] = bbox[3];
+    dev->state->clip_stack.push_back(std::move(cp));
+    dev->state->clip_supported.push_back(true);
+    dev->state->clip_masks.push_back(nullptr);
+    dev->page->counts.clips++;
+    update_clip_snapshot(dev);
+}
+
+void push_unsupported_clip(CaptureDevice* dev, const char* reason, bool stroke, bool text, bool image)
+{
+    dev->state->clip_supported.push_back(false);
+    dev->state->clip_masks.push_back(nullptr);
+    dev->page->counts.clips++;
+    if (stroke) dev->page->counts.stroke_clips++;
+    if (text) dev->page->counts.text_clips++;
+    if (image) dev->page->counts.image_clips++;
+    dev->page->add_fallback(reason);
+}
+
+std::vector<std::shared_ptr<SoftMask>> active_soft_masks(const CaptureDevice* dev)
+{
+    std::vector<std::shared_ptr<SoftMask>> out;
+    for (const auto& m : dev->state->clip_masks) {
+        if (m != nullptr) out.push_back(m);
+    }
+    return out;
+}
+
+void union_bbox(double dst[4], bool& have, const double src[4])
+{
+    if (!have) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = src[3];
+        have = true;
+        return;
+    }
+    dst[0] = std::min(dst[0], src[0]);
+    dst[1] = std::min(dst[1], src[1]);
+    dst[2] = std::max(dst[2], src[2]);
+    dst[3] = std::max(dst[3], src[3]);
+}
+
+bool colorspace_is_direct(fz_context* ctx, fz_colorspace* cs)
+{
+    return cs == nullptr || cs == fz_device_rgb(ctx) || cs == fz_device_gray(ctx);
 }
 
 Rgb to_rgb(fz_context* ctx, fz_colorspace* cs, const float* color)
@@ -188,12 +466,18 @@ void record_path(fz_context* ctx, CaptureDevice* dev, const fz_path* path, bool 
                  const float* color, float alpha)
 {
     PageIR& page = *dev->page;
+    if (!active_soft_masks(dev).empty()) {
+        page.add_fallback(reason::kImageClip);
+    }
     PathOp item;
     item.clip_set = dev->current_clip_set;
     item.fill = fill;
     item.stroke = stroke;
     item.even_odd = even_odd;
     item.color = to_rgb(ctx, cs, color);
+    if (!colorspace_is_direct(ctx, cs)) {
+        page.add_warning(reason::kColorConverted, "path color space converted to RGB");
+    }
     item.alpha = alpha;
     if (stroke) {
         fill_stroke_style(item.stroke_style, stroke_state, ctm);
@@ -217,6 +501,9 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
                  const float* color, float alpha, bool stroke, const fz_stroke_state* stroke_state)
 {
     PageIR& page = *dev->page;
+    if (!active_soft_masks(dev).empty()) {
+        page.add_fallback(reason::kImageClip);
+    }
 
     for (fz_text_span* span = text->head; span != nullptr; span = span->next) {
         if (span->len <= 0 || span->font == nullptr) {
@@ -232,9 +519,12 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         const char* font_name = fz_font_name(ctx, span->font);
         item.font_name = font_name != nullptr ? font_name : "";
         if (dev->state != nullptr) {
-            const auto it = dev->state->font_families.find(item.font_name);
-            if (it != dev->state->font_families.end()) {
-                item.font_name = it->second;
+            const auto it = dev->state->fonts.find(item.font_name);
+            if (it != dev->state->fonts.end()) {
+                if (!it->second.family.empty()) {
+                    item.font_name = it->second.family;
+                }
+                item.embedded = it->second.embedded;
             }
         }
         const fz_font_flags_t* flags = fz_font_flags(span->font);
@@ -250,6 +540,9 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             page.add_fallback(reason::kType3Font);
         }
         item.color = to_rgb(ctx, cs, color);
+        if (!colorspace_is_direct(ctx, cs)) {
+            page.add_warning(reason::kColorConverted, "text color space converted to RGB");
+        }
         item.alpha = alpha;
         item.vertical = span->wmode != 0;
         if (item.vertical) {
@@ -390,10 +683,11 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
     item.width = img->w;
     item.height = img->h;
 
+    const auto soft_masks = active_soft_masks(dev);
     bool passthrough = false;
     fz_compressed_buffer* cb = fz_compressed_image_buffer(ctx, img);
-    if (cb != nullptr && cb->params.type == FZ_IMAGE_JPEG && img->mask == nullptr && !img->imagemask &&
-        !img->use_decode && !img->use_colorkey &&
+    if (soft_masks.empty() && cb != nullptr && cb->params.type == FZ_IMAGE_JPEG && img->mask == nullptr &&
+        !img->imagemask && !img->use_decode && !img->use_colorkey &&
         (img->colorspace == fz_device_rgb(ctx) || img->colorspace == fz_device_gray(ctx))) {
         unsigned char* data = nullptr;
         const size_t len = fz_buffer_storage(ctx, cb->buffer, &data);
@@ -409,24 +703,101 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
         int w = 0;
         int h = 0;
         fz_pixmap* pix = nullptr;
+        fz_pixmap* rgb = nullptr;
+        fz_pixmap* alpha_pix = nullptr;
+        fz_pixmap* scaled = nullptr;
         fz_buffer* png = nullptr;
         std::string err;
         fz_try(ctx) {
-            pix = fz_get_pixmap_from_image(ctx, img, nullptr, nullptr, &w, &h);
-        }
-        fz_catch(ctx) {
-            pix = nullptr;
-            err = fz_caught_message(ctx);
-        }
-        if (pix != nullptr) {
             fz_try(ctx) {
-                png = fz_new_buffer_from_pixmap_as_png(ctx, pix, fz_default_color_params);
+                pix = fz_get_pixmap_from_image(ctx, img, nullptr, nullptr, &w, &h);
             }
             fz_catch(ctx) {
-                png = nullptr;
+                pix = nullptr;
+                err = fz_caught_message(ctx);
+            }
+            if (pix != nullptr && !soft_masks.empty()) {
+                rgb = fz_convert_pixmap(ctx, pix, fz_device_rgb(ctx), nullptr, nullptr, fz_default_color_params, 0);
+                const int rw = rgb->w;
+                const int rh = rgb->h;
+                alpha_pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), rw, rh, nullptr, 1);
+                const unsigned char* rp = fz_pixmap_samples(ctx, rgb);
+                unsigned char* ap = fz_pixmap_samples(ctx, alpha_pix);
+                const int rn = rgb->n;
+                for (int y = 0; y < rh; ++y) {
+                    const unsigned char* rrow = rp + static_cast<size_t>(y) * static_cast<size_t>(rgb->stride);
+                    unsigned char* arow = ap + static_cast<size_t>(y) * static_cast<size_t>(alpha_pix->stride);
+                    for (int x = 0; x < rw; ++x) {
+                        const unsigned char* sp = rrow + static_cast<size_t>(x) * static_cast<size_t>(rn);
+                        unsigned int opacity = 255;
+                        for (const auto& mask : soft_masks) {
+                            if (mask == nullptr || mask->w <= 0 || mask->h <= 0) continue;
+                            const int mx = std::min(mask->w - 1, x * mask->w / rw);
+                            const int my = std::min(mask->h - 1, y * mask->h / rh);
+                            const unsigned int mv = mask->alpha[static_cast<size_t>(my) * static_cast<size_t>(mask->w) +
+                                                                  static_cast<size_t>(mx)];
+                            opacity = opacity * mv / 255u;
+                        }
+                        const unsigned int cr = sp[0];
+                        const unsigned int cg = rn >= 3 ? sp[1] : sp[0];
+                        const unsigned int cblue = rn >= 3 ? sp[2] : sp[0];
+                        unsigned char* dp = arow + static_cast<size_t>(x) * 4u;
+                        // MuPDF pixmap 带 alpha 时使用预乘颜色；PNG writer 会再除 alpha。
+                        dp[0] = static_cast<unsigned char>(cr * opacity / 255u);
+                        dp[1] = static_cast<unsigned char>(cg * opacity / 255u);
+                        dp[2] = static_cast<unsigned char>(cblue * opacity / 255u);
+                        dp[3] = static_cast<unsigned char>(opacity);
+                    }
+                }
+                png = fz_new_buffer_from_pixmap_as_png(ctx, alpha_pix, fz_default_color_params);
+                w = rw;
+                h = rh;
+            }
+            else if (pix != nullptr) {
+                fz_try(ctx) {
+                    fz_pixmap* encode_pix = pix;
+                    const int pw = pix->w;
+                    const int ph = pix->h;
+                    const int max_dim = std::max(pw, ph);
+                    // OFDRW 对极小图像做双线性放大；对 <=16px 的像素图做最近邻整数放大，
+                    // 保持视觉比例不变并避免高对比小图被模糊（zc310 仍按最近邻匹配）。
+                    if (max_dim > 0 && max_dim <= 16) {
+                        const int factor = (256 + max_dim - 1) / max_dim;
+                        scaled = fz_new_pixmap(ctx, pix->colorspace, pw * factor, ph * factor, nullptr, pix->alpha);
+                        const int pn = pix->n;
+                        const unsigned char* ps = fz_pixmap_samples(ctx, pix);
+                        unsigned char* ds = fz_pixmap_samples(ctx, scaled);
+                        for (int y = 0; y < ph; ++y) {
+                            for (int x = 0; x < pw; ++x) {
+                                const unsigned char* sp =
+                                    ps + static_cast<size_t>(y) * static_cast<size_t>(pix->stride) +
+                                    static_cast<size_t>(x) * static_cast<size_t>(pn);
+                                for (int dy = 0; dy < factor; ++dy) {
+                                    unsigned char* drow =
+                                        ds + static_cast<size_t>(y * factor + dy) * static_cast<size_t>(scaled->stride);
+                                    for (int dx = 0; dx < factor; ++dx) {
+                                        std::memcpy(drow + static_cast<size_t>(x * factor + dx) *
+                                                              static_cast<size_t>(pn),
+                                                    sp, static_cast<size_t>(pn));
+                                    }
+                                }
+                            }
+                        }
+                        encode_pix = scaled;
+                        w = scaled->w;
+                        h = scaled->h;
+                    }
+                    png = fz_new_buffer_from_pixmap_as_png(ctx, encode_pix, fz_default_color_params);
+                }
+                fz_catch(ctx) {
+                    png = nullptr;
+                }
             }
         }
-        if (pix != nullptr && png != nullptr) {
+        fz_catch(ctx) {
+            png = nullptr;
+        }
+        if (png != nullptr) {
             unsigned char* data = nullptr;
             const size_t len = fz_buffer_storage(ctx, png, &data);
             if (data != nullptr && len > 16) {
@@ -438,12 +809,22 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
             }
         }
         fz_drop_buffer(ctx, png);
+        fz_drop_pixmap(ctx, scaled);
+        fz_drop_pixmap(ctx, alpha_pix);
+        fz_drop_pixmap(ctx, rgb);
         fz_drop_pixmap(ctx, pix);
     }
 
     if (item.bytes.empty()) {
         page.add_fallback(reason::kImageDecodeFallback);
         return;
+    }
+    if (item.codec == "png-reencoded") {
+        page.add_warning(reason::kImageReencoded, "image re-encoded as PNG");
+    }
+    if (img->colorspace != nullptr && img->colorspace != fz_device_rgb(ctx) &&
+        img->colorspace != fz_device_gray(ctx)) {
+        page.add_warning(reason::kColorConverted, "image color space converted to RGB");
     }
     page.push_image(std::move(item));
 }
@@ -464,7 +845,7 @@ void cb_stroke_path(fz_context* ctx, fz_device* dev_, const fz_path* path, const
     record_path(ctx, dev, path, false, true, stroke, false, ctm, cs, color, alpha);
 }
 
-void cb_clip_path(fz_context* ctx, fz_device* dev_, const fz_path* path, int even_odd, fz_matrix ctm, fz_rect)
+void cb_clip_path(fz_context* ctx, fz_device* dev_, const fz_path* path, int even_odd_in, fz_matrix ctm, fz_rect)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     dev->clip_depth++;
@@ -472,18 +853,17 @@ void cb_clip_path(fz_context* ctx, fz_device* dev_, const fz_path* path, int eve
     std::vector<PathCmd> cmds;
     walk_path_to_mm(ctx, dev, path, ctm, cmds);
     const fz_rect r = fz_bound_path(ctx, path, nullptr, ctm);
-    if (!cmds.empty() && rect_valid(r)) {
-        ClipPath cp;
-        cp.cmds = std::move(cmds);
-        cp.even_odd = even_odd != 0;
-        rect_to_mm(dev, r, cp.bbox);
-        dev->state->clip_stack.push_back(std::move(cp));
-        dev->state->clip_supported.push_back(true);
-        dev->page->counts.clips++;
-        update_clip_snapshot(dev);
+    bool normalized = true;
+    const bool even_odd = even_odd_in != 0;
+    if (even_odd) normalized = normalize_even_odd_clip(cmds);
+    if (normalized && !cmds.empty() && rect_valid(r)) {
+        double bbox[4];
+        rect_to_mm(dev, r, bbox);
+        push_supported_clip(dev, std::move(cmds), bbox, false);
     }
     else {
-        dev->state->clip_supported.push_back(false);
+        // 空路径、零面积裁剪或无法归一化的偶奇轮廓：显式回退，避免静默放大显示区域。
+        push_unsupported_clip(dev, reason::kComplexClip, false, false, false);
     }
 }
 
@@ -493,10 +873,7 @@ void cb_clip_stroke_path(fz_context* ctx, fz_device* dev_, const fz_path*, const
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     dev->clip_depth++;
-    dev->state->clip_supported.push_back(false);
-    dev->page->counts.clips++;
-    dev->page->counts.stroke_clips++;
-    dev->page->add_fallback(reason::kStrokeClip);
+    push_unsupported_clip(dev, reason::kStrokeClip, true, false, false);
 }
 
 void cb_fill_text(fz_context* ctx, fz_device* dev_, const fz_text* text, fz_matrix ctm, fz_colorspace* cs,
@@ -513,27 +890,71 @@ void cb_stroke_text(fz_context* ctx, fz_device* dev_, const fz_text* text, const
     record_text(ctx, dev, text, ctm, cs, color, alpha, true, stroke);
 }
 
-void cb_clip_text(fz_context* ctx, fz_device* dev_, const fz_text*, fz_matrix, fz_rect)
+// 文字裁剪：把每个字形轮廓转换为 Path 子路径，合并为一个逐路径裁剪区。
+void clip_text_to_path(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_matrix ctm, bool stroke_clip)
 {
-    auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
-    (void)ctx;
-    dev->clip_depth++;
-    dev->state->clip_supported.push_back(false);
-    dev->page->counts.clips++;
-    dev->page->counts.text_clips++;
-    dev->page->add_fallback(reason::kTextClip);
+    std::vector<PathCmd> cmds;
+    double bbox[4] = {0, 0, 0, 0};
+    bool have_bbox = false;
+    for (fz_text_span* span = text->head; span != nullptr; span = span->next) {
+        if (span->font == nullptr) continue;
+        for (int i = 0; i < span->len; ++i) {
+            const fz_text_item& gi = span->items[i];
+            if (gi.gid < 0) continue;
+            fz_matrix tm = span->trm;
+            tm.e = gi.x;
+            tm.f = gi.y;
+            const fz_matrix gm = fz_concat(tm, ctm);
+            fz_path* glyph_path = nullptr;
+            fz_try(ctx) {
+                glyph_path = fz_outline_glyph(ctx, span->font, gi.gid, gm);
+            }
+            fz_catch(ctx) {
+                glyph_path = nullptr;
+            }
+            if (glyph_path == nullptr) continue;
+            const fz_rect r = fz_bound_path(ctx, glyph_path, nullptr, fz_identity);
+            if (!rect_valid(r)) {
+                fz_drop_path(ctx, glyph_path);
+                continue;
+            }
+            double gb[4];
+            rect_to_mm(dev, r, gb);
+            union_bbox(bbox, have_bbox, gb);
+            const size_t before = cmds.size();
+            walk_path_to_mm(ctx, dev, glyph_path, fz_identity, cmds);
+            if (cmds.size() == before) {
+                fz_drop_path(ctx, glyph_path);
+                continue;
+            }
+            fz_drop_path(ctx, glyph_path);
+        }
+    }
+    if (!stroke_clip && have_bbox && !cmds.empty()) {
+        push_supported_clip(dev, std::move(cmds), bbox, false);
+    }
+    else if (stroke_clip) {
+        push_unsupported_clip(dev, reason::kStrokeClip, true, true, false);
+    }
+    else {
+        push_unsupported_clip(dev, reason::kTextClip, false, true, false);
+    }
 }
 
-void cb_clip_stroke_text(fz_context* ctx, fz_device* dev_, const fz_text*, const fz_stroke_state*, fz_matrix,
+void cb_clip_text(fz_context* ctx, fz_device* dev_, const fz_text* text, fz_matrix ctm, fz_rect)
+{
+    (void)ctx;
+    auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
+    dev->clip_depth++;
+    clip_text_to_path(ctx, dev, text, ctm, false);
+}
+
+void cb_clip_stroke_text(fz_context* ctx, fz_device* dev_, const fz_text* text, const fz_stroke_state*, fz_matrix ctm,
                          fz_rect)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
-    (void)ctx;
     dev->clip_depth++;
-    dev->state->clip_supported.push_back(false);
-    dev->page->counts.clips++;
-    dev->page->counts.text_clips++;
-    dev->page->add_fallback(reason::kTextClip);
+    clip_text_to_path(ctx, dev, text, ctm, true);
 }
 
 void cb_ignore_text(fz_context* ctx, fz_device* dev_, const fz_text*, fz_matrix)
@@ -543,12 +964,95 @@ void cb_ignore_text(fz_context* ctx, fz_device* dev_, const fz_text*, fz_matrix)
     dev->page->counts.ignore_texts++;
 }
 
-void cb_fill_shade(fz_context* ctx, fz_device* dev_, fz_shade*, fz_matrix, float, fz_color_params)
+void cb_fill_shade(fz_context* ctx, fz_device* dev_, fz_shade* shade, fz_matrix ctm, float alpha, fz_color_params)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
-    (void)ctx;
     dev->page->counts.shadings++;
-    dev->page->add_fallback(reason::kShading);
+    if (shade == nullptr || (shade->type != FZ_LINEAR && shade->type != FZ_RADIAL)) {
+        dev->page->add_fallback(reason::kMeshShading);
+        return;
+    }
+    if (shade->function_stride <= 0 || shade->function == nullptr) {
+        dev->page->add_fallback(reason::kShading);
+        return;
+    }
+
+    const fz_colorspace* cs = shade->colorspace != nullptr ? shade->colorspace : fz_device_rgb(ctx);
+    const int ncomp = fz_colorspace_n(ctx, const_cast<fz_colorspace*>(cs));
+    if (ncomp <= 0 || ncomp > FZ_MAX_COLORS || shade->function_stride < ncomp + 1) {
+        dev->page->add_fallback(reason::kShading);
+        return;
+    }
+
+    Gradient grad;
+    grad.radial = (shade->type == FZ_RADIAL);
+    const double scale = static_cast<double>(fz_matrix_expansion(ctm)) * kMmPerPt;
+    if (!(scale > 0.0) || !std::isfinite(scale)) {
+        dev->page->add_fallback(reason::kShading);
+        return;
+    }
+    if (grad.radial) {
+        // OFD RadialShd 只描述正圆；PDF 着色空间经非均匀缩放/切变后会变成椭圆，需显式回退。
+        const double a = static_cast<double>(ctm.a);
+        const double b = static_cast<double>(ctm.b);
+        const double c = static_cast<double>(ctm.c);
+        const double d = static_cast<double>(ctm.d);
+        const double l1 = std::hypot(a, b);
+        const double l2 = std::hypot(c, d);
+        const double dot = a * c + b * d;
+        const bool similarity = l1 > 1e-9 && l2 > 1e-9 &&
+                                std::fabs(l1 - l2) <= 1e-4 * std::max(l1, l2) &&
+                                std::fabs(dot) <= 1e-4 * l1 * l2;
+        if (!similarity) {
+            dev->page->add_fallback(reason::kShading);
+            return;
+        }
+    }
+    if (cs != fz_device_rgb(ctx) && cs != fz_device_gray(ctx)) {
+        dev->page->add_warning(reason::kColorConverted, "shading color space converted to RGB");
+    }
+    if (grad.radial) {
+        const fz_point p0 = page_point(shade->u.l_or_r.coords[0][0], shade->u.l_or_r.coords[0][1], ctm);
+        const fz_point p1 = page_point(shade->u.l_or_r.coords[1][0], shade->u.l_or_r.coords[1][1], ctm);
+        grad.start[0] = mm_x(dev, p0.x);
+        grad.start[1] = mm_y(dev, p0.y);
+        grad.end[0] = mm_x(dev, p1.x);
+        grad.end[1] = mm_y(dev, p1.y);
+        grad.start_radius = static_cast<double>(shade->u.l_or_r.coords[0][2]) * scale;
+        grad.end_radius = static_cast<double>(shade->u.l_or_r.coords[1][2]) * scale;
+        if (grad.start_radius < 0.0) grad.start_radius = -grad.start_radius;
+        if (grad.end_radius < 0.0) grad.end_radius = -grad.end_radius;
+    }
+    else {
+        const fz_point p0 = page_point(shade->u.l_or_r.coords[0][0], shade->u.l_or_r.coords[0][1], ctm);
+        const fz_point p1 = page_point(shade->u.l_or_r.coords[1][0], shade->u.l_or_r.coords[1][1], ctm);
+        grad.start[0] = mm_x(dev, p0.x);
+        grad.start[1] = mm_y(dev, p0.y);
+        grad.end[0] = mm_x(dev, p1.x);
+        grad.end[1] = mm_y(dev, p1.y);
+    }
+    grad.extend = (shade->u.l_or_r.extend[0] ? 1 : 0) | (shade->u.l_or_r.extend[1] ? 2 : 0);
+
+    // 从 MuPDF 的 256 级函数采样表取若干色标（17 个足够平滑，避免 XML 过大）。
+    const int stops = 17;
+    fz_colorspace* rgb_cs = fz_device_rgb(ctx);
+    for (int i = 0; i < stops; ++i) {
+        const int sample = static_cast<int>(std::lround(i * 255.0 / (stops - 1)));
+        const float* src = shade->function + static_cast<size_t>(sample) * static_cast<size_t>(shade->function_stride);
+        float rgb[3] = {0, 0, 0};
+        fz_convert_color(ctx, const_cast<fz_colorspace*>(cs), src, rgb_cs, rgb, nullptr, fz_default_color_params);
+        ColorStop stop;
+        stop.position = static_cast<double>(i) / (stops - 1);
+        stop.color = Rgb{static_cast<uint8_t>(std::lround(std::clamp(rgb[0], 0.0f, 1.0f) * 255.0f)),
+                         static_cast<uint8_t>(std::lround(std::clamp(rgb[1], 0.0f, 1.0f) * 255.0f)),
+                         static_cast<uint8_t>(std::lround(std::clamp(rgb[2], 0.0f, 1.0f) * 255.0f))};
+        grad.stops.push_back(stop);
+    }
+    ShadingOp op;
+    op.gradient = std::move(grad);
+    op.clip_set = dev->current_clip_set;
+    op.alpha = static_cast<double>(alpha);
+    dev->page->push_shading(std::move(op));
 }
 
 void cb_fill_image(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matrix ctm, float alpha, fz_color_params)
@@ -557,24 +1061,189 @@ void cb_fill_image(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matrix ct
     record_image(ctx, dev, img, ctm, alpha);
 }
 
-void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image*, fz_matrix, fz_colorspace*, const float*, float,
-                        fz_color_params)
+void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matrix ctm, fz_colorspace* cs,
+                        const float* color, float alpha, fz_color_params)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
-    (void)ctx;
-    dev->page->counts.image_masks++;
-    dev->page->add_fallback(reason::kSoftMask);
+    PageIR& page = *dev->page;
+    page.counts.image_masks++;
+    if (img == nullptr) {
+        page.add_fallback(reason::kSoftMask);
+        return;
+    }
+    const Rgb rgb = to_rgb(ctx, cs, color);
+    if (!colorspace_is_direct(ctx, cs)) {
+        page.add_warning(reason::kColorConverted, "stencil mask color space converted to RGB");
+    }
+
+    fz_pixmap* mask = nullptr;
+    fz_pixmap* out = nullptr;
+    fz_buffer* png = nullptr;
+    std::string caught;
+    fz_try(ctx) {
+        mask = fz_get_pixmap_from_image(ctx, img, nullptr, nullptr, nullptr, nullptr);
+        if (mask == nullptr || mask->w <= 0 || mask->h <= 0) {
+            fz_throw(ctx, FZ_ERROR_GENERIC, "empty image mask");
+        }
+        const int w = mask->w;
+        const int h = mask->h;
+        // 参考渲染器 OFDRW 对极小图像使用双线性重采样，8×8 二值模板会被严重模糊；
+        // 对极小模板做最近邻整数放大，保持几何比例不变并减少渲染器重采样伪影。
+        int scale = 1;
+        const int max_dim = std::max(w, h);
+        if (max_dim > 0 && max_dim <= 16) {
+            scale = (256 + max_dim - 1) / max_dim;
+        }
+        const int out_w = w * scale;
+        const int out_h = h * scale;
+        out = fz_new_pixmap(ctx, fz_device_rgb(ctx), out_w, out_h, nullptr, 1);
+        const unsigned char* src = fz_pixmap_samples(ctx, mask);
+        unsigned char* dst = fz_pixmap_samples(ctx, out);
+        const int n = mask->n;
+        const bool has_alpha = mask->alpha != 0;
+        const float global_alpha = std::clamp(alpha, 0.0f, 1.0f);
+        for (int y = 0; y < out_h; ++y) {
+            const unsigned char* srow = src + static_cast<size_t>(y / scale) * static_cast<size_t>(mask->stride);
+            unsigned char* drow = dst + static_cast<size_t>(y) * static_cast<size_t>(out->stride);
+            for (int x = 0; x < out_w; ++x) {
+                const unsigned char* sp = srow + static_cast<size_t>(x / scale) * static_cast<size_t>(n);
+                unsigned int opacity = 0;
+                if (has_alpha) {
+                    opacity = sp[n - 1];
+                }
+                else if (n == 1) {
+                    opacity = sp[0];
+                }
+                else {
+                    opacity = static_cast<unsigned int>((static_cast<unsigned int>(sp[0]) +
+                                                         static_cast<unsigned int>(sp[1]) +
+                                                         static_cast<unsigned int>(sp[2])) /
+                                                        3);
+                }
+                const unsigned int a = static_cast<unsigned int>(std::lround(static_cast<double>(opacity) * global_alpha));
+                unsigned char* dp = drow + static_cast<size_t>(x) * 4u;
+                const unsigned int aa = std::min<unsigned int>(a, 255u);
+                dp[0] = static_cast<unsigned char>(static_cast<unsigned int>(rgb.r) * aa / 255u);
+                dp[1] = static_cast<unsigned char>(static_cast<unsigned int>(rgb.g) * aa / 255u);
+                dp[2] = static_cast<unsigned char>(static_cast<unsigned int>(rgb.b) * aa / 255u);
+                dp[3] = static_cast<unsigned char>(aa);
+            }
+        }
+        png = fz_new_buffer_from_pixmap_as_png(ctx, out, fz_default_color_params);
+    }
+    fz_catch(ctx) {
+        caught = fz_caught_message(ctx);
+    }
+    ImageOp item;
+    item.alpha = 1.0;
+    item.clip_set = dev->current_clip_set;
+    if (png != nullptr && caught.empty()) {
+        unsigned char* data = nullptr;
+        const size_t len = fz_buffer_storage(ctx, png, &data);
+        if (data != nullptr && len > 16 && mask != nullptr) {
+            const fz_point p00 = page_point(0, 0, ctm);
+            const fz_point p10 = page_point(1, 0, ctm);
+            const fz_point p01 = page_point(0, 1, ctm);
+            const fz_point p11 = page_point(1, 1, ctm);
+            const double x00 = mm_x(dev, p00.x);
+            const double y00 = mm_y(dev, p00.y);
+            const double x10 = mm_x(dev, p10.x);
+            const double y10 = mm_y(dev, p10.y);
+            const double x01 = mm_x(dev, p01.x);
+            const double y01 = mm_y(dev, p01.y);
+            const double x11 = mm_x(dev, p11.x);
+            const double y11 = mm_y(dev, p11.y);
+            const double det = (x10 - x00) * (y01 - y00) - (y10 - y00) * (x01 - x00);
+            if (std::isfinite(det) && std::fabs(det) >= 1e-9) {
+                item.format = "png";
+                item.codec = "png-reencoded";
+                item.width = out->w;
+                item.height = out->h;
+                item.bytes.assign(data, data + len);
+                item.rect[0] = std::min({x00, x10, x01, x11});
+                item.rect[1] = std::min({y00, y10, y01, y11});
+                item.rect[2] = std::max({x00, x10, x01, x11});
+                item.rect[3] = std::max({y00, y10, y01, y11});
+                item.matrix[0] = x10 - x00;
+                item.matrix[1] = y10 - y00;
+                item.matrix[2] = x01 - x00;
+                item.matrix[3] = y01 - y00;
+                item.matrix[4] = x00;
+                item.matrix[5] = y00;
+                item.rotated = !(std::fabs(y10 - y00) < 1e-4 && std::fabs(x01 - x00) < 1e-4 &&
+                                 (x10 - x00) > 0.0 && (y01 - y00) > 0.0);
+                if (item.rotated) page.counts.rotated_images++;
+            }
+        }
+    }
+    fz_drop_buffer(ctx, png);
+    fz_drop_pixmap(ctx, out);
+    fz_drop_pixmap(ctx, mask);
+    if (item.bytes.empty()) {
+        page.add_fallback(reason::kSoftMask);
+        return;
+    }
+    page.add_warning(reason::kImageReencoded, "stencil mask rasterized as RGBA PNG");
+    page.push_image(std::move(item));
 }
 
-void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image*, fz_matrix, fz_rect)
+void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matrix, fz_rect)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
-    (void)ctx;
+    // 软图片掩码（如 PDF 图像 SMask）不能直接写为 OFD Clips：把透明度烘焙进后续图片 PNG。
+    // 若后续出现路径/文字图元，则无法逐像素裁剪，整页回退 IMAGE_CLIP。
     dev->clip_depth++;
+    if (img == nullptr) {
+        push_unsupported_clip(dev, reason::kImageClip, false, false, true);
+        return;
+    }
+
+    fz_pixmap* pix = nullptr;
+    fz_try(ctx) {
+        pix = fz_get_pixmap_from_image(ctx, img, nullptr, nullptr, nullptr, nullptr);
+    }
+    fz_catch(ctx) {
+        pix = nullptr;
+    }
+    if (pix == nullptr || pix->w <= 0 || pix->h <= 0 || pix->w > 4096 || pix->h > 4096) {
+        fz_drop_pixmap(ctx, pix);
+        push_unsupported_clip(dev, reason::kImageClip, false, false, true);
+        return;
+    }
+
+    auto mask = std::make_shared<SoftMask>();
+    mask->w = pix->w;
+    mask->h = pix->h;
+    mask->alpha.resize(static_cast<size_t>(pix->w) * static_cast<size_t>(pix->h));
+    const unsigned char* samples = fz_pixmap_samples(ctx, pix);
+    const int n = pix->n;
+    const bool has_alpha = pix->alpha != 0;
+    for (int y = 0; y < pix->h; ++y) {
+        const unsigned char* row = samples + static_cast<size_t>(y) * static_cast<size_t>(pix->stride);
+        for (int x = 0; x < pix->w; ++x) {
+            const unsigned char* p = row + static_cast<size_t>(x) * static_cast<size_t>(n);
+            unsigned int v = 0;
+            if (has_alpha) {
+                v = p[n - 1];
+            }
+            else if (n == 1) {
+                v = p[0];
+            }
+            else {
+                v = (static_cast<unsigned int>(p[0]) + static_cast<unsigned int>(p[1]) +
+                     static_cast<unsigned int>(p[2])) /
+                    3;
+            }
+            mask->alpha[static_cast<size_t>(y) * static_cast<size_t>(mask->w) + static_cast<size_t>(x)] =
+                static_cast<uint8_t>(v);
+        }
+    }
+    fz_drop_pixmap(ctx, pix);
+
     dev->state->clip_supported.push_back(false);
+    dev->state->clip_masks.push_back(std::move(mask));
     dev->page->counts.clips++;
     dev->page->counts.image_clips++;
-    dev->page->add_fallback(reason::kImageClip);
 }
 
 void cb_pop_clip(fz_context* ctx, fz_device* dev_)
@@ -585,6 +1254,9 @@ void cb_pop_clip(fz_context* ctx, fz_device* dev_)
     if (!dev->state->clip_supported.empty()) {
         const bool supported = dev->state->clip_supported.back();
         dev->state->clip_supported.pop_back();
+        if (!dev->state->clip_masks.empty()) {
+            dev->state->clip_masks.pop_back();
+        }
         if (supported && !dev->state->clip_stack.empty()) {
             dev->state->clip_stack.pop_back();
             update_clip_snapshot(dev);
@@ -608,21 +1280,20 @@ void cb_end_mask(fz_context* ctx, fz_device* dev_, fz_function*)
     if (dev->mask_depth > 0) dev->mask_depth--;
 }
 
-void cb_begin_group(fz_context* ctx, fz_device* dev_, fz_rect, fz_colorspace* cs, int isolated, int knockout,
+void cb_begin_group(fz_context* ctx, fz_device* dev_, fz_rect, fz_colorspace* cs, int, int knockout,
                     int blendmode, float alpha)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     dev->group_depth++;
     dev->page->counts.groups++;
-    const bool nondefault = (blendmode != FZ_BLEND_NORMAL) || alpha < 0.999f || isolated != 0 || knockout != 0 ||
-                            cs != nullptr;
+    const bool nondefault = (blendmode != FZ_BLEND_NORMAL) || alpha < 0.999f || knockout != 0 || cs != nullptr;
     if (nondefault) {
         dev->page->counts.nondefault_groups++;
         if (blendmode != FZ_BLEND_NORMAL) {
             dev->page->add_fallback(reason::kBlendMode);
         }
-        else {
+        else if (alpha < 0.999f || knockout != 0 || cs != nullptr) {
             dev->page->add_fallback(reason::kGroupTransparency);
         }
     }
@@ -714,12 +1385,14 @@ void append_utf16be(std::string& out, const unsigned char* p, size_t bytes)
     }
 }
 
-std::string ttf_family_from_name_table(const unsigned char* data, size_t len)
+bool ttf_names_from_name_table(const unsigned char* data, size_t len, std::string& family, std::string& ps_name)
 {
-    if (data == nullptr || len < 12) return {};
-    if (!(data[0] == 0x00 && data[1] == 0x01 && data[2] == 0x00 && data[3] == 0x00)) return {};
+    family.clear();
+    ps_name.clear();
+    if (data == nullptr || len < 12) return false;
+    if (!(data[0] == 0x00 && data[1] == 0x01 && data[2] == 0x00 && data[3] == 0x00)) return false;
     const size_t num_tables = be16(data + 4);
-    if (12 + num_tables * 16 > len) return {};
+    if (12 + num_tables * 16 > len) return false;
     size_t name_off = 0;
     size_t name_len = 0;
     for (size_t i = 0; i < num_tables; ++i) {
@@ -730,14 +1403,16 @@ std::string ttf_family_from_name_table(const unsigned char* data, size_t len)
             break;
         }
     }
-    if (name_off == 0 || name_len < 6 || name_off + name_len > len) return {};
+    if (name_off == 0 || name_len < 6 || name_off + name_len > len) return false;
     const unsigned char* nt = data + name_off;
     const uint16_t count = be16(nt + 2);
     const uint16_t str_off = be16(nt + 4);
-    if (6 + static_cast<size_t>(count) * 12 > name_len) return {};
+    if (6 + static_cast<size_t>(count) * 12 > name_len) return false;
 
-    std::string best;
-    int best_score = -1;
+    std::string best_family;
+    std::string best_ps;
+    int best_family_score = -1;
+    int best_ps_score = -1;
     for (uint16_t i = 0; i < count; ++i) {
         const unsigned char* rec = nt + 6 + i * 12;
         const uint16_t platform = be16(rec + 0);
@@ -745,7 +1420,7 @@ std::string ttf_family_from_name_table(const unsigned char* data, size_t len)
         const uint16_t name_id = be16(rec + 6);
         const uint16_t length = be16(rec + 8);
         const uint16_t offset = be16(rec + 10);
-        if (name_id != 1) continue;
+        if (name_id != 1 && name_id != 6) continue;
         if (static_cast<size_t>(str_off) + offset + length > name_len) continue;
         const unsigned char* raw = nt + str_off + offset;
         std::string value;
@@ -763,17 +1438,23 @@ std::string ttf_family_from_name_table(const unsigned char* data, size_t len)
             continue;
         }
         if (value.empty()) continue;
-        if (score > best_score) {
-            best_score = score;
-            best = value;
+        if (name_id == 1 && score > best_family_score) {
+            best_family_score = score;
+            best_family = value;
+        }
+        else if (name_id == 6 && score > best_ps_score) {
+            best_ps_score = score;
+            best_ps = value;
         }
     }
-    return best;
+    family = best_family;
+    ps_name = best_ps;
+    return !family.empty() || !ps_name.empty();
 }
 
-std::map<std::string, std::string> build_font_family_map(fz_context* ctx, fz_page* page)
+std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page* page)
 {
-    std::map<std::string, std::string> out;
+    std::map<std::string, CapturedFontInfo> out;
     if (page == nullptr || page->doc == nullptr || pdf_specifics(ctx, page->doc) == nullptr) return out;
     fz_try(ctx) {
         pdf_page* ppage = pdf_page_from_fz_page(ctx, page);
@@ -786,6 +1467,7 @@ std::map<std::string, std::string> build_font_family_map(fz_context* ctx, fz_pag
             const char* base = pdf_to_name(ctx, pdf_dict_gets(ctx, font, "BaseFont"));
             if (base == nullptr || *base == '\0') continue;
             pdf_obj* desc = pdf_dict_gets(ctx, font, "FontDescriptor");
+            std::string cid_base;
             if (desc == nullptr) {
                 const char* subtype = pdf_to_name(ctx, pdf_dict_gets(ctx, font, "Subtype"));
                 if (subtype != nullptr && std::strcmp(subtype, "Type0") == 0) {
@@ -793,6 +1475,8 @@ std::map<std::string, std::string> build_font_family_map(fz_context* ctx, fz_pag
                     if (pdf_is_array(ctx, df) && pdf_array_len(ctx, df) > 0) {
                         pdf_obj* d0 = pdf_resolve_indirect(ctx, pdf_array_get(ctx, df, 0));
                         desc = pdf_dict_gets(ctx, d0, "FontDescriptor");
+                        const char* cid_name = pdf_to_name(ctx, pdf_dict_gets(ctx, d0, "BaseFont"));
+                        if (cid_name != nullptr && *cid_name != '\0') cid_base = cid_name;
                     }
                 }
             }
@@ -810,15 +1494,49 @@ std::map<std::string, std::string> build_font_family_map(fz_context* ctx, fz_pag
             if (buf == nullptr) continue;
             unsigned char* data = nullptr;
             const size_t len = fz_buffer_storage(ctx, buf, &data);
-            std::string family = ttf_family_from_name_table(data, len);
-            fz_drop_buffer(ctx, buf);
-            if (!family.empty()) {
-                out[base] = family;
+            std::string family;
+            std::string ps_name;
+            const bool names_ok = ttf_names_from_name_table(data, len, family, ps_name);
+            std::vector<uint8_t> bytes;
+            if (data != nullptr && len > 0) {
+                bytes.assign(data, data + len);
             }
+            fz_drop_buffer(ctx, buf);
+            if (!names_ok || bytes.empty()) continue;
+            if (ps_name.empty()) ps_name = family;
+            if (family.empty()) family = ps_name;
+            auto embedded = std::make_shared<EmbeddedFont>();
+            embedded->bytes = std::move(bytes);
+            embedded->postscript_name = ps_name;
+            embedded->family = family;
+            CapturedFontInfo info;
+            info.family = family;
+            info.ps_name = ps_name;
+            info.embedded = std::move(embedded);
+            auto add_alias = [&out, &info](const std::string& alias) {
+                if (!alias.empty() && out.find(alias) == out.end()) {
+                    out.emplace(alias, info);
+                }
+            };
+            add_alias(base);
+            add_alias(cid_base);
+            auto add_stripped = [&](const std::string& n) {
+                if (n.size() > 7 && n[6] == '+') {
+                    bool prefix_ok = true;
+                    for (size_t k = 0; k < 6; ++k) {
+                        prefix_ok = prefix_ok && n[k] >= 'A' && n[k] <= 'Z';
+                    }
+                    if (prefix_ok) add_alias(n.substr(7));
+                }
+            };
+            add_stripped(base);
+            add_stripped(cid_base);
+            add_alias(ps_name);
+            add_alias(family);
         }
     }
     fz_catch(ctx) {
-        // 字体族名解析只是逻辑字体名优化；失败不阻断页面捕获。
+        // 字体资源解析只是增强能力；失败不阻断页面捕获。
     }
     return out;
 }
@@ -847,7 +1565,7 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
     dev->layer_depth = 0;
     dev->current_clip_set = -1;
     CaptureState capture_state;
-    capture_state.font_families = build_font_family_map(ctx, page);
+    capture_state.fonts = build_font_map(ctx, page);
     dev->state = &capture_state;
 
     dev->super.fill_path = cb_fill_path;

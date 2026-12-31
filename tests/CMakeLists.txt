@@ -1,8 +1,10 @@
 add_executable(ofdium_test_unit test_unit.cpp)
-target_sources(ofdium_test_unit PRIVATE "${CMAKE_SOURCE_DIR}/src/model.cpp" "${CMAKE_SOURCE_DIR}/src/report.cpp")
+target_sources(ofdium_test_unit PRIVATE "${CMAKE_SOURCE_DIR}/src/model.cpp" "${CMAKE_SOURCE_DIR}/src/ofd_writer.cpp"
+                                    "${CMAKE_SOURCE_DIR}/src/report.cpp")
 target_include_directories(ofdium_test_unit PRIVATE "${CMAKE_SOURCE_DIR}/include" "${CMAKE_SOURCE_DIR}/src")
 target_compile_definitions(ofdium_test_unit PRIVATE NOMINMAX)
 target_compile_options(ofdium_test_unit PRIVATE /W4 /WX /EHsc /permissive- /utf-8)
+target_link_libraries(ofdium_test_unit PRIVATE ofdium_zlib)
 add_test(NAME ofdium.unit COMMAND ofdium_test_unit)
 
 add_executable(ofdium_test_abi test_abi.cpp)

@@ -68,6 +68,7 @@
 - 资源登记必须发生在引用它的 `Content.xml` 写出之前（或至少保证收尾的 `PublicRes.xml` / `DocumentRes.xml` 包含全部被引用资源）。
 - 资源池支持**检查点回滚**：AUTO 模式下某页矢量写出失败转回退时，恢复到该页开始前的资源池大小与 ID 计数状态（或允许保留无害的未引用资源并统一重编号，二选一在实现时固定，优先回滚以保持确定性）。
 - 强制不变量：`PublicRes.xml` 与 `DocumentRes.xml` 中不出现未被任何页面引用的资源；被引用的资源必须存在且可读。
+- **P2 实现方式**：每页捕获后、加入 `output_pages` 前先调用 `ofd::preflight_page` 在独立临时 `Builder` 中生成该页 XML（几何非有限值等写出异常在此抛出）；失败时该页尚未登记任何资源/ID，等价于页级资源回滚，随后按 `VECTOR_WRITE_FAILED` 改走整页光栅回退（`AUTO`）或返回 `UNSUPPORTED_FEATURE`（`VECTOR_ONLY`）。最终 `build_ofd` 只处理已通过预检的页。
 
 ### 3.3 元数据（DocInfo）
 
@@ -100,7 +101,12 @@
 - 标准语义（第 8.4 节、表 33、表 34、附录 A 的 `CT_Clip`）：`Clips` 是图元的子元素；多个 `Clip` 取**交集**；每个 `Clip` 由若干 `Area` 组成，`Area` 可以是 `Path` 或 `Text`，同一 `Clip` 内各 `Area` 取**并集**；**裁剪区数据采用对象空间坐标系，相对于被修饰图元的外接矩形**；`Area` 可带 `DrawParam`（线宽、连接、端点样式会影响裁剪结果）与 `CTM`。
 - 捕获阶段已把裁剪栈快照为每个图元的 `clips[]`。写出时把 IR 的绝对毫米裁剪区域换算到对应图元的对象空间（相对 `Boundary`），按“Clip 交集 / Area 并集”组织，并正确处理 `Clip`/`Area` 的 CTM 语义；该换算在 P0 用参考渲染器验证并写成单测。
 - **P0 增量实现约定**（已在 CMP 29 页与 Sifter 4 页上通过 zc310 strict 校验及 OFDRW/zc310 渲染比对）：每个活动裁剪路径写成一个 `<ofd:Clip><ofd:Area><ofd:Path .../></ofd:Area></ofd:Clip>`，`Clips` 上写 `TransFlag="false"`（裁剪坐标已是图元局部毫米坐标，不再叠加图元 CTM；与 zc310/ofd 输出一致）；裁剪 `Path` 的 `Boundary` 相对于被修饰图元的 `Boundary`（可为负值/超出图元），其 `AbbreviatedData` 再相对于裁剪 `Path` 自己的 `Boundary` 左上角，填充规则写 `Rule="Even-Odd"/"NonZero"`、`Stroke="false"`、`Fill="true"`。该写法在 OFDRW/zc310 与 MuPDF 渲染对比中一致，数科/福昕/WPS 兼容性仍需复核。
-- 以下情况仍回退整页：描边裁剪（需把描边转为填充区域，且 `Area` 的 `DrawParam` 线宽等会影响裁剪结果）、文字裁剪（标准支持 `Area/Text`，但实现复杂，后续按样本决定）、图片裁剪、裁剪路径退化或过于复杂。原因码：`STROKE_CLIP`、`TEXT_CLIP`、`IMAGE_CLIP`、`COMPLEX_CLIP`。
+- **P2 增量实现**：
+  - 偶奇裁剪路径（`W*`）在捕获阶段按轮廓包含深度重定向（偶数层正向、奇数层反向），以 `Rule="NonZero"` 写出；对参考渲染器忽略 `Clip/Area/Path@Rule="Even-Odd"` 的情况保持兼容，退化/零面积或无法归一化时显式回退 `COMPLEX_CLIP`。
+  - 文字裁剪（`clip_text` / PDF `Tr=4/5` 的字形裁剪）在捕获阶段用 `fz_outline_glyph` 取字形轮廓并合并为路径裁剪区（`Rule="NonZero"`）；发送描边图案/渐变专用裁剪（`clip_stroke_text`）时仍显式回退 `STROKE_CLIP`。
+  - 图片软蒙版裁剪（`clip_image_mask`，如 PDF 图像 `/SMask`）把透明度烘焙进后续图片 PNG 的 alpha；若裁剪区内出现绘制路径/文字，则无法逐像素裁剪，整页回退 `IMAGE_CLIP`。
+  - 描边路径裁剪（`clip_stroke_path`，仅在描边图案/渐变时由 MuPDF 发出）保持显式整页回退 `STROKE_CLIP`，待 P4 以描边轮廓转填充或区域布尔实现。
+  - 全部裁剪仍按“多个 `Clip` 交集、同一 `Clip` 内 `Area` 并集”编码；`tests/data/clip_complex.pdf` 覆盖多裁剪交集、偶奇归一化与裁剪区外图元。
 
 ### 5.3 文字（TextObject / TextCode）
 
@@ -120,6 +126,7 @@
 
 - `Font` 资源字段（以 XSD 为准）：`ID`、`FontName`（嵌入字体时**必须等于嵌入字体文件内部的实际字体名/PostScript 名**；逻辑字体时必须与阅读器识别用的字体名一致）、`FamilyName`；可选子元素 `<ofd:FontFile>`（路径相对 `BaseLoc="Res"`，如 `font_0.ttf`；省略即不嵌入字体；嵌入字体应使用 OpenType 格式）。
 - 表 44 还定义了 `Charset`（`unicode`/`prc`/`big5`/`symbol` 等，默认 `unicode`）、`Serif`、`Bold`、`Italic`、`FixedWidth` 等“用于匹配替代字型”的提示属性；逻辑字体（D-17）应尽量完整填写 `FamilyName` 与这些提示，以提高缺字体环境下的替代匹配质量。
+- **P2 增量实现（TrueType 整字体嵌入）**：捕获阶段从 PDF 字体资源（含 Type0 后代字体）的 `FontDescriptor/FontFile2` 读取 TrueType 字体流，并解析字体 `name` 表（nameID 1 族名、nameID 6 PostScript 名）；映射键同时覆盖 `BaseFont`、去子集前缀名、后代字体名与字体内部名。只要源 PDF 含可用 `FontFile2`，`AUTO` 优先输出 `<ofd:FontFile>font_N.ttf</ofd:FontFile>`，`FontName` 取字体内部 PostScript 名、`FamilyName` 取内部族名，报告记 `strategy: "embedded"`，不再产生 `FONT_SYSTEM_REFERENCE`。CFF（`FontFile3`）解析/包装、子集化、`PREFER_TEXT`/`PREFER_VISUAL` 留到 P3。
 - **两种字体形态**：OFD 标准既支持嵌入字体（带 `FontFile`，文件自包含），也支持不嵌入的“逻辑字体”（只写字体名/族名，阅读器在本机查找字体，找不到则自行替换）。逻辑字体体积最小、在装有相同字体的环境中与源 PDF 表现一致，但跨机器/跨系统/跨阅读器的外观不可控。
 - 策略执行（由 `ofd` 的字体策略组件按 `font_policy` 决定，逐字体写入报告）：
 
@@ -148,8 +155,9 @@
   - JPEG 压缩流可直通且阅读器兼容：保留原始 JPEG 字节（不重编码）；
   - 其余情况解码为 pixmap 后输出 PNG（无损，支持 alpha）；照片类大图在 `fallback_format=JPEG` 且非回退页时是否重编码由选项/策略决定，默认对源图与扫描件优先无损；
   - 无损转 PNG 后文件体积可能显著增大，在报告中记录 `IMAGE_REENCODED`（信息级）与体积变化。
-- 掩码与透明：PDF 软蒙版（SMask）合并为 PNG alpha；OFD 的 `ImageMask` 是指向同尺寸二值图资源的 `ST_RefID`，本设计在解码阶段把 PDF 的 ImageMask/模板图合成进 PNG alpha（或输出二值图资源，P0 决定）；无法处理时整页回退。
-- 色彩：保留 Gray/RGB/CMYK（OFD 支持的颜色空间直接写）；ICC/Indexed/专色等转 RGB 并记录 `COLOR_CONVERTED`；CMYK JPEG 的 Adobe 反转需验证。
+- 掩码与透明：PDF 软蒙版（`/SMask`，`clip_image_mask`）合并为 PNG alpha；PDF 模板图（`fill_image_mask`，二值 `/ImageMask`）按填充/描边颜色着色并合成 RGBA PNG；两者均记录 `IMAGE_REENCODED`。对极小的图像/模板（最大边 ≤16 px）做最近邻整数放大到约 256 px，避免 OFDRW 双线性放大把二值/高对比小图严重模糊，几何和比例不变。若图片解码/编码失败则整页回退（`IMAGE_DECODE_FALLBACK` 或 `SOFT_MASK`）。
+- 色彩：保留 Gray/RGB/CMYK（OFD 支持的颜色空间直接写）；P2 当前 IR 统一为 RGB，PDF 的 DeviceCMYK/Indexed/ICC/专色经 MuPDF 转换到 RGB 并记录 `COLOR_CONVERTED`；`tests/data/cmyk.pdf`、`cmyk_image.pdf`、`indexed_image.pdf` 覆盖矢量和图像路径。CMYK JPEG 的 Adobe 反转在 P4 长尾专项继续验证。
+- 透明/Alpha：图片自身 alpha 与软蒙版 alpha 相乘后写入 PNG（带 alpha 时按 MuPDF 预乘规则保存，PNG 写出时反预乘）；`ImageObject@Alpha` 显式写 255 或对应图元 alpha。
 - `Alpha` 显式写出；不写 `Border`（除非源 PDF 的图片边框在视觉上是内容的一部分，P2 评估）。
 
 ### 5.6 颜色与透明度
@@ -162,18 +170,13 @@
 
 ### 5.7 渐变与图案
 
-- 轴向/径向渐变：由 `ShadingOp` 映射为 OFD 渐变资源（按 XSD 的实际元素名）：
-  - PDF 渐变的函数（指数/拼接函数）离散化为有限个色标（Segment/stop）；色标数量与插值方式由 P0/P4 的像素对比确定上限；
-  - `Extend`、映射模式、颜色空间按语义映射；径向渐变的椭圆/旋转参数如果 OFD 无法等价表达且误差超阈值，则整页回退；
-  - 渐变作为图元填充时，准确的支持形态（PathObject 配合渐变？或独立着色元素）以 XSD 与参考实现为准，P0 验证。
-- 网格渐变（Gouraud/LaGouraud）：P4 评估，无法精确映射则回退 `MESH_SHADING`。
-- Pattern（平铺图案）：v1 标记 `PATTERN` 整页回退；P4 再评估用 OFD Pattern 资源或展开平铺。
+- **P2 增量实现**：`fill_shade` 的轴向/径向渐变映射为 OFD `AxialShd`/`RadialShd` 复杂颜色，填在整页 `PathObject` 上并附带当前 `Clips`；从 MuPDF 的 256 级函数采样表离散为 17 个色标（15 段线性插值），保留 `Extend` 位图与颜色空间转换告警 `COLOR_CONVERTED`。径向渐变要求页面 CTM 为相似变换（无剪切/非均匀缩放），否则 OFD 正圆渐变无法等价表达，显式回退 `SHADING`。网格/函数着色仍回退 `MESH_SHADING`；Pattern（平铺图案）仍回退 `PATTERN`，待 P4 评估。
 
 ### 5.8 组、蒙版、混合
 
 - 普通组（blend=Normal、alpha=1、非隔离、非挖空）：压平为组内顺序图元。
 - 含混合模式、非 1 的组透明度、隔离组、挖空组的 `begin_group/end_group`：`BLEND_MODE` / `GROUP_TRANSPARENCY`，AUTO 下整页回退。
-- 软蒙版（`begin_mask/end_mask`）：`SOFT_MASK`，整页回退。
+- 软蒙版（`begin_mask/end_mask`）及非图像图元上的 `/SMask`：`SOFT_MASK`，整页回退（`tests/data/group_softmask.pdf` 覆盖）；仅图片 `/SMask` 由 `clip_image_mask` 烘焙进 PNG alpha。
 - 不允许“把透明组当普通组压平后不记录”，这会导致视觉错误且不可发现。
 
 ### 5.9 其他结构

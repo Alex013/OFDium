@@ -22,6 +22,9 @@ using namespace ofdium::model;
 
 std::string fmt_num(double v, int decimals = 4)
 {
+    if (!std::isfinite(v)) {
+        throw std::runtime_error("non-finite geometry value in OFD output");
+    }
     if (std::fabs(v) < 5e-7) v = 0.0;
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.*f", decimals, v);
@@ -228,10 +231,12 @@ std::string clips_xml(const PageIR& page, int clip_set, const BoxMm& obj_box)
         const double pbx = cx0 - obj_box.x;
         const double pby = cy0 - obj_box.y;
         const std::string ad = abbreviated_commands(cp.cmds, cx0, cy0);
-        out += "<ofd:Clip><ofd:Area><ofd:Path Boundary=\"" + fmt_num(pbx) + " " + fmt_num(pby) + " " +
-               fmt_num(cx1 - cx0) + " " + fmt_num(cy1 - cy0) + "\" Stroke=\"false\" Fill=\"true\" Rule=\"" +
-               (cp.even_odd ? "Even-Odd" : "NonZero") + "\"><ofd:AbbreviatedData>" + ad +
-               "</ofd:AbbreviatedData></ofd:Path></ofd:Area></ofd:Clip>";
+        // OFDRW 对 Area/Path 的 Boundary 偏移处理有偏差；改用规范允许的 Area@CTM 做平移，
+        // Path 自身 Boundary 归零，zc310 与 OFDRW 均可正确渲染。
+        out += "<ofd:Clip><ofd:Area CTM=\"1 0 0 1 " + fmt_num(pbx) + " " + fmt_num(pby) +
+               "\"><ofd:Path Boundary=\"0 0 " + fmt_num(cx1 - cx0) + " " + fmt_num(cy1 - cy0) +
+               "\" Stroke=\"false\" Fill=\"true\" Rule=\"" + (cp.even_odd ? "Even-Odd" : "NonZero") +
+               "\"><ofd:AbbreviatedData>" + ad + "</ofd:AbbreviatedData></ofd:Path></ofd:Area></ofd:Clip>";
     }
     if (!out.empty()) out += "</ofd:Clips>";
     return out;
@@ -380,11 +385,15 @@ const char* kOfdNs = "xmlns:ofd=\"http://www.ofdspec.org/2016\"";
 
 struct FontRes {
     int id = 0;
-    std::string name;
+    std::string name;    // FontName（逻辑字体族名 / 嵌入字体 PostScript 名）
+    std::string family;  // FamilyName
     bool bold = false;
     bool italic = false;
     bool serif = false;
     bool mono = false;
+    bool embedded = false;
+    std::string filename;
+    std::vector<uint8_t> bytes;
 };
 
 struct ImageRes {
@@ -397,6 +406,7 @@ struct ImageRes {
 class Builder {
 public:
     std::vector<uint8_t> finish(const std::vector<PageIR>& pages, const std::string& doc_id_hex);
+    void check_page(const PageIR& page) { (void)page_xml(page); }
 
 private:
     int alloc_id() { return next_id_++; }
@@ -412,12 +422,39 @@ private:
     std::vector<ImageRes> images_;
     std::map<std::string, int> image_index_;
     int image_counter_ = 0;
+    int font_counter_ = 0;
     double doc_w_ = 0.0;
     double doc_h_ = 0.0;
 };
 
 int Builder::intern_font(const TextOp& text)
 {
+    if (text.embedded != nullptr && !text.embedded->bytes.empty()) {
+        const EmbeddedFont& ef = *text.embedded;
+        const uint64_t h1 = fnv1a64(ef.bytes.data(), ef.bytes.size(), 1469598103934665603ULL);
+        const uint64_t h2 = fnv1a64(ef.bytes.data(), ef.bytes.size(), 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL);
+        const std::string ps = ef.postscript_name.empty() ? ef.family : ef.postscript_name;
+        const std::string key = "E|" + ps + "|" + hex64(h1) + ":" + hex64(h2);
+        const auto found = font_index_.find(key);
+        if (found != font_index_.end()) {
+            return found->second;
+        }
+        FontRes fr;
+        fr.id = alloc_id();
+        fr.name = ps.empty() ? "Unknown" : ps;
+        fr.family = ef.family.empty() ? fr.name : ef.family;
+        fr.bold = ef.bold || text.bold;
+        fr.italic = ef.italic || text.italic;
+        fr.serif = text.serif;
+        fr.mono = text.mono;
+        fr.embedded = true;
+        fr.filename = "font_" + std::to_string(font_counter_++) + ".ttf";
+        fr.bytes = ef.bytes;
+        fonts_.push_back(fr);
+        font_index_[key] = fr.id;
+        return fr.id;
+    }
+
     std::string name = text.font_name;
     bool bold = text.bold;
     bool italic = text.italic;
@@ -432,6 +469,7 @@ int Builder::intern_font(const TextOp& text)
     FontRes fr;
     fr.id = alloc_id();
     fr.name = name;
+    fr.family = name;
     fr.bold = bold;
     fr.italic = italic;
     fr.serif = text.serif;
@@ -573,7 +611,7 @@ std::string Builder::page_xml(const PageIR& page)
             obj += ">" + make_text_code(t) + "</ofd:TextCode></ofd:TextObject>";
             objects += obj;
         }
-        else {
+        else if (ref.kind == OpKind::Image) {
             if (ref.index >= page.images.size()) continue;
             const ImageOp& img = page.images[ref.index];
             const int img_id = intern_image(img);
@@ -609,6 +647,38 @@ std::string Builder::page_xml(const PageIR& page)
             else {
                 obj += ">" + img_clips + "</ofd:ImageObject>";
             }
+            objects += obj;
+        }
+        else if (ref.kind == OpKind::Shading) {
+            if (ref.index >= page.shadings.size()) continue;
+            const ShadingOp& sh = page.shadings[ref.index];
+            const int id = alloc_id();
+            const BoxMm page_box{0.0, 0.0, pw, ph};
+            std::string shd;
+            if (sh.gradient.radial) {
+                shd = "<ofd:RadialShd StartPoint=\"" + fmt_num(sh.gradient.start[0]) + " " +
+                      fmt_num(sh.gradient.start[1]) + "\" StartRadius=\"" + fmt_num(sh.gradient.start_radius) +
+                      "\" EndPoint=\"" + fmt_num(sh.gradient.end[0]) + " " + fmt_num(sh.gradient.end[1]) +
+                      "\" EndRadius=\"" + fmt_num(sh.gradient.end_radius) + "\" Extend=\"" +
+                      std::to_string(sh.gradient.extend) + "\">";
+            }
+            else {
+                shd = "<ofd:AxialShd StartPoint=\"" + fmt_num(sh.gradient.start[0]) + " " +
+                      fmt_num(sh.gradient.start[1]) + "\" EndPoint=\"" + fmt_num(sh.gradient.end[0]) + " " +
+                      fmt_num(sh.gradient.end[1]) + "\" Extend=\"" + std::to_string(sh.gradient.extend) + "\">";
+            }
+            for (const ColorStop& stop : sh.gradient.stops) {
+                shd += "<ofd:Segment Position=\"" + fmt_num(stop.position) + "\"><ofd:Color Value=\"" +
+                       rgb_value(stop.color) + "\"/></ofd:Segment>";
+            }
+            shd += sh.gradient.radial ? "</ofd:RadialShd>" : "</ofd:AxialShd>";
+            std::string obj = "<ofd:PathObject ID=\"" + std::to_string(id) + "\" Boundary=\"0 0 " +
+                              fmt_num(pw) + " " + fmt_num(ph) + "\" Stroke=\"false\" Fill=\"true\" Rule=\"NonZero\" Alpha=\"" +
+                              alpha_value(sh.alpha) + "\">";
+            obj += clips_xml(page, sh.clip_set, page_box);
+            obj += "<ofd:FillColor>" + shd + "</ofd:FillColor>";
+            obj += "<ofd:AbbreviatedData>M 0 0 L " + fmt_num(pw) + " 0 L " + fmt_num(pw) + " " + fmt_num(ph) +
+                   " L 0 " + fmt_num(ph) + " C</ofd:AbbreviatedData></ofd:PathObject>";
             objects += obj;
         }
     }
@@ -660,9 +730,15 @@ std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std
         std::string xml = std::string(kXmlHead) + "<ofd:Res " + kOfdNs + " BaseLoc=\"Res\"><ofd:Fonts>";
         for (const FontRes& f : fonts_) {
             xml += "<ofd:Font ID=\"" + std::to_string(f.id) + "\" FontName=\"" + xml_escape(f.name) +
-                   "\" FamilyName=\"" + xml_escape(f.name) + "\" Charset=\"unicode\" Serif=\"" +
+                   "\" FamilyName=\"" + xml_escape(f.family) + "\" Charset=\"unicode\" Serif=\"" +
                    (f.serif ? "true" : "false") + "\" Bold=\"" + (f.bold ? "true" : "false") + "\" Italic=\"" +
-                   (f.italic ? "true" : "false") + "\" FixedWidth=\"" + (f.mono ? "true" : "false") + "\"/>";
+                   (f.italic ? "true" : "false") + "\" FixedWidth=\"" + (f.mono ? "true" : "false") + "\"";
+            if (f.embedded && !f.filename.empty()) {
+                xml += "><ofd:FontFile>" + xml_escape(f.filename) + "</ofd:FontFile></ofd:Font>";
+            }
+            else {
+                xml += "/>";
+            }
         }
         xml += "</ofd:Fonts></ofd:Res>";
         entries.push_back({"Doc_0/PublicRes.xml", std::vector<uint8_t>(xml.begin(), xml.end()), true});
@@ -687,6 +763,11 @@ std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std
     for (const ImageRes& img : images_) {
         entries.push_back({"Doc_0/Res/" + img.filename, img.bytes, false});
     }
+    for (const FontRes& font : fonts_) {
+        if (font.embedded && !font.filename.empty() && !font.bytes.empty()) {
+            entries.push_back({"Doc_0/Res/" + font.filename, font.bytes, true});
+        }
+    }
     return build_zip(entries);
 }
 
@@ -704,6 +785,19 @@ WriteResult build_ofd(const std::vector<model::PageIR>& pages, const std::string
         result.error = e.what();
     }
     return result;
+}
+
+bool preflight_page(const model::PageIR& page, std::string& error)
+{
+    try {
+        Builder builder;
+        builder.check_page(page);
+        return true;
+    }
+    catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
 }
 
 }  // namespace ofdium::ofd

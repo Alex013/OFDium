@@ -37,18 +37,18 @@
 |---|---|---|---|
 | `fill_path` | 记录路径、even-odd 标志、CTM、颜色空间/颜色、alpha、裁剪快照 | `PathOp`（填充） | 路径本地坐标 + CTM 一次性变换到页面毫米 |
 | `stroke_path` | 同上，另记 `fz_stroke_state`（线宽、线帽、连接、斜接、虚线） | `PathOp`（描边） | 线宽随 CTM 缩放的正确性需验证 |
-| `clip_path` / `clip_stroke_path` | 压入裁剪栈；`pop_clip` 弹出 | 更新后续图元的 `clips[]` | 描边裁剪需先转填充轮廓，v1 标记回退 |
+| `clip_path` / `clip_stroke_path` | 压入裁剪栈；`pop_clip` 弹出 | 更新后续图元的 `clips[]` | P2：普通路径与偶奇路径（重定向为 NonZero）支持；`clip_stroke_path`（描边图案/渐变触发）显式回退 `STROKE_CLIP` |
 | `fill_text` | 记录字形列表（gid、Unicode、位置、前进量）、字体引用、字号、填充色、alpha、CTM、渲染模式 | `TextOp` | 详见 3.3 |
 | `stroke_text` | 同上，描边属性 | `TextOp`（描边） | OFD 文字支持描边属性 |
-| `clip_text` / `clip_stroke_text` | 文字作为裁剪区 | 特性标记 `TEXT_CLIP` | v1 回退整页（后续可映射 OFD 文字区域裁剪） |
+| `clip_text` / `clip_stroke_text` | 文字作为裁剪区 | `ClipPath` | P2：`clip_text`（`Tr=4/5` 字形裁剪）用字形轮廓合并为路径裁剪区；`clip_stroke_text`（描边图案/渐变触发）显式回退 `STROKE_CLIP` |
 | `ignore_text` | 忽略（不可见文字，如扫描件 OCR 层、PDF Tr 3） | 无 | 符合 D-04，不生成隐藏文本层 |
 | `fill_image` | 记录图像引用、CTM、alpha、裁剪快照 | `ImageOp` | 原始压缩流直通或解码 pixmap，见第 4 节 |
-| `fill_image_mask` | 记录模板图像、填充色、CTM | `ImageOp`（掩码）或回退 | 可合成带 alpha/颜色 PNG 时正常输出 |
-| `clip_image` / `clip_image_mask` | 图像裁剪 | 特性标记 `IMAGE_CLIP` | v1 回退整页 |
-| `fill_shade` | 记录着色对象与 CTM | `ShadingOp` | 轴向/径向优先；网格/函数着色评估后决定映射或回退 |
+| `fill_image_mask` | 记录模板图像、填充色、CTM | `ImageOp`（RGBA PNG） | P2：按填充/描边颜色着色并合成 RGBA PNG；极小模板最近邻放大 |
+| `clip_image` / `clip_image_mask` | 图像裁剪 | `SoftMask` 烘焙 | P2：`clip_image_mask`（PDF 图像 `/SMask`）烘焙到后续图片 PNG alpha；路径/文字遇软蒙版裁剪回退 `IMAGE_CLIP`，无图元软蒙版回退 `SOFT_MASK` |
+| `fill_shade` | 记录着色对象与 CTM | `ShadingOp` | P2：轴向/径向映射为 `AxialShd`/`RadialShd`（17 色标）；径向非相似变换回退 `SHADING`；网格/其他回退 `MESH_SHADING` |
 | `begin_tile` / `end_tile` | 记录平铺范围与内部操作 | 特性标记 `PATTERN` | v1 默认回退整页，后续按样本决定展开或映射 |
 | `begin_group` / `end_group` | 记录组边界与参数（混合模式、alpha、isolated、knockout、颜色空间） | 组标记；纯普通组可压平 | 混合/透明/隔离/挖空组 → 回退（`BLEND_MODE`、`GROUP_TRANSPARENCY`） |
-| `begin_mask` / `end_mask` | 记录软蒙版边界与类型（亮度/alpha） | 特性标记 `SOFT_MASK` | v1 回退整页 |
+| `begin_mask` / `end_mask` | 记录软蒙版边界与类型（亮度/alpha） | 特性标记 `SOFT_MASK` | v1 回退整页；图像 `/SMask` 由 `clip_image_mask` 处理 |
 | `begin_layer` / `end_layer` | 忽略边界，按默认可见性压平 | 无（记录 `LAYERS_FLATTENED` 信息级提示） | OCG 图层开关不保留 |
 | `begin_structure` / `begin_metatext` 等 | 忽略 | 无 | 不重建语义结构 |
 | 其他（如 `begin_tile` 之外的将来新增回调） | 保守处理：若可能影响视觉则标记 `UNKNOWN_DEVICE_EVENT` 回退 | 特性标记 | 升级 MuPDF 时复核 |
