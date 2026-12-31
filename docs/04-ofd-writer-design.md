@@ -32,14 +32,16 @@
 |---|---|
 | `OFD.xml` | `OFD` 根（`DocType="OFD"`、`Version="1.0"`）→ `DocBody` → `DocInfo`（`DocID` 等元数据）与 `DocRoot`（`Doc_0/Document.xml`） |
 | `Document.xml` | `CommonData`：`MaxUnitID`、`PageArea/PhysicalBox`（文档默认页面尺寸）、`PublicRes`（`PublicRes.xml`）、`DocumentRes`（`DocumentRes.xml`）；`Pages`：按输出顺序的 `Page`（`ID`、`BaseLoc="Pages/Page_N/Content.xml"`） |
-| `PublicRes.xml` | 公共资源：`Fonts/Font`（嵌入字体带 `FontFile`；逻辑字体不带 `FontFile`）、颜色空间 `ColorSpaces`（按需） |
-| `DocumentRes.xml` | 文档资源：`MultiMedias/MultiMedia`（`Type="Image"`、`Format`、`MediaFile`）、`DrawParams`（按需） |
+| `PublicRes.xml` | 公共资源：`Fonts/Font`（嵌入字体带子元素 `<ofd:FontFile>`；逻辑字体不带）、颜色空间 `ColorSpaces`（按需） |
+| `DocumentRes.xml` | 文档资源：`MultiMedias/MultiMedia`（`Type="Image"`、`Format`，子元素 `<ofd:MediaFile>`）、`DrawParams`（按需） |
 | `Pages/Page_N/Content.xml` | `Page` → `Area/PhysicalBox`（本页尺寸，支持不同页面尺寸）→ `Content` → `Layer`（`Type="Body"`）→ 各图元对象，顺序即 z 序 |
 | `Res/*` | 字体与图片二进制资源 |
 
 约定：
 
 - 按标准表 6 的建议分文件：**字体与颜色空间放公共资源 `PublicRes.xml`**（“字型和颜色空间等宜在公共资源文件中描述”），**图片（多媒体）与绘制参数放 `DocumentRes.xml`**（“绘制参数、多媒体和矢量图像等宜在文档资源文件中描述”）；不使用页级 `PageRes.xml`。资源 ID 仍由文档级统一分配器分配（同一文档内唯一）。
+- 资源文件根节点带 `BaseLoc="Res"`，资源内路径相对 `BaseLoc`（例如 `<ofd:FontFile>font_0.ttf</ofd:FontFile>`、`<ofd:MediaFile>image_0.png</ofd:MediaFile>`），对应包内 `Doc_0/Res/` 下文件。
+- **P0 实测修正**：`MediaFile` 与 `FontFile` 都是**子元素**而不是属性（XSD `CT_MultiMedia` 的 `xs:sequence` 与 `CT_Font` 的 `xs:sequence` 均如此）。P0 中曾把 `MediaFile` 写成属性，OFDRW 静默忽略资源导致整页空白；改为 `<ofd:MediaFile>image_0.jpg</ofd:MediaFile>` 后渲染正常。P1 实现字体嵌入时必须写 `<ofd:FontFile>` 子元素。
 - 原理由“全部放 DocumentRes 减少文件”不再采用：标准推荐的分法更利于阅读器与后续资源复用；资源池仍只有一个，只按资源类别输出到对应文件。
 - 不生成 TemplatePage：所有可见内容直接写入页面 Body 图层。
 - 包内文件名固定、由库生成，只使用字母、数字、下划线、点、正斜杠，禁止路径穿越；资源扩展名与实际编码一致。
@@ -113,7 +115,7 @@
 
 ### 5.4 字体资源（Font）
 
-- `Font` 资源字段（以 XSD 为准）：`ID`、`FontName`（嵌入字体时**必须等于嵌入字体文件内部的实际字体名/PostScript 名**；逻辑字体时必须与阅读器识别用的字体名一致）、`FamilyName`、`FontFile`（相对本资源的路径，如 `Res/font_0.ttf`；**可选**：省略即不嵌入字体，且嵌入字体应使用 OpenType 格式）等。
+- `Font` 资源字段（以 XSD 为准）：`ID`、`FontName`（嵌入字体时**必须等于嵌入字体文件内部的实际字体名/PostScript 名**；逻辑字体时必须与阅读器识别用的字体名一致）、`FamilyName`；可选子元素 `<ofd:FontFile>`（路径相对 `BaseLoc="Res"`，如 `font_0.ttf`；省略即不嵌入字体；嵌入字体应使用 OpenType 格式）。
 - 表 44 还定义了 `Charset`（`unicode`/`prc`/`big5`/`symbol` 等，默认 `unicode`）、`Serif`、`Bold`、`Italic`、`FixedWidth` 等“用于匹配替代字型”的提示属性；逻辑字体（D-17）应尽量完整填写 `FamilyName` 与这些提示，以提高缺字体环境下的替代匹配质量。
 - **两种字体形态**：OFD 标准既支持嵌入字体（带 `FontFile`，文件自包含），也支持不嵌入的“逻辑字体”（只写字体名/族名，阅读器在本机查找字体，找不到则自行替换）。逻辑字体体积最小、在装有相同字体的环境中与源 PDF 表现一致，但跨机器/跨系统/跨阅读器的外观不可控。
 - 策略执行（由 `ofd` 的字体策略组件按 `font_policy` 决定，逐字体写入报告）：
@@ -126,7 +128,7 @@
 | 4 | 不可嵌入且替换不可行，或调用方显式选择 `PREFER_VISUAL` 轮廓化 | 将本组文字字形轮廓化为 `PathOp`（视觉保持，文本层丢失） | `strategy: "outlined"`，告警 `FONT_OUTLINED` |
 
 - **默认策略（`AUTO`，D-17）**：源有嵌入则嵌入，没有则系统字体引用。系统引用不改变源 PDF 依赖本机字体的性质——在装有相同字体的环境中与源文档表现一致；在缺字体环境或不同阅读器中，外观由阅读器的替代策略决定。转换器不因系统字体缺失而回退或报错，但必须输出 `FONT_SYSTEM_REFERENCE` 并计入报告。
-- **逻辑字体名的规范化**：由 `engine` 提供源字体名/族名/标志位；`ofd` 去掉子集前缀、按需处理常见别名（如 Base14 字体到常见系统字体的名称映射、中西文字体名差异）后写入 `FontName`/`FamilyName`。目标阅读器与 OFDRW 对逻辑字体的名称匹配行为在 P0/P3 实测后固化映射表；无法确定任何可识别名称时才进入替换/轮廓化/回退。
+- **逻辑字体名的规范化**：由 `engine` 提供源字体名/族名/标志位；`ofd` 去掉子集前缀、把 PostScript 名/样式后缀规范为常见字体族名（P0 已实测：`ArialMT`→`Arial`、`Arial-BoldMT`→`Arial`+Bold、`Calibri-Bold`→`Calibri`+Bold、带 `,Bold` 后缀的中文名拆分；中文名如“微软雅黑”→`Microsoft YaHei`）后写入 `FontName`/`FamilyName`。名称映射表在 P0/P3 实测后固化；无法确定任何可识别名称时才进入替换/轮廓化/回退。注意：OFDRW 对逻辑字体的匹配依赖其内部字体表（实测 `FontLoader.Preload/enableSimilarFontReplace` 不改变结果，名称必须是它认识的族名），这属于渲染器行为（D-22），不要求为标准妥协，但规范化后的族名对多数阅读器都更通用。
 - **策略差异**：`PREFER_TEXT` 对无法嵌入的字体优先替换为内置开源字体并嵌入（保留文本层且自包含），无合适替换时退回系统引用；`PREFER_VISUAL` 对无法嵌入的字体优先轮廓化；`AUTO` 按上表（D-17）。任何策略都不允许输出“错误字符”或让文字缺字。
 - **系统字体引用对验收的影响**：参考渲染器与多阅读器测试环境的字体清单是基线的一部分（见 06 文档）；测试机必须安装源文档依赖的常见字体，否则像素差异应归因于环境而非转换缺陷。
 - 嵌入字体字节来源与许可：只嵌入源文档中已嵌入的字体或随库分发的开源字体；不从系统字体目录随意抓取商业字体（避免再分发许可问题）。
@@ -135,7 +137,7 @@
 
 ### 5.5 图片（ImageObject / MultiMedia）
 
-- 资源：`DocumentRes.xml` 的 `MultiMedias/MultiMedia` 登记 `ID`、`Type="Image"`、`Format`（如 `PNG`/`JPEG`）与 `MediaFile`（如 `Res/image_0.png`）；`ImageObject` 通过 `ResourceID` 引用（表 43 正文拼写为 `ResouceID`，附录 A 的 XSD 为 `ResourceID`，**以 XSD 为准**），`Boundary` 为放置区域，必要时附带 `CTM`。
+- 资源：`DocumentRes.xml` 的 `MultiMedias/MultiMedia` 登记 `ID`、`Type="Image"`、`Format`（如 `PNG`/`JPEG`），并以**子元素** `<ofd:MediaFile>` 给出相对 `BaseLoc="Res"` 的路径（如 `image_0.png`）；`ImageObject` 通过 `ResourceID` 引用（表 43 正文拼写为 `ResouceID`，附录 A 的 XSD 为 `ResourceID`，**以 XSD 为准**），`Boundary` 为放置区域，必要时附带 `CTM`。
 - 编码策略：
   - 标准表 19 列出的图片格式为 BMP、JPEG、PNG、TIFF（不支持多页）、AVS；本设计只输出 PNG 与 JPEG（阅读器兼容性最好、工具链简单）；JBIG2/CCITT/JPX 等 PDF 内部编码由 MuPDF 解码后转 PNG；
   - JPEG 压缩流可直通且阅读器兼容：保留原始 JPEG 字节（不重编码）；

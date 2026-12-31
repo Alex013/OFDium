@@ -1,6 +1,10 @@
 # 构建产物
 /build/
 /build-*/
+/poc/build/
+/poc/tools/__pycache__/
+/poc/tools/java-classes/
+/poc/out/
 /out/
 /install/
 /CMakeUserPresets.json

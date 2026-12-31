@@ -26,6 +26,7 @@
 | D-07 | 验收阈值后置，基线驱动；转换器必须输出可机读降级报告 |
 | D-08 | DLL 使用纯 C ABI、UTF-8 字符串、`struct_size` 可扩展结构体 |
 | D-20 | 规范依据为 GB/T 33190-2016 原文与附录 A XSD；两者冲突时以 XSD 为准，歧义字段显式写出取值 |
+| D-22 | 规范符合性以国标与 XSD 为准；OFDRW 是参考渲染器而非规范裁决者，不要求与 OFDRW 完全一致 |
 | D-13 | 主参考渲染器选用 OFDRW，用于 CI 自动逐页像素比对 |
 | D-15 | 本期目标平台仅 Windows x64 |
 | D-16 | MuPDF 版本固定为 1.28.7 |
@@ -36,7 +37,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-21） |
+| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-23） |
 | [docs/01-requirements-and-scope.md](docs/01-requirements-and-scope.md) | 背景、目标、范围、非目标、关键需求与验收原则 |
 | [docs/02-architecture.md](docs/02-architecture.md) | 总体架构、模块划分、IR、转换流程、错误模型、目录规划 |
 | [docs/03-mupdf-integration.md](docs/03-mupdf-integration.md) | MuPDF 设备捕获、字体/图像/渐变获取、回退渲染、P0 验证清单 |
@@ -44,6 +45,7 @@
 | [docs/05-dll-api-design.md](docs/05-dll-api-design.md) | C ABI 草案、选项与回调、内存所有权、报告 JSON 契约 |
 | [docs/06-test-and-metrics.md](docs/06-test-and-metrics.md) | 语料分层、度量指标、参考渲染器、基线校准流程、质量分级 |
 | [docs/07-roadmap-and-risks.md](docs/07-roadmap-and-risks.md) | 阶段计划（P0 ～ P6）、工作量估计、风险登记、待确认问题 |
+| [docs/poc-report.md](docs/poc-report.md) | P0 技术验证报告：V-01 ～ V-13 结论、实测指标、发现的问题与 P1 优先项 |
 
 ## 规划中的仓库结构
 
