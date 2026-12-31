@@ -63,9 +63,9 @@ typedef enum pdf2ofd_mode {
 } pdf2ofd_mode;
 
 typedef enum pdf2ofd_font_policy {
-    PDF2OFD_FONT_POLICY_AUTO = 0,          /* 嵌入 -> 替换 -> 轮廓化 */
-    PDF2OFD_FONT_POLICY_PREFER_TEXT = 1,   /* 尽量保留文本层：优先替换而不是轮廓化 */
-    PDF2OFD_FONT_POLICY_PREFER_VISUAL = 2  /* 视觉优先：不可嵌入时直接轮廓化 */
+    PDF2OFD_FONT_POLICY_AUTO = 0,          /* 源有嵌入则嵌入；无嵌入则逻辑字体引用系统字体（D-17） */
+    PDF2OFD_FONT_POLICY_PREFER_TEXT = 1,   /* 不可嵌入时优先替换为随库开源字体并嵌入（保留文本层、自包含） */
+    PDF2OFD_FONT_POLICY_PREFER_VISUAL = 2  /* 不可嵌入时优先轮廓化（视觉优先、放弃文本层） */
 } pdf2ofd_font_policy;
 
 typedef enum pdf2ofd_raster_format {
@@ -176,7 +176,7 @@ PDF2OFD_API void pdf2ofd_free_buffer(void* buffer); /* 只能释放 convert_memo
 | 字段 | 默认值 | 约束与说明 |
 |---|---|---|
 | `mode` | `AUTO` | 见 02/04 文档；`VECTOR_ONLY` 下任何回退触发均返回 `UNSUPPORTED_FEATURE` |
-| `font_policy` | `AUTO` | 见 04 文档第 5.4 节 |
+| `font_policy` | `AUTO` | `AUTO`（D-17）：源有可复用嵌入字体则嵌入，无嵌入字体则写逻辑字体引用系统字体；`PREFER_TEXT`：无法嵌入时优先替换开源字体并嵌入；`PREFER_VISUAL`：无法嵌入时优先轮廓化；详见 04 文档第 5.4 节 |
 | `first_page` / `last_page` | 0 / 0 | 1 起始闭区间；`0` 表示默认端点；都非 0 时要求 `first_page <= last_page`；超出实际页数返回 `INVALID_ARGUMENT` |
 | `password` | NULL | UTF-8；需要口令但未提供返回 `PASSWORD_REQUIRED`；错误返回 `WRONG_PASSWORD` |
 | `fallback_dpi` | 300 | 72–1200；越界返回 `INVALID_ARGUMENT`（0 表示默认）；实际像素受 `max_raster_pixels` 约束，超限时自动降 DPI 并记 `RASTER_DPI_CLAMPED` 告警 |
@@ -268,8 +268,11 @@ PDF2OFD_API void pdf2ofd_free_buffer(void* buffer); /* 只能释放 convert_memo
       "fallback_reasons": [],
       "raster_dpi": 0,
       "objects": { "text": 12, "paths": 34, "images": 2, "shadings": 0, "clips": 1 },
-      "fonts": [ { "name": "SimSun", "strategy": "embedded", "subset": false } ],
-      "warnings": [ { "code": "FONT_SUBSTITUTED", "message": "..." } ]
+      "fonts": [
+        { "name": "SimSun", "strategy": "embedded", "subset": false },
+        { "name": "SimHei", "strategy": "system_reference", "subset": false }
+      ],
+      "warnings": [ { "code": "FONT_SYSTEM_REFERENCE", "message": "..." } ]
     }
   ],
   "warnings": [ { "code": "COLOR_CONVERTED", "page": 2, "message": "..." } ]
@@ -285,7 +288,7 @@ PDF2OFD_API void pdf2ofd_free_buffer(void* buffer); /* 只能释放 convert_memo
 | `pages[].fallback_reasons[]` | 稳定原因码列表（见 04 文档第 7.2 节）；非回退页为空 |
 | `pages[].raster_dpi` | 整页回退实际使用的 DPI；非回退页为 0 |
 | `pages[].objects` | 各类型对象计数（矢量模式下为实际写出的对象；回退页记录 1 个 image） |
-| `pages[].fonts[]` | 实际使用的字体及策略：`embedded` / `substituted` / `outlined`；`outlined` 时可无 `subset` 字段 |
+| `pages[].fonts[]` | 实际使用的字体及策略：`embedded` / `system_reference`（逻辑字体，未嵌入）/ `substituted` / `outlined`；`outlined` 时可无 `subset` 字段；`system_reference` 时 `subset` 恒为 `false`，并伴随 `FONT_SYSTEM_REFERENCE` 告警 |
 | `warnings[]` | 全局告警列表（含页码）；页面内的 `warnings` 与全局列表可重复出现同一事件，汇总时以 `summary.warning_count` 为准 |
 | `warnings[].code` | 稳定代码（04 文档 7.2）；`message` 为英文可读说明，不属于稳定契约 |
 | `summary.fallback_reason_counts` | 原因码 → 出现次数（按页面去重或按原因计数，实现时固定并在契约测试中固化） |
@@ -325,5 +328,6 @@ PDF2OFD_API void pdf2ofd_free_buffer(void* buffer); /* 只能释放 convert_memo
 2. 扫描件“按原图固有分辨率整页回退”是否需要独立选项（当前仅通过 DPI + 像素预算表达）；
 3. 是否需要在 `flags` 中暴露“固定时间戳/写入当前时间”等可复现性开关；
 4. 报告是否需要 `pages[].fallback_reason_counts` 的逐页明细以支持按原因统计（当前全局汇总已有）；
-5. 是否需要 `pdf2ofd_convert_stream`（自定义读/写回调）以支持大文件零落地（v1 不做）；
-6. `font_policy` 是否新增 `PDF2OFD_FONT_POLICY_SYSTEM_REFERENCE`（逻辑字体，不嵌入，由阅读器使用本机字体），以及默认 `AUTO` 是否优先尝试系统字体引用（见 04 文档 5.4 与 07 文档 Q-02，待确认）。
+5. 是否需要 `pdf2ofd_convert_stream`（自定义读/写回调）以支持大文件零落地（v1 不做）。
+
+> 已确认（D-17）：`font_policy` 枚举保持 `AUTO` / `PREFER_TEXT` / `PREFER_VISUAL` 三项，不新增独立枚举；`AUTO` 对无嵌入字体的文档写逻辑字体引用系统字体（`strategy: "system_reference"`）。
