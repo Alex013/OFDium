@@ -2,7 +2,7 @@
 
 ## 1. 规范依据与目标
 
-- 依据：GB/T 33190-2016《电子文件存储与交换格式 版式文档》及其附录 A 的 XML Schema。规范原文（用户提供）保存在本地 `references/GBT-33190-2016.pdf`（不入库），检索用提取文本为 `references/GBT-33190-2016.txt`。
+- 依据：GB/T 33190-2016《电子文件存储与交换格式 版式文档》及其附录 A 的 XML Schema。规范原文（用户提供）保存在仓库 `references/GBT-33190-2016.pdf`，检索用提取文本为 `references/GBT-33190-2016.txt`。
 - 命名空间：`http://www.ofdspec.org/2016`，统一使用 `ofd:` 前缀并在各 XML 根节点声明。
 - 输出声明：`<ofd:OFD DocType="OFD" Version="1.0" ...>`，不写签名、加密、附件、自定义标引、扩展。
 - 输入：`model` 模块的 `PageIR`（页面毫米绝对坐标）与资源表；本模块不接触 MuPDF。

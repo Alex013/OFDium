@@ -37,7 +37,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-29） |
+| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-30） |
 | [docs/01-requirements-and-scope.md](docs/01-requirements-and-scope.md) | 背景、目标、范围、非目标、关键需求与验收原则 |
 | [docs/02-architecture.md](docs/02-architecture.md) | 总体架构、模块划分、IR、转换流程、错误模型、目录规划 |
 | [docs/03-mupdf-integration.md](docs/03-mupdf-integration.md) | MuPDF 设备捕获、字体/图像/渐变获取、回退渲染、P0 验证清单 |
@@ -53,7 +53,7 @@
 ```
 Pdf2Ofd/
 ├─ docs/                    设计文档、P0 报告、首份质量基线
-├─ references/              本地规范原文与提取文本（不入库，仅 README 入库）
+├─ references/              规范原文 PDF、提取文本与 XSD（随仓库保存，D-30）
 ├─ include/ofdium/ofdium.h  公开 C ABI 头文件（唯一对外头文件）
 ├─ src/                     扁平实现（不按子模块拆目录）：
 │                            abi.cpp / pipeline.* / engine.* / capture.* /
@@ -65,7 +65,7 @@ Pdf2Ofd/
 └─ CMakePresets.json        构建预设（release / debug）
 ```
 
-MuPDF 商业 SDK 不纳入版本库，由 `OFDIUM_MUPDF_ROOT` 缓存变量或环境变量提供。GB/T 33190-2016 标准原文由用户提供，已保存到本地 `references/`（不入库，说明见 `references/README.md`）。
+MuPDF 商业 SDK 不纳入版本库，由 `OFDIUM_MUPDF_ROOT` 缓存变量或环境变量提供。GB/T 33190-2016 标准原文及 XSD 已随仓库保存到 `references/`（D-30，说明见 `references/README.md`）。
 
 ## 构建与测试
 

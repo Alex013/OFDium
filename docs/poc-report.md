@@ -23,7 +23,7 @@
 | 像素对比/统计 | `poc/tools/ImageCompare.java`、`ImageStats.java` | 仅依赖 JDK，输出 JSON 指标（阈值 16、差异像素率、MAE、最大差） |
 | Java 字体探测 | `poc/tools/FontCheck.java` | 确认 JDK 能识别的字体族名 |
 | 本地参考环境 | `D:\Workspace\Tools\jdk-21`、`D:\Workspace\Tools\ofdrw-2.5.5`、`D:\Workspace\Tools\ofd-zc310-0.3.2` | 均为当前用户级安装，无管理员权限改动 |
-| 本地 XSD | `references/xsd/`（不入库） | 18 个 XSD；来源 zc310/ofd 仓库 `internal/schema/xsd/`（与标准附录 A 对应，后续需逐文件与标准原文交叉核对） |
+| 本地 XSD | `references/xsd/`（随仓库保存，D-30） | 18 个 XSD；来源 zc310/ofd 仓库 `internal/schema/xsd/`（与标准附录 A 对应，后续需逐文件与标准原文交叉核对） |
 
 原型能力边界（P0 最小实现）：已支持路径裁剪 `clip_path`（嵌套裁剪栈快照 → 图元级 `<ofd:Clips>`）与描边文字 `stroke_text`（独立描边 `TextObject`）；描边裁剪、文字裁剪、图像裁剪、渐变/Pattern/软蒙版/混合组/旋转文字/旋转图片仍命中即整页回退并记原因码。不写嵌入字体（只写逻辑字体），但从 `FontFile2` 的 name 表解析匿名 `BaseFont` 的真实族名用于逻辑字体匹配；不做子集化；不做书签/链接；不做正式的 C ABI 与错误码封装。
 
