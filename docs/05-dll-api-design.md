@@ -39,6 +39,7 @@
 #endif
 
 #ifdef __cplusplus
+namespace ofdium {
 extern "C" {
 #endif
 
@@ -163,7 +164,8 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
     size_t error_message_size);
 
 #ifdef __cplusplus
-}
+} /* extern "C" */
+} /* namespace ofdium */
 #endif
 
 #endif /* OFDIUM_OFDIUM_H_ */
@@ -173,6 +175,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 
 - DLL 文件名 `OFDium.dll`，导入库 `OFDium.lib`；x64 下只有一种调用约定，`OFDIUM_CALL` 仍显式标注为 `__cdecl`。
 - 仅导出上表 6 个函数；不导出 C++ 符号、STL 类型、异常或内部工具函数。建议同时提供 `.def` 或链接器导出列表，保证 Release/Debug 导出集合一致。
+- **C++ 命名空间**：公开头文件在 `__cplusplus` 下用 `namespace ofdium` 包裹全部类型与函数声明，C++ 调用方使用 `ofdium::ofdium_options`、`ofdium::ofdium_convert_file`、`ofdium::OFDIUM_OK` 等限定名；声明保持 `extern "C"`，因此 DLL 导出符号与 C 调用方看到的全局符号仍是 `ofdium_*`，不产生 C++ 修饰名，C 编译器不感知命名空间。`OFDIUM_API`、`OFDIUM_CALL`、`OFDIUM_ABI_VERSION` 等宏在命名空间外（预处理宏无命名空间）。
 - v1 仅提供文件转文件接口，不提供内存缓冲接口（`ofdium_convert_memory` / `ofdium_free_buffer` 已按 D-25 移除）；后续如需内存或流式能力，通过追加新函数实现，不破坏现有 ABI。
 - 公开头文件不包含 `<windows.h>`、`<stdbool.h>` 之外的平台头或任何 C++ 头；`<stddef.h>`、`<stdint.h>` 为唯一依赖。
 - 版本策略：`OFDIUM_ABI_VERSION` 只在破坏性变更时递增；新增函数、追加枚举值、在结构体末尾追加字段不递增 ABI。`OFDIUM_VERSION_STRING` 与 CMake 工程版本、报告 `tool.version` 保持一致（当前 `0.1.0`）。
@@ -437,7 +440,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 
 ## 5. 测试与验收要点（P1 ABI 冻结后）
 
-1. **纯 C 编译测试**：以 C99 编译器仅包含 `include/ofdium/ofdium.h` 编译并链接测试（MSVC `/TC` 或独立 C 工程），确认无 C++ 依赖、无 Windows 头依赖。
+1. **纯 C 与 C++ 编译测试**：以 C99 编译器仅包含 `include/ofdium/ofdium.h` 编译测试（MSVC `/TC` 或独立 C 工程），确认无 C++ 依赖、无 Windows 头依赖；以 C++20 编译器包含同一头文件，确认 `ofdium::` 命名空间下类型/函数/枚举可用，且导出符号与 C 一致（无 C++ 名称修饰泄漏）。
 2. **默认值与结构体大小测试**：`*_init` 后所有字段等于默认值，`struct_size` 正确；C++ 实现内 `static_assert(sizeof(...))` 与偏移断言；`struct_size` 不符/非法枚举/`flags!=0`/范围越界返回 `INVALID_ARGUMENT` 并正确写 `error_message`。
 3. **错误信息缓冲**：NULL 缓冲+size=0 合法；NULL 缓冲+size>0 非法；小缓冲截断且 NUL 结尾；成功写空串。
 4. **文件原子性**：成功替换已有文件；失败/取消时目标原有内容不变且无临时残留；输出目录不存在返回 `IO`；输入=输出、report=输出/输入返回 `INVALID_ARGUMENT`；中文/空格窄字符路径（按系统 ANSI 代码页编码）可正常打开与输出；空路径/转码失败返回 `INVALID_ARGUMENT`。
@@ -461,5 +464,6 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 10. **`max_raster_pixels` 下限**：显式设置时最小 `1,000,000`（便于测试小预算），`0` 默认 64,000,000；`fallback_dpi` 自动钳制下限 72。
 11. **仅文件接口**：按用户要求（D-25）不提供 `ofdium_convert_memory` 与 `ofdium_free_buffer`；v1 导出 6 个函数。
 12. **路径编码（D-26）**：路径参数命名为 `pdf_path`/`ofd_path`，使用普通窄字符（Windows 系统 ANSI 代码页 `CP_ACP`），不限制为 UTF-8；`password`、错误信息、日志与报告内容仍为 UTF-8。
+13. **C++ 命名空间（D-27）**：头文件在 C++ 编译时以 `namespace ofdium` 包裹声明（`ofdium::ofdium_*`），DLL 导出仍为 C 链接 `ofdium_*`；纯 C 调用方不受影响。
 
 > 确认以上各项后，本文件转为 v1.0 冻结版，随后创建公开头文件并进入 P1 工程骨架实现（CMake/Presets、DLL、pipeline、OFD writer、报告、测试）。
