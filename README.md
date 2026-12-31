@@ -2,7 +2,7 @@
 
 将 PDF 转换为 OFD（GB/T 33190-2016《电子文件存储与交换格式 版式文档》）的 Windows C++ 动态库项目。
 
-> 当前状态：**P2 矢量主链路完成（2026-12-31）**，P1 遗留的自动化度量脚本、18 个 XSD 直接校验与 ABI/clang-cl 回归已补齐；语料库扩充与商业阅读器抽检暂缓。OFDium C ABI v1.0 已冻结（[docs/05-dll-api-design.md](docs/05-dll-api-design.md)，D-28）；P1/P2 基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
+> 当前状态：**P3 字体管线功能完成（2026-12-31）**（整字体 TrueType/OpenType-CFF 嵌入、PREFER_TEXT/PREFER_VISUAL、内置开源替换字体、Type3/无 ToUnicode 显式处理、竖排、字体告警；子集化与 CGTransform 留待后续）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。P1/P2 基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
 
 ## 目标
 
@@ -37,7 +37,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-35） |
+| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-38） |
 | [docs/01-requirements-and-scope.md](docs/01-requirements-and-scope.md) | 背景、目标、范围、非目标、关键需求与验收原则 |
 | [docs/02-architecture.md](docs/02-architecture.md) | 总体架构、模块划分、IR、转换流程、错误模型、目录规划 |
 | [docs/03-mupdf-integration.md](docs/03-mupdf-integration.md) | MuPDF 设备捕获、字体/图像/渐变获取、回退渲染、P0 验证清单 |
@@ -48,6 +48,7 @@
 | [docs/poc-report.md](docs/poc-report.md) | P0 技术验证报告：V-01 ～ V-14 结论、实测指标、发现的问题与 P1 优先项 |
 | [docs/quality-baseline.md](docs/quality-baseline.md) | P1 首份质量基线：测试结果、代表语料指标、已知边界 |
 | [docs/backlog.md](docs/backlog.md) | 未完成任务清单（可勾选，按 P1 遗留 / P2～P6 组织） |
+| [docs/third-party-notices.md](docs/third-party-notices.md) | 第三方组件、内置替换字体与测试字体的许可登记 |
 
 ## 仓库结构（P1 实际布局）
 
@@ -76,7 +77,7 @@ cmake --build --preset release
 ctest --preset release
 ```
 
-产物位于 `build/release/bin/Release/`：`OFDium.dll`、`OFDium.lib`、`ofdium-cli.exe` 与测试可执行文件。CTest 包含 `ofdium.unit`、`ofdium.abi`、`ofdium.c_consumer` 与 `ofdium.xsd`（需要 PATH 上的 Python 具备 `lxml`）。
+产物位于 `build/release/bin/Release/`：`OFDium.dll`、`OFDium.lib`、`ofdium-cli.exe` 与测试可执行文件。每次转换同时自动写出侧车报告 `<ofd_path>.report.json`；`options.password` 按 CP_ACP 普通窄字符解释。CTest 包含 `ofdium.unit`、`ofdium.abi`、`ofdium.c_consumer` 与 `ofdium.xsd`（需要 PATH 上的 Python 具备 `lxml`）。
 
 自动化度量（默认 21 份固定样本；外部工具路径可用 `--help` 查看或通过环境变量覆盖）：
 
@@ -99,8 +100,8 @@ P2 其余能力（轴向/径向渐变、文字裁剪、SMask/ImageMask、颜色�
 
 ## 当前步骤
 
-1. P0 技术验证、P1 工程骨架与首份基线、P2 矢量主链路均已完成。
-2. P1 遗留的自动化度量脚本、18 个 XSD 直接校验、ABI 边界回归与 clang-cl 辅助验证已补齐；语料库扩充与商业阅读器抽检按用户要求暂缓。
-3. 下一步进入 **P3 字体管线**（见 [docs/backlog.md](docs/backlog.md)）：CFF/OTF、子集化、字体策略三选项、Type3/连字/竖排等。
+1. P0 技术验证、P1 工程骨架与首份基线、P2 矢量主链路、P3 字体管线主体功能均已完成（见 [docs/quality-baseline.md](docs/quality-baseline.md) 与 [docs/backlog.md](docs/backlog.md)）。
+2. P1 遗留的自动化度量脚本、18 个 XSD 直接校验、ABI 边界回归与 clang-cl 辅助验证已补齐；语料库扩充与商业阅读器抽检按 D-37 取消。
+3. 下一步进入 **P4 高级图形与回退判定完善** / **P5 结构与交付**；P3 剩余子集化、CGTransform 连字与文本抽取/位置度量作为后续微调项。
 
 P0 已于 2026-12-31 完成技术验证并通过（见 [docs/poc-report.md](docs/poc-report.md)）。

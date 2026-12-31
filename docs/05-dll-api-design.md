@@ -1,17 +1,17 @@
 # 05 DLL 接口设计（OFDium C ABI v1 评审稿）
 
-> 状态：**v1.0 已冻结（2026-12-31，用户确认按当前功能进入 P1）**。P1 阶段据此创建公开头文件与正式实现，不再变更既有字段/枚举/函数语义；后续扩展只能追加（D-28）。
+> 状态：**v1.0 已冻结（2026-12-31，用户确认按当前功能进入 P1）**；同日经用户评审修订（D-36）：移除 `options.report_path`（`ofdium_options` 64→56 字节），报告固定写到 `<ofd_path>.report.json`；`options.password` 改为普通窄字符（CP_ACP）。P1 阶段据此创建公开头文件与正式实现，不再变更既有字段/枚举/函数语义；后续扩展只能追加。
 >
 > 交付物命名：动态库 `OFDium.dll`、导入库 `OFDium.lib`、公开头文件 `include/ofdium/ofdium.h`（唯一对外头文件，可被纯 C99 与 C++ 直接包含）。公开 ABI 符号统一前缀 `ofdium_` / `OFDIUM_`；报告 schema 为 `ofdium.report/1`，`tool.name` 为 `"OFDium"`。仓库目录名 `Pdf2Ofd` 继续作为项目代号保留（D-24）。
 
 ## 1. 设计原则
 
 1. **纯 C ABI**：`extern "C"`、固定宽度整数、不透明内存由库统一释放；不跨边界抛异常，不暴露 STL 或 C++ 类型。
-2. **字符编码边界**：文件路径参数（`pdf_path`、`ofd_path`、`report_path`）使用**普通窄字符**（Windows 当前系统 ANSI 代码页 CP_ACP，与普通 Win32/C 运行时窄路径一致，不限制为 UTF-8）；库内部按 CP_ACP 转换为 UTF-16 后调用宽字符文件 API。口令为 UTF-8 文本；错误信息、日志与报告 JSON 为 UTF-8。错误信息与日志为英文可读文本，稳定语义由错误码/原因码承担。
+2. **字符编码边界**：文件路径参数（`pdf_path`、`ofd_path`）与 `options.password` 使用**普通窄字符**（Windows 当前系统 ANSI 代码页 CP_ACP，与普通 Win32/C 运行时窄路径一致，不限制为 UTF-8）；库内部按 CP_ACP 转为 UTF-16/UTF-8 后调用宽字符文件 API 与 MuPDF 口令接口。错误信息、日志与报告 JSON 为 UTF-8。错误信息与日志为英文可读文本，稳定语义由错误码/原因码承担。
 3. **可扩展结构体**：所有传入结构体首字段为 `uint32_t struct_size`，配套 `*_init` 函数填默认值；字段只能追加在末尾。库只读取调用方声明的 `struct_size` 范围内的字段（见 3.1）。
 4. **一次性调用，无隐藏全局状态**：每次转换独立、线程安全；不要求调用方初始化/销毁库。
 5. **显式失败**：所有失败有稳定状态码；错误信息写入调用方缓冲；输出原子提交；支持取消。
-6. **报告可选但建议**：通过 `options.report_path` 指定报告 JSON 输出位置；凡是已通过参数校验的调用（成功、失败、取消）均尽力写出报告；报告自身写失败不影响转换状态，只通过日志回调告警。
+6. **报告随输出自动生成**：报告 JSON 固定写到输出 OFD 同目录 `<ofd_path>.report.json`；凡是已通过路径校验的调用（成功、失败、取消）均尽力写出报告；报告自身写失败不影响转换状态，只通过日志回调告警。
 
 ## 2. 公开头文件（拟冻结内容）
 
@@ -103,7 +103,8 @@ typedef enum ofdium_log_level {
 
 /*
  * 选项：先调用 ofdium_options_init(&opt)，再按需修改字段。
- * 结构体大小 64 字节（Windows x64，ABI v1）；末尾只能追加字段。
+ * 结构体大小 56 字节（Windows x64，ABI v1）；末尾只能追加字段。
+ * 报告 JSON 固定写到输出 OFD 同目录的 "<ofd_path>.report.json"。
  */
 typedef struct ofdium_options {
     uint32_t struct_size;                  /* 必须为 sizeof(ofdium_options)，由 init 填写 */
@@ -117,8 +118,7 @@ typedef struct ofdium_options {
     uint32_t max_ops_per_page;             /* 单页图元操作上限；0 默认 2000000 */
     uint32_t flags;                        /* 保留；必须为 0 */
     uint64_t max_raster_pixels;            /* 单页位图像素上限；0 默认 64000000 */
-    const char* password;                  /* UTF-8；NULL 表示未提供；调用期间有效，库不保留 */
-    const char* report_path;               /* 普通窄字符路径（系统 ANSI 代码页）；NULL 表示不写；库不保留 */
+    const char* password;                  /* 普通窄字符（CP_ACP）；NULL 表示未提供；调用期间有效，库不保留 */
 } ofdium_options;
 
 typedef struct ofdium_progress {
@@ -198,8 +198,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 |  | `flags` | 36 | 4 |
 |  | `max_raster_pixels` | 40 | 8 |
 |  | `password` | 48 | 8 |
-|  | `report_path` | 56 | 8 |
-|  | **合计** |  | **64** |
+|  | **合计** |  | **56** |
 | `ofdium_callbacks` | `struct_size` | 0 | 4 |
 |  | （填充） | 4 | 4 |
 |  | `on_progress` | 8 | 8 |
@@ -211,14 +210,14 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 |  | `page_count` | 8 | 4 |
 |  | **合计** |  | **12** |
 
-> 说明：与 v0.1 草案相比，v1 评审稿把 `ofdium_options` 中同宽字段集中排列，总大小从 80 字节降为 64 字节；这只是草案阶段调整，尚无已编译调用方，按新布局冻结。
+> 说明：v1 评审稿把 `ofdium_options` 从 80 字节化为 64 字节；随后按 D-36 移除 `report_path`，总大小为 56 字节（未发布前冻结基线修订）。
 
 ## 3. 接口语义约定
 
 ### 3.1 `struct_size` 与版本兼容规则
 
 - 调用方必须先用 `ofdium_options_init` / `ofdium_callbacks_init` 初始化，函数会清零结构体、填写 `struct_size = sizeof(...)` 与默认值。
-- **当前 v1 库**：`options` 的 `struct_size` 必须等于 `sizeof(ofdium_options)`（64）；`callbacks` 的 `struct_size` 必须等于 `sizeof(ofdium_callbacks)`（32）。不等返回 `OFDIUM_ERR_INVALID_ARGUMENT`，错误信息说明库期望大小与调用方提供大小。
+- **当前 v1 库**：`options` 的 `struct_size` 必须等于 `sizeof(ofdium_options)`（56）；`callbacks` 的 `struct_size` 必须等于 `sizeof(ofdium_callbacks)`（32）。不等返回 `OFDIUM_ERR_INVALID_ARGUMENT`，错误信息说明库期望大小与调用方提供大小。
 - **未来兼容**：库接受的最小大小是其已认识的 v1 前缀大小；对调用方结构体小于库内结构体的情况，库按调用方给出的 `struct_size` 只读取已提供字段，未提供的新增字段取默认值；调用方结构体大于库内已知大小时拒绝（`INVALID_ARGUMENT`），避免旧 DLL 静默忽略新调用方的字段。
 - 结构体字段只能追加在末尾，不能删除、重排或改变已有字段类型/语义；回调结构体与 options 结构体同理。
 
@@ -236,12 +235,11 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 | `max_raster_pixels` | 0 → 有效默认 64,000,000 | 0 表示默认；非 0 最小 1,000,000（小预算测试可显式设小；低于 1,000,000 视为非法） | 超限自动降 DPI（见 3.5） |
 | `max_ops_per_page` | 0 → 有效默认 2,000,000 | 0 表示默认；非 0 至少 1 | 超限按 3.4/3.5 处理 |
 | `flags` | 0 | 必须为 0 | 非 0 → `INVALID_ARGUMENT` |
-| `password` | `NULL` | UTF-8；`NULL` 表示未提供；非 `NULL`（含空串）表示已提供口令 | 非法 UTF-8 → `INVALID_ARGUMENT`；口令缺失/错误见错误码表 |
-| `report_path` | `NULL` | 普通窄字符路径（系统 ANSI 代码页）；`NULL` 不写报告 | 空串/转码失败 → `INVALID_ARGUMENT`；写失败只告警（见 3.7） |
+| `password` | `NULL` | 普通窄字符（CP_ACP）；`NULL` 表示未提供；非 `NULL`（含空串）表示已提供口令 | 非法 CP_ACP 字节 → `INVALID_ARGUMENT`；口令缺失/错误见错误码表 |
 
 - `options == NULL` 等价于所有字段取默认值；`callbacks == NULL` 等价于无回调。
 - 所有指针字段只在调用期间被库读取，函数返回后不保留。
-- 参数校验失败时（除 `report_path` 本身非法等无法安全写报告的情况外）不写报告；无法写 `error_message` 的情况（NULL 缓冲且 size>0）直接返回 `INVALID_ARGUMENT`。
+- 参数校验失败时不写报告；无法写 `error_message` 的情况（NULL 缓冲且 size>0）直接返回 `INVALID_ARGUMENT`。
 
 ### 3.3 错误码与错误信息
 
@@ -251,13 +249,13 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 | 数值 | 枚举 | `error_string` / 报告 `error` | 触发条件 |
 |---:|---|---|---|
 | 0 | `OFDIUM_OK` | `OK` | 成功提交输出 |
-| 1 | `OFDIUM_ERR_INVALID_ARGUMENT` | `INVALID_ARGUMENT` | 空指针、`struct_size` 不符、非法枚举、`flags != 0`、页码范围/DPI/质量非法、输入输出/report 路径冲突、路径为空、口令非法 UTF-8、路径转码失败等 |
+| 1 | `OFDIUM_ERR_INVALID_ARGUMENT` | `INVALID_ARGUMENT` | 空指针、`struct_size` 不符、非法枚举、`flags != 0`、页码范围/DPI/质量非法、输入=输出路径、路径为空、口令非法 CP_ACP 字节、路径转码失败等 |
 | 2 | `OFDIUM_ERR_IO` | `IO` | 输入不存在/不可读、输出或报告路径无法创建/写入、磁盘不足、原子替换失败等 I/O 失败 |
 | 3 | `OFDIUM_ERR_OPEN_PDF` | `OPEN_PDF` | 输入不是 PDF、PDF 损坏且 MuPDF 无法修复、无法打开等 |
 | 4 | `OFDIUM_ERR_PASSWORD_REQUIRED` | `PASSWORD_REQUIRED` | 加密 PDF 需要口令而未提供（`password == NULL`） |
 | 5 | `OFDIUM_ERR_WRONG_PASSWORD` | `WRONG_PASSWORD` | 提供了口令但认证失败 |
 | 6 | `OFDIUM_ERR_UNSUPPORTED_INPUT` | `UNSUPPORTED_INPUT` | 可打开但不支持的输入形态（如 XFA-only；P1 实测后固化边界） |
-| 7 | `OFDIUM_ERR_UNSUPPORTED_FEATURE` | `UNSUPPORTED_FEATURE` | `VECTOR_ONLY` 命中需回退的特性，或调用了当前版本尚未实现的策略（如 P1 的 `PREFER_TEXT`/`PREFER_VISUAL`）；错误信息含页号与原因码 |
+| 7 | `OFDIUM_ERR_UNSUPPORTED_FEATURE` | `UNSUPPORTED_FEATURE` | `VECTOR_ONLY` 命中需回退的特性；错误信息含页号与原因码 |
 | 8 | `OFDIUM_ERR_CANCELLED` | `CANCELLED` | 进度回调返回非 0；输出不提交 |
 | 9 | `OFDIUM_ERR_BUDGET_EXCEEDED` | `BUDGET_EXCEEDED` | 像素/图元预算无法满足（例如回退 DPI 降到 72 仍超 `max_raster_pixels`，或 `VECTOR_ONLY` 超 `max_ops_per_page`） |
 | 10 | `OFDIUM_ERR_OUT_OF_MEMORY` | `OUT_OF_MEMORY` | 内存分配失败 |
@@ -267,16 +265,17 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
   - 当 `error_message == NULL` 时，`error_message_size` 必须为 0；否则返回 `INVALID_ARGUMENT`。
   - 当 `error_message != NULL` 且 `error_message_size > 0` 时：成功写入空串；失败/取消写入以 `\0` 结尾的 UTF-8 英文可读信息（超长截断，保证 NUL 结尾）；`error_message_size == 0` 时不写入。
   - 错误信息不作为稳定契约；稳定判断依据为错误码与报告原因码。错误信息开头建议包含错误码名（如 `[OPEN_PDF] cannot open ...`），便于日志定位。
-- 校验顺序（同时存在多个问题时返回第一个命中）：`error_message` 参数一致性 → `options` 结构/枚举/范围 → `callbacks` 结构 → 调用的输入/输出路径与指针约束 → 口令 UTF-8 检查 → 路径按系统代码页转 UTF-16 → 打开 PDF。同一 `INVALID_ARGUMENT` 下具体信息可能随实现调整，但错误码一致。
+- 校验顺序（同时存在多个问题时返回第一个命中）：`error_message` 参数一致性 → `options` 结构/枚举/范围 → `callbacks` 结构 → 口令 ACP 转码 → 调用输入/输出路径与指针约束 → 路径按系统代码页转 UTF-16 → 打开 PDF。同一 `INVALID_ARGUMENT` 下具体信息可能随实现调整，但错误码一致。
 
 ### 3.4 模式、字体策略与回退
 
 - `AUTO`：优先矢量；命中尚未支持/风险过高的特性、或超出图元预算是整页回退，整页回退按 D-23 选择有效 DPI（扫描件优先 `max(源图有效 DPI, fallback_dpi)`，无有效源图 DPI 时用 `fallback_dpi`），再受 `max_raster_pixels` 约束（见 3.5）。
 - `VECTOR_ONLY`：不执行回退；命中回退特性返回 `UNSUPPORTED_FEATURE`，超出图元预算返回 `BUDGET_EXCEEDED`；错误信息与报告包含首个触发页号与原因码（如 `CLIP_PATH` 等）。`VECTOR_ONLY` 下扫描件图像若可原样写出仍算矢量模式（不视作回退）。
 - `RASTER`：跳过矢量捕获，逐页直接按 `fallback_dpi` 渲染为整页图片；**不应用 D-23 的扫描件自动提高 DPI 规则**；仍受 `max_raster_pixels` 约束（可自动降 DPI，见 3.5）。页面报告 `mode` 为 `raster_forced`，`raster_dpi` 为实际值。
-- `font_policy`：
-  - `AUTO`（D-17）：源有可复用嵌入字体则嵌入；无嵌入字体则写逻辑字体引用系统字体（报告 `system_reference` + `FONT_SYSTEM_REFERENCE` 告警）；P1 先实现逻辑字体路径与栅格页，字体嵌入在 P3 完善。
-  - `PREFER_TEXT` / `PREFER_VISUAL`：枚举值在本 ABI 中冻结；P3 完成前调用返回 `OFDIUM_ERR_UNSUPPORTED_FEATURE`（并在错误信息中说明尚未实现），P3 起按 04 文档 5.4 执行。
+- `font_policy`（P3 已实现）：
+  - `AUTO`（D-17）：源有可复用嵌入字体（TrueType `FontFile2`，或 OpenType/CFF `FontFile3 /OpenType`）则整字体嵌入；无嵌入字体则写逻辑字体引用系统字体（报告 `system_reference` + `FONT_SYSTEM_REFERENCE` 告警）；嵌入字体程序存在但不可用（如裸 CFF/Type1）记 `FONT_PROGRAM_UNUSABLE` 并按系统引用处理；Type3 或无法可靠映射 Unicode 时优先字形轮廓化并记 `FONT_OUTLINED`/`UNICODE_UNMAPPED`，无法轮廓化才整页回退。
+  - `PREFER_TEXT`：可嵌入字体仍直接嵌入；无可用嵌入字体时替换为随库/运行时的开源替换字体并嵌入（拉丁文本用 MuPDF 内置 Noto Serif，CJK 文本用 MuPDF 内置 Source Han Serif SC，均 SIL OFL 1.1），报告 `substituted` + `FONT_SUBSTITUTED`；替换字库缺字时改为字形轮廓化，禁止输出错误字符。
+  - `PREFER_VISUAL`：可嵌入字体仍直接嵌入；无法嵌入的字体用字形轮廓路径表达，报告 `outlined` + `FONT_OUTLINED`，保留视觉矢量但失去文本层。
 
 ### 3.5 光栅预算与 DPI 钳制
 
@@ -297,7 +296,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 
 ### 3.7 报告 JSON 契约 v1
 
-报告使用 UTF-8、无 BOM、合法 JSON；顶层 schema 标识为 `"ofdium.report/1"`，字段只追加不删除，语义变化升级 schema。报告同样先写同目录临时文件再原子替换；写失败仅通过日志回调告警（若存在），不改变转换状态码。参数校验阶段就失败的调用不写报告；打开/分析/转换/取消/内部错误只要 `report_path` 合法且可尝试，均尽力写出。
+报告使用 UTF-8、无 BOM、合法 JSON；顶层 schema 标识为 `"ofdium.report/1"`，字段只追加不删除，语义变化升级 schema。报告固定写到输出路径后追加 `.report.json`（如 `out.ofd` → `out.ofd.report.json`），同样先写同目录临时文件再原子替换；写失败仅通过日志回调告警（若存在），不改变转换状态码。参数校验阶段就失败的调用不写报告；打开/分析/转换/取消/内部错误只要 `ofd_path` 合法且已确定报告路径，均尽力写出。
 
 ```json
 {
@@ -387,7 +386,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 
 | 对象 | 所有者 | 释放方式 |
 |---|---|---|
-| `options`/`callbacks` 内的指针（`password`、`report_path`、`user_data`） | 调用方 | 调用期间有效，库不保留（`user_data` 仅原样透传给回调） |
+| `options`/`callbacks` 内的指针（`password`、`user_data`） | 调用方 | 调用期间有效，库不保留（`password` 按 CP_ACP 读取并转 UTF-8 内部使用；`user_data` 仅原样透传给回调） |
 | `error_message` 缓冲 | 调用方 | 库写入，调用方分配/释放 |
 
 - 库不向调用方分配或返回任何需要释放的内存；所有输出通过文件路径提交（v1 仅文件接口，见 D-25）。
@@ -400,8 +399,8 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
   - 先在输出目标所在目录创建临时文件（命名由库生成，含 PID/序号/随机或单调后缀，不位于用户可控子路径），完整写出并关闭/刷新后再原子替换目标文件（Windows `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 或等价实现）。
   - 成功前目标文件保持原状（若存在）；失败/取消删除临时文件；不创建空目标文件。
   - 输出目录不存在不自动创建，返回 `IO`。
-  - 输入路径与输出路径指向同一文件 → `INVALID_ARGUMENT`；`report_path` 指向输出路径 → `INVALID_ARGUMENT`（避免报告覆盖 OFD）；`report_path` 指向输入路径 → `INVALID_ARGUMENT`（避免覆盖只读输入）。
-- 路径编码：`pdf_path`/`ofd_path`/`report_path` 为普通窄字符 C 字符串，按 Windows 当前系统 ANSI 代码页（`CP_ACP`）解释并转换为 UTF-16 调用宽字符 API；不要求 UTF-8，也不依赖调用方设置 UTF-8 代码页。空串或转码失败 → `INVALID_ARGUMENT`。库不修改当前工作目录、不写除输出/报告/同目录临时文件外的文件。
+  - 输入路径与输出路径指向同一文件 → `INVALID_ARGUMENT`；报告路径固定为 `<ofd_path>.report.json`，不覆盖输入/输出（仍做词法冲突检查）。
+- 路径与口令编码：`pdf_path`/`ofd_path` 与 `password` 为普通窄字符 C 字符串，按 Windows 当前系统 ANSI 代码页（`CP_ACP`）解释并转换为 UTF-16/UTF-8；不要求 UTF-8，也不依赖调用方设置 UTF-8 代码页。空路径或转码失败 → `INVALID_ARGUMENT`。库不修改当前工作目录、不写除输出/报告/同目录临时文件外的文件。
 
 ### 3.10 线程、并发与可重入
 
@@ -432,7 +431,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 
 - 打开 PDF：
   - 输入不存在/无法读取 → `IO`；非 PDF/严重损坏 → `OPEN_PDF`。
-  - 需要口令且 `password == NULL` → `PASSWORD_REQUIRED`；提供口令但认证失败 → `WRONG_PASSWORD`；`password` 非 `NULL` 且为空串视为已提供空口令尝试。
+  - 需要口令且 `password == NULL` → `PASSWORD_REQUIRED`；提供口令但认证失败 → `WRONG_PASSWORD`；`password` 非 `NULL` 且为空串视为已提供空口令尝试，非空值先按 CP_ACP 转 UTF-8 再交给 MuPDF。
   - 无用户口令（仅 owner 口令）可无密码打开，`input.encrypted = true`。
 - 分析/转换页数范围：打开后若 `first_page`/`last_page` 超出实际页数或解析后不合法 → `INVALID_ARGUMENT`（写报告，`input.page_count` 已知）。
 - 页面级可恢复失败（AUTO）：产出回退页并继续；若回退也失败则整次返回相应致命错误码（`BUDGET_EXCEEDED` 等），保留已完成页的报告摘要但输出不提交。
@@ -447,29 +446,29 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 1. **纯 C 与 C++ 编译测试**：以 C99 编译器仅包含 `include/ofdium/ofdium.h` 编译测试（MSVC `/TC` 或独立 C 工程），确认无 C++ 依赖、无 Windows 头依赖；以 C++20 编译器包含同一头文件，确认 `ofdium::` 命名空间下类型/函数/枚举可用，且导出符号与 C 一致（无 C++ 名称修饰泄漏）。
 2. **默认值与结构体大小测试**：`*_init` 后所有字段等于默认值，`struct_size` 正确；C++ 实现内 `static_assert(sizeof(...))` 与偏移断言；`struct_size` 不符/非法枚举/`flags!=0`/范围越界返回 `INVALID_ARGUMENT` 并正确写 `error_message`。
 3. **错误信息缓冲**：NULL 缓冲+size=0 合法；NULL 缓冲+size>0 非法；小缓冲截断且 NUL 结尾；成功写空串。
-4. **文件原子性**：成功替换已有文件；失败/取消时目标原有内容不变且无临时残留；输出目录不存在返回 `IO`；输入=输出、report=输出/输入返回 `INVALID_ARGUMENT`；中文/空格窄字符路径（按系统 ANSI 代码页编码）可正常打开与输出；空路径/转码失败返回 `INVALID_ARGUMENT`。
+4. **文件原子性**：成功替换已有文件；失败/取消时目标原有内容不变且无临时残留；输出目录不存在返回 `IO`；输入=输出返回 `INVALID_ARGUMENT`；中文/空格窄字符路径（按系统 ANSI 代码页编码）与 CP_ACP 口令可正常使用；空路径/转码失败返回 `INVALID_ARGUMENT`。
 5. **回调与取消**：阶段顺序单调；CONVERTING 的 `page_index/page_count` 正确；在 OPENING/ANALYZING/CONVERTING/FINALIZING 不同阶段取消均返回 `CANCELLED` 且不提交；取消后不再有进度回调。
-6. **报告契约**：成功/失败/取消/报告路径不可写场景；JSON 合法性、字段一致性、`summary` 与 `pages` 一致、原因码/告警稳定；`ofdium.report/1` 样例 golden 测试；相同输入+选项两次运行报告与 OFD 字节一致（确定性，D-10）。
+6. **报告契约**：成功/失败/取消场景的侧车报告（`<ofd_path>.report.json`）；JSON 合法性、字段一致性、`summary` 与 `pages` 一致、原因码/告警稳定；`ofdium.report/1` 样例 golden 测试；相同输入+选项两次运行报告与 OFD 字节一致（确定性，D-10）。
 7. **线程并发**：多线程同时转换不同输入/输出无数据竞争、无崩溃、结果正确；同一输入可并发转换为不同输出。
 8. **导出符号与 ABI**：DLL 仅导出 6 个规定函数；导入库可被纯 C 工程链接；Release 与 Debug 行为一致；无 C++ 名称修饰泄漏。
-9. **多阅读器/校验**：生成 OFD 通过严格 XSD/校验器，OFDRW 与 zc310 渲染可打开；商业阅读器抽检纳入 P1 基线样本。
+9. **多阅读器/校验**：生成 OFD 通过严格 XSD/校验器，OFDRW 与 zc310 渲染可打开；按用户确认不再要求商业阅读器抽检矩阵（D-36）。
 
 ## 6. 已确认项（v1.0 冻结，D-28）
 
 以下 13 项均已按用户评审意见确认并冻结：
 
 1. **命名**：`OFDium.dll` / `OFDium.lib` / `include/ofdium/ofdium.h`，C ABI 前缀 `ofdium_` / `OFDIUM_`，报告 `ofdium.report/1` 与 `tool.name="OFDium"`。（已按用户指定 DLL 名为 `OFDium` 推导，请确认 API 前缀同步更名。）
-2. **options 布局**：相较 v0.1 草案重排字段为 64 字节（见 2.2）；v1 尚未发布，建议现在冻结此布局。
+2. **options 布局**：相较 v0.1 草案重排字段；经 D-36 移除 `report_path` 后为 56 字节（见 2.2）。
 3. **`struct_size` 策略**：v1 精确等于 `sizeof`；未来新版接受旧的小结构并按默认值补齐、拒绝大于库已知的结构。
-4. **`PREFER_TEXT` / `PREFER_VISUAL`**：ABI 立即冻结枚举值，但 P1 实现仅 `AUTO`；在 P3 完成前传入这两种策略返回 `UNSUPPORTED_FEATURE`（而不是 `INVALID_ARGUMENT`）。
+4. **`PREFER_TEXT` / `PREFER_VISUAL`**：枚举值冻结；P3 起已实现（见 3.4），不再返回 `UNSUPPORTED_FEATURE`。
 5. **`RASTER` 模式 DPI**：只使用 `fallback_dpi`，不套用 D-23 扫描件自动提高 DPI；`AUTO` 的回退页才按 D-23 自动取 `max(源图有效 DPI, fallback_dpi)`。
 6. **无 `temp_dir` 选项**：文件输出临时文件放目标同目录，不设独立临时目录字段。
 7. **每调用错误缓冲**：不增加线程局部 `ofdium_last_error`；错误信息通过每次调用的 `error_message` 返回，日志通过 `on_log` 回调。
-8. **报告失败不改变状态**：报告写失败只告警；报告路径与输入/输出冲突返回 `INVALID_ARGUMENT`。
+8. **报告失败不改变状态**：报告固定写到 `<ofd_path>.report.json`，写失败只告警。
 9. **版本**：首个 P1 版本号 `0.1.0`、ABI v1；`OFDIUM_VERSION_STRING` 与报告一致。
 10. **`max_raster_pixels` 下限**：显式设置时最小 `1,000,000`（便于测试小预算），`0` 默认 64,000,000；`fallback_dpi` 自动钳制下限 72。
 11. **仅文件接口**：按用户要求（D-25）不提供 `ofdium_convert_memory` 与 `ofdium_free_buffer`；v1 导出 6 个函数。
-12. **路径编码（D-26）**：路径参数命名为 `pdf_path`/`ofd_path`，使用普通窄字符（Windows 系统 ANSI 代码页 `CP_ACP`），不限制为 UTF-8；`password`、错误信息、日志与报告内容仍为 UTF-8。
+12. **路径与口令编码（D-26、D-36）**：路径参数 `pdf_path`/`ofd_path` 与 `options.password` 使用普通窄字符（Windows 系统 ANSI 代码页 `CP_ACP`），不限制为 UTF-8；错误信息、日志与报告内容仍为 UTF-8。
 13. **C++ 命名空间（D-27）**：头文件在 C++ 编译时以 `namespace ofdium` 包裹声明（`ofdium::ofdium_*`），DLL 导出仍为 C 链接 `ofdium_*`；纯 C 调用方不受影响。
 
 > v1.0 已冻结（D-28）。公开头文件 `include/ofdium/ofdium.h` 与 P1 工程骨架按本文件实现；后续新增渲染/文字搜索等能力只能通过追加新函数/枚举值/结构体末尾字段实现，不破坏现有 ABI。

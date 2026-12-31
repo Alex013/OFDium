@@ -126,7 +126,15 @@
 
 - `Font` 资源字段（以 XSD 为准）：`ID`、`FontName`（嵌入字体时**必须等于嵌入字体文件内部的实际字体名/PostScript 名**；逻辑字体时必须与阅读器识别用的字体名一致）、`FamilyName`；可选子元素 `<ofd:FontFile>`（路径相对 `BaseLoc="Res"`，如 `font_0.ttf`；省略即不嵌入字体；嵌入字体应使用 OpenType 格式）。
 - 表 44 还定义了 `Charset`（`unicode`/`prc`/`big5`/`symbol` 等，默认 `unicode`）、`Serif`、`Bold`、`Italic`、`FixedWidth` 等“用于匹配替代字型”的提示属性；逻辑字体（D-17）应尽量完整填写 `FamilyName` 与这些提示，以提高缺字体环境下的替代匹配质量。
-- **P2 增量实现（TrueType 整字体嵌入）**：捕获阶段从 PDF 字体资源（含 Type0 后代字体）的 `FontDescriptor/FontFile2` 读取 TrueType 字体流，并解析字体 `name` 表（nameID 1 族名、nameID 6 PostScript 名）；映射键同时覆盖 `BaseFont`、去子集前缀名、后代字体名与字体内部名。只要源 PDF 含可用 `FontFile2`，`AUTO` 优先输出 `<ofd:FontFile>font_N.ttf</ofd:FontFile>`，`FontName` 取字体内部 PostScript 名、`FamilyName` 取内部族名，报告记 `strategy: "embedded"`，不再产生 `FONT_SYSTEM_REFERENCE`。CFF（`FontFile3`）解析/包装、子集化、`PREFER_TEXT`/`PREFER_VISUAL` 留到 P3。
+- **P2 增量实现（TrueType 整字体嵌入）**：捕获阶段从 PDF 字体资源（含 Type0 后代字体）的 `FontDescriptor/FontFile2` 读取 TrueType 字体流，并解析字体 `name` 表（nameID 1 族名、nameID 6 PostScript 名）；映射键同时覆盖 `BaseFont`、去子集前缀名、后代字体名与字体内部名。只要源 PDF 含可用 `FontFile2`，`AUTO` 优先输出 `<ofd:FontFile>font_N.ttf</ofd:FontFile>`，`FontName` 取字体内部 PostScript 名、`FamilyName` 取内部族名，报告记 `strategy: "embedded"`，不再产生 `FONT_SYSTEM_REFERENCE`。
+- **P3 增量实现（完整字体策略）**：
+  - `FontFile3 /OpenType`（`OTTO` 或 TrueType 轮廓）直接读取并以 `.otf`/`.ttf` 整字体嵌入；`FontName` 取内部 nameID 6（缺失时回退 nameID 1）。
+  - 裸 CFF（`Type1C`/`CIDFontType0C`）与 Type1 字体程序无法直接作为 OFD 嵌入字体，记录 `FONT_PROGRAM_UNUSABLE` 后按策略处理：`AUTO` 写逻辑字体引用；`PREFER_TEXT` 替换为内置开源字体；`PREFER_VISUAL` 轮廓化。
+  - `PREFER_TEXT`：拉丁文本使用 MuPDF 内置 Noto Serif，CJK 文本使用内置 Source Han Serif SC（从内置 TTC 提取子字体为独立 OTF）；替换字体按 `EmbeddedFont` 嵌入 OFD，报告 `strategy: "substituted"` + `FONT_SUBSTITUTED`；替换字库缺字时改为原字形轮廓化，禁止输出错误字符/缺字。许可登记见 `docs/third-party-notices.md`。
+  - `PREFER_VISUAL`：不可嵌入字体全部用 `fz_outline_glyph` 轮廓转为 `PathObject`（保留填充/描边样式与原始颜色），报告 `strategy: "outlined"` + `FONT_OUTLINED`。
+  - `UNICODE_UNMAPPED`：字形没有可靠 Unicode 映射时不再整页回退，改为该文本段轮廓化为矢量路径并记录告警；无法轮廓化时才回退。
+  - Type3 字体：尝试字形轮廓化；当前 MuPDF 不提供 Type3 轮廓时显式整页回退 `TYPE3_FONT`。竖排文字：写出 `ReadDirection="90"` 与 `DeltaY` 序列（`CharDirection` 默认 0），不再回退 `VERTICAL_TEXT`。
+  - 子集化与 `CGTransform` 连字留待后续体积/文本专项。
 - **两种字体形态**：OFD 标准既支持嵌入字体（带 `FontFile`，文件自包含），也支持不嵌入的“逻辑字体”（只写字体名/族名，阅读器在本机查找字体，找不到则自行替换）。逻辑字体体积最小、在装有相同字体的环境中与源 PDF 表现一致，但跨机器/跨系统/跨阅读器的外观不可控。
 - 策略执行（由 `ofd` 的字体策略组件按 `font_policy` 决定，逐字体写入报告）：
 

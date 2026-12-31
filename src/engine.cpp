@@ -187,7 +187,8 @@ bool Document::page_box_pt(int page_index, double box[4], EngineError& error) co
     return true;
 }
 
-bool Document::capture_page(int page_index, model::PageIR& out, EngineError& error) const
+bool Document::capture_page(int page_index, model::PageIR& out, EngineError& error,
+                            ofdium_font_policy font_policy) const
 {
     PageGuard guard{impl_->ctx};
     std::string msg;
@@ -195,7 +196,7 @@ bool Document::capture_page(int page_index, model::PageIR& out, EngineError& err
         error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot load page: " + msg};
         return false;
     }
-    if (!detail::capture_page_impl(impl_->ctx, guard.page, out, msg)) {
+    if (!detail::capture_page_impl(impl_->ctx, guard.page, out, msg, font_policy)) {
         error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot capture page: " + msg};
         return false;
     }

@@ -60,6 +60,22 @@ int main()
         CHECK(name == "SimSun");
         CHECK(!bold);
     }
+    {
+        std::string name = "PingFangSC";
+        bool bold = false;
+        bool italic = false;
+        model::canonicalize_font(name, bold, italic);
+        CHECK(name == "PingFang SC");
+        CHECK(!bold);
+    }
+    {
+        std::string name = "STSong-Light";
+        bool bold = false;
+        bool italic = false;
+        model::canonicalize_font(name, bold, italic);
+        CHECK(name == "STSong");
+        CHECK(!bold);
+    }
 
     // PageIR 基本计数与绘制顺序。
     {

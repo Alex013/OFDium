@@ -16,7 +16,7 @@
 #else
 #    define OFDIUM_OFFSETOF(type, member) offsetof(type, member)
 #endif
-static_assert(sizeof(ofdium::ofdium_options) == 64, "ofdium_options size must be 64");
+static_assert(sizeof(ofdium::ofdium_options) == 56, "ofdium_options size must be 56");
 static_assert(sizeof(ofdium::ofdium_callbacks) == 32, "ofdium_callbacks size must be 32");
 static_assert(sizeof(ofdium::ofdium_progress) == 12, "ofdium_progress size must be 12");
 static_assert(sizeof(ofdium::ofdium_mode) == 4, "enum size must be 4");
@@ -31,7 +31,6 @@ static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, max_ops_per_page) == 32, "
 static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, flags) == 36, "options.flags offset");
 static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, max_raster_pixels) == 40, "options.max_raster_pixels offset");
 static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, password) == 48, "options.password offset");
-static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, report_path) == 56, "options.report_path offset");
 static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_callbacks, on_progress) == 8, "callbacks.on_progress offset");
 static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_callbacks, on_log) == 16, "callbacks.on_log offset");
 static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_callbacks, user_data) == 24, "callbacks.user_data offset");
@@ -51,39 +50,6 @@ void set_error(char* error_message, size_t error_message_size, const std::string
         std::memcpy(error_message, message.data(), copy_len);
     }
     error_message[copy_len] = '\0';
-}
-
-bool is_valid_utf8(const std::string& s)
-{
-    size_t i = 0;
-    while (i < s.size()) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c < 0x80) {
-            ++i;
-            continue;
-        }
-        int n = 0;
-        if (c >= 0xC2 && c <= 0xDF) n = 2;
-        else if (c >= 0xE0 && c <= 0xEF) n = 3;
-        else if (c >= 0xF0 && c <= 0xF4) n = 4;
-        else return false;
-        if (i + static_cast<size_t>(n) > s.size()) return false;
-        for (int k = 1; k < n; ++k) {
-            if ((static_cast<unsigned char>(s[i + static_cast<size_t>(k)]) & 0xC0) != 0x80) return false;
-        }
-        // 简单拒绝过长编码与非法代理项范围。
-        const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
-        if (n == 3) {
-            if (c == 0xE0 && c1 < 0xA0) return false;
-            if (c == 0xED && c1 >= 0xA0) return false;
-        }
-        if (n == 4) {
-            if (c == 0xF0 && c1 < 0x90) return false;
-            if (c == 0xF4 && c1 >= 0x90) return false;
-        }
-        i += static_cast<size_t>(n);
-    }
-    return true;
 }
 
 const char* error_string_value(ofdium_error_code code)
@@ -205,18 +171,11 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(const char* pdf_pat
             opts.max_raster_pixels = options->max_raster_pixels == 0 ? 64000000ULL : options->max_raster_pixels;
 
             if (options->password != nullptr) {
-                opts.password = options->password;
-                opts.has_password = true;
-                if (!is_valid_utf8(opts.password)) {
-                    return fail(OFDIUM_ERR_INVALID_ARGUMENT, "options.password is not valid UTF-8");
-                }
-            }
-            if (options->report_path != nullptr) {
-                if (!platform::acp_to_wide(options->report_path, opts.report_path)) {
+                if (!platform::acp_to_utf8(options->password, opts.password)) {
                     return fail(OFDIUM_ERR_INVALID_ARGUMENT,
-                                "options.report_path is empty or invalid in the system ANSI code page");
+                                "options.password is invalid in the system ANSI code page");
                 }
-                opts.has_report_path = true;
+                opts.has_password = true;
             }
         }
         else {
@@ -254,20 +213,9 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(const char* pdf_pat
         if (platform::same_lexical_path(opts.pdf_path, opts.ofd_path)) {
             return fail(OFDIUM_ERR_INVALID_ARGUMENT, "pdf_path and ofd_path must refer to different files");
         }
-        if (opts.has_report_path) {
-            if (platform::same_lexical_path(opts.report_path, opts.ofd_path)) {
-                return fail(OFDIUM_ERR_INVALID_ARGUMENT, "report_path must differ from ofd_path");
-            }
-            if (platform::same_lexical_path(opts.report_path, opts.pdf_path)) {
-                return fail(OFDIUM_ERR_INVALID_ARGUMENT, "report_path must differ from pdf_path");
-            }
-        }
-
-        // 5) P1 尚未实现的可选策略（枚举已冻结，返回明确错误）。
-        if (opts.font_policy != OFDIUM_FONT_POLICY_AUTO) {
-            return fail(OFDIUM_ERR_UNSUPPORTED_FEATURE,
-                        "font_policy PREFER_TEXT/PREFER_VISUAL is not implemented in this version");
-        }
+        // 报告固定写到输出 OFD 同目录（<ofd_path>.report.json）；调用方无需也不能指定路径。
+        opts.report_path = opts.ofd_path + L".report.json";
+        opts.has_report_path = true;
 
         std::string message;
         const ofdium_error_code rc = pipeline::convert_file(opts, sink, message);

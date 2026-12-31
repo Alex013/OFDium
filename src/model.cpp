@@ -24,6 +24,16 @@ void PageIR::add_warning(std::string_view code, std::string message)
     warnings.push_back(PageWarning{code_str, std::move(message)});
 }
 
+void PageIR::add_font_usage(std::string name, std::string strategy)
+{
+    for (const FontUsage& usage : font_usages) {
+        if (usage.name == name && usage.strategy == strategy) {
+            return;
+        }
+    }
+    font_usages.push_back(FontUsage{std::move(name), std::move(strategy)});
+}
+
 void PageIR::push_path(PathOp&& op)
 {
     const uint32_t index = static_cast<uint32_t>(paths.size());
@@ -198,6 +208,17 @@ void canonicalize_font(std::string& name, bool& bold, bool& italic)
         {"pmingliu", "PMingLiU", false, false},
         {"wingdings 3", "Wingdings 3", false, false},
         {"wingdings3", "Wingdings 3", false, false},
+        {"stsong", "STSong", false, false},
+        {"stsong-light", "STSong", false, false},
+        {"stkaiti", "STKaiti", false, false},
+        {"stfangsong", "STFangsong", false, false},
+        {"stzhongsong", "STZhongsong", false, false},
+        {"pingfangsc", "PingFang SC", false, false},
+        {"pingfang sc", "PingFang SC", false, false},
+        {"songti sc", "Songti SC", false, false},
+        {"heiti sc", "Heiti SC", false, false},
+        {"youyuan", "YouYuan", false, false},
+        {"lisu", "LiSu", false, false},
     };
     for (const Alias& a : kAliases) {
         if (lower == a.key) {

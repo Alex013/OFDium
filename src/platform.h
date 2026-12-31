@@ -9,6 +9,9 @@ namespace ofdium::platform {
 // 普通窄字符路径（Windows 系统 ANSI 代码页 CP_ACP）→ UTF-16。空串/转码失败返回 false。
 bool acp_to_wide(const char* text, std::wstring& out);
 
+// 普通窄字符文本（CP_ACP，可为空串）→ UTF-8；NULL 或非法 ACP 字节返回 false。
+bool acp_to_utf8(const char* text, std::string& out);
+
 // 计算绝对规范路径，用于同路径冲突检查；失败时返回原路径。
 std::wstring normalized_path(const std::wstring& path);
 

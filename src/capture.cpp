@@ -21,6 +21,8 @@ struct CapturedFontInfo {
     std::string family;
     std::string ps_name;
     std::shared_ptr<const EmbeddedFont> embedded;
+    bool has_program = false;  // 源 PDF 含字体程序但不可用（如裸 CFF/Type1）
+    std::string program_issue;
 };
 
 struct SoftMask {
@@ -29,12 +31,19 @@ struct SoftMask {
     std::vector<uint8_t> alpha;
 };
 
+struct SubstituteSlot {
+    std::shared_ptr<const EmbeddedFont> font;
+    fz_font* fz = nullptr;
+};
+
 // 非平凡 C++ 状态放在独立对象里，不放进由 MuPDF calloc 分配的 CaptureDevice。
 struct CaptureState {
     std::vector<ClipPath> clip_stack;
     std::vector<bool> clip_supported;
     std::vector<std::shared_ptr<SoftMask>> clip_masks;  // 与 clip_supported 对齐；软图片掩码裁剪
     std::map<std::string, CapturedFontInfo> fonts;
+    SubstituteSlot substitute_latin;
+    SubstituteSlot substitute_cjk;
 };
 
 struct CaptureDevice {
@@ -48,6 +57,7 @@ struct CaptureDevice {
     int tile_depth = 0;
     int layer_depth = 0;
     int current_clip_set = -1;
+    ofdium_font_policy font_policy = OFDIUM_FONT_POLICY_AUTO;
     CaptureState* state = nullptr;
 };
 
@@ -497,6 +507,296 @@ void record_path(fz_context* ctx, CaptureDevice* dev, const fz_path* path, bool 
 
 // ---------- 文字 ----------
 
+bool sfnt_names_from_name_table(const unsigned char* data, size_t len, std::string& family, std::string& ps_name);
+uint16_t be16(const unsigned char* p);
+uint32_t be32(const unsigned char* p);
+
+std::string font_usage_name(const TextOp& item)
+{
+    std::string name = item.font_name;
+    bool bold = item.bold;
+    bool italic = item.italic;
+    canonicalize_font(name, bold, italic);
+    if (name.empty()) name = "Unknown";
+    return name;
+}
+
+bool outline_text_span(fz_context* ctx, CaptureDevice* dev, fz_text_span* span, fz_matrix ctm, const Rgb& color,
+                       float alpha, bool fill, bool stroke, const fz_stroke_state* stroke_state)
+{
+    PageIR& page = *dev->page;
+    std::vector<PathCmd> cmds;
+    double bbox[4] = {0, 0, 0, 0};
+    bool have_bbox = false;
+    for (int i = 0; i < span->len; ++i) {
+        const fz_text_item& gi = span->items[i];
+        if (gi.gid < 0) continue;
+        fz_matrix tm = span->trm;
+        tm.e = gi.x;
+        tm.f = gi.y;
+        const fz_matrix gm = fz_concat(tm, ctm);
+        fz_path* glyph_path = nullptr;
+        fz_try(ctx) {
+            glyph_path = fz_outline_glyph(ctx, span->font, gi.gid, gm);
+        }
+        fz_catch(ctx) {
+            glyph_path = nullptr;
+        }
+        if (glyph_path == nullptr) continue;
+        const fz_rect r = fz_bound_path(ctx, glyph_path, nullptr, fz_identity);
+        if (!rect_valid(r)) {
+            fz_drop_path(ctx, glyph_path);
+            continue;
+        }
+        double gb[4];
+        rect_to_mm(dev, r, gb);
+        union_bbox(bbox, have_bbox, gb);
+        const size_t before = cmds.size();
+        walk_path_to_mm(ctx, dev, glyph_path, fz_identity, cmds);
+        if (cmds.size() == before) {
+            fz_drop_path(ctx, glyph_path);
+            continue;
+        }
+        fz_drop_path(ctx, glyph_path);
+    }
+    if (!have_bbox || cmds.empty()) return false;
+
+    PathOp op;
+    op.cmds = std::move(cmds);
+    op.clip_set = dev->current_clip_set;
+    op.fill = fill;
+    op.stroke = stroke;
+    op.color = color;
+    op.alpha = alpha;
+    if (stroke) {
+        fill_stroke_style(op.stroke_style, stroke_state, ctm);
+        const double margin = op.stroke_style.line_width * std::max(1.0, op.stroke_style.miter);
+        bbox[0] -= margin;
+        bbox[1] -= margin;
+        bbox[2] += margin;
+        bbox[3] += margin;
+    }
+    for (int i = 0; i < 4; ++i) op.bbox[i] = bbox[i];
+    page.push_path(std::move(op));
+    return true;
+}
+
+uint32_t sfnt_checksum(const unsigned char* data, size_t len)
+{
+    uint32_t sum = 0;
+    size_t words = (len + 3) / 4;
+    for (size_t i = 0; i < words; ++i) {
+        uint32_t word = 0;
+        for (size_t k = 0; k < 4; ++k) {
+            const size_t pos = i * 4 + k;
+            word = (word << 8) | (pos < len ? data[pos] : 0);
+        }
+        sum += word;
+    }
+    return sum;
+}
+
+void put_be16(std::vector<uint8_t>& out, size_t pos, uint16_t v)
+{
+    out[pos] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    out[pos + 1] = static_cast<uint8_t>(v & 0xFF);
+}
+
+void put_be32(std::vector<uint8_t>& out, size_t pos, uint32_t v)
+{
+    out[pos] = static_cast<uint8_t>((v >> 24) & 0xFF);
+    out[pos + 1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    out[pos + 2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    out[pos + 3] = static_cast<uint8_t>(v & 0xFF);
+}
+
+bool extract_ttc_subfont(const unsigned char* data, size_t len, int index, std::vector<uint8_t>& out,
+                         std::string& format)
+{
+    out.clear();
+    if (data == nullptr || len < 16 || std::memcmp(data, "ttcf", 4) != 0) return false;
+    const uint32_t num_fonts = be32(data + 8);
+    if (index < 0 || static_cast<uint32_t>(index) >= num_fonts || 12 + 4 * static_cast<size_t>(num_fonts) > len) {
+        return false;
+    }
+    const size_t font_off = be32(data + 12 + 4 * static_cast<size_t>(index));
+    if (font_off + 12 > len) return false;
+    const uint32_t sfnt = be32(data + font_off);
+    if (sfnt != 0x00010000U && sfnt != 0x4F54544FU && sfnt != 0x74727565U) return false;
+    const uint16_t num_tables = be16(data + font_off + 4);
+    if (num_tables == 0 || font_off + 12 + static_cast<size_t>(num_tables) * 16 > len) return false;
+
+    struct Table {
+        const unsigned char* tag;
+        uint32_t checksum;
+        uint32_t offset;
+        uint32_t length;
+    };
+    std::vector<Table> tables;
+    tables.reserve(num_tables);
+    size_t out_size = 12 + static_cast<size_t>(num_tables) * 16;
+    for (uint16_t i = 0; i < num_tables; ++i) {
+        const unsigned char* rec = data + font_off + 12 + static_cast<size_t>(i) * 16;
+        const uint32_t off = be32(rec + 8);
+        const uint32_t ln = be32(rec + 12);
+        if (off > len || ln > len - off) return false;
+        tables.push_back(Table{rec, be32(rec + 4), off, ln});
+        out_size = (out_size + 3) & ~static_cast<size_t>(3);
+        out_size += (static_cast<size_t>(ln) + 3) & ~static_cast<size_t>(3);
+    }
+    out.assign(out_size, 0);
+    put_be32(out, 0, sfnt);
+    put_be16(out, 4, num_tables);
+    uint16_t entry_selector = 0;
+    while ((1u << (entry_selector + 1)) <= num_tables) ++entry_selector;
+    const uint16_t search_range = static_cast<uint16_t>((1u << entry_selector) * 16u);
+    put_be16(out, 6, search_range);
+    put_be16(out, 8, entry_selector);
+    put_be16(out, 10, static_cast<uint16_t>(num_tables * 16u - search_range));
+
+    size_t head_off = 0;
+    size_t data_pos = 12 + static_cast<size_t>(num_tables) * 16;
+    for (size_t i = 0; i < tables.size(); ++i) {
+        data_pos = (data_pos + 3) & ~static_cast<size_t>(3);
+        const Table& t = tables[i];
+        std::memcpy(out.data() + data_pos, data + t.offset, t.length);
+        if (std::memcmp(t.tag, "head", 4) == 0 && t.length >= 12) {
+            // 独立字体的 head.checkSumAdjustment 需重算。
+            std::memset(out.data() + data_pos + 8, 0, 4);
+            head_off = data_pos;
+        }
+        const uint32_t checksum = sfnt_checksum(out.data() + data_pos, t.length);
+        const size_t rec_pos = 12 + i * 16;
+        std::memcpy(out.data() + rec_pos, t.tag, 4);
+        put_be32(out, rec_pos + 4, checksum);
+        put_be32(out, rec_pos + 8, static_cast<uint32_t>(data_pos));
+        put_be32(out, rec_pos + 12, t.length);
+        data_pos += (static_cast<size_t>(t.length) + 3) & ~static_cast<size_t>(3);
+    }
+    if (head_off != 0) {
+        const uint32_t total_checksum = sfnt_checksum(out.data(), out.size());
+        put_be32(out, head_off + 8, 0xB1B0AFBAU - total_checksum);
+    }
+    format = (sfnt == 0x4F54544FU) ? "otf" : "ttf";
+    return true;
+}
+
+bool span_needs_cjk(const fz_text_span* span)
+{
+    for (int i = 0; i < span->len; ++i) {
+        const int ucs = span->items[i].ucs;
+        if (ucs >= 0x2E80 && ucs <= 0x10FFFF) return true;
+    }
+    return false;
+}
+
+SubstituteSlot& substitute_slot(CaptureState& state, bool cjk)
+{
+    return cjk ? state.substitute_cjk : state.substitute_latin;
+}
+
+std::shared_ptr<const EmbeddedFont> ensure_substitute_font(fz_context* ctx, CaptureState& state, bool cjk)
+{
+    SubstituteSlot& slot = substitute_slot(state, cjk);
+    if (!slot.font) {
+        const unsigned char* data = nullptr;
+        int size = 0;
+        std::vector<uint8_t> bytes;
+        std::string format;
+        if (cjk) {
+            int subfont = 0;
+            data = fz_lookup_cjk_font(ctx, FZ_ADOBE_GB, &size, &subfont);
+            if (data != nullptr && size > 0) {
+                if (size >= 4 && std::memcmp(data, "ttcf", 4) == 0) {
+                    std::string extracted_format;
+                    if (extract_ttc_subfont(data, static_cast<size_t>(size), subfont, bytes, extracted_format)) {
+                        format = extracted_format;
+                    }
+                    else {
+                        bytes.clear();
+                    }
+                }
+                else {
+                    const uint32_t magic = be32(data);
+                    const bool sfnt = magic == 0x00010000U || magic == 0x4F54544FU ||
+                                      std::memcmp(data, "true", 4) == 0 || std::memcmp(data, "typ1", 4) == 0;
+                    if (sfnt) {
+                        bytes.assign(data, data + static_cast<size_t>(size));
+                        format = (magic == 0x4F54544FU) ? "otf" : "ttf";
+                    }
+                }
+            }
+        }
+        else {
+            data = fz_lookup_builtin_font(ctx, "Noto Serif", 0, 0, &size);
+            if (data != nullptr && size > 0) {
+                const uint32_t magic = be32(data);
+                bytes.assign(data, data + static_cast<size_t>(size));
+                format = (magic == 0x4F54544FU) ? "otf" : "ttf";
+            }
+        }
+        if (!bytes.empty()) {
+            std::string family;
+            std::string ps_name;
+            if (sfnt_names_from_name_table(bytes.data(), bytes.size(), family, ps_name)) {
+                if (ps_name.empty()) ps_name = family;
+                if (family.empty()) family = ps_name;
+                auto font = std::make_shared<EmbeddedFont>();
+                font->bytes = std::move(bytes);
+                font->format = format.empty() ? "ttf" : format;
+                font->postscript_name = ps_name;
+                font->family = family;
+                slot.font = std::move(font);
+            }
+        }
+    }
+    if (slot.font && slot.fz == nullptr) {
+        fz_try(ctx) {
+            slot.fz = fz_new_font_from_memory(ctx, nullptr, slot.font->bytes.data(),
+                                              static_cast<int>(slot.font->bytes.size()), 0, 0);
+        }
+        fz_catch(ctx) {
+            slot.fz = nullptr;
+        }
+    }
+    return slot.font;
+}
+
+bool remap_glyphs_for_substitute(fz_context* ctx, fz_font* substitute, TextOp& item, const char*& reason)
+{
+    reason = nullptr;
+    if (substitute == nullptr) {
+        reason = "replacement font unavailable";
+        return false;
+    }
+    for (Glyph& g : item.glyphs) {
+        if (g.ucs <= 0 || g.ucs == 0xFFFD || g.ucs > 0x10FFFF) {
+            reason = "unmapped unicode";
+            return false;
+        }
+        int gid = -1;
+        fz_try(ctx) {
+            gid = fz_encode_character(ctx, substitute, g.ucs);
+        }
+        fz_catch(ctx) {
+            gid = -1;
+        }
+        if (gid <= 0) {
+            reason = "glyph missing in replacement font";
+            return false;
+        }
+        g.gid = gid;
+    }
+    return true;
+}
+
+std::string embedded_font_name(const EmbeddedFont& font)
+{
+    if (!font.postscript_name.empty()) return font.postscript_name;
+    if (!font.family.empty()) return font.family;
+    return "Unknown";
+}
+
 void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_matrix ctm, fz_colorspace* cs,
                  const float* color, float alpha, bool stroke, const fz_stroke_state* stroke_state)
 {
@@ -504,10 +804,21 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
     if (!active_soft_masks(dev).empty()) {
         page.add_fallback(reason::kImageClip);
     }
+    const Rgb rgb = to_rgb(ctx, cs, color);
+    if (!colorspace_is_direct(ctx, cs)) {
+        page.add_warning(reason::kColorConverted, "text color space converted to RGB");
+    }
 
     for (fz_text_span* span = text->head; span != nullptr; span = span->next) {
         if (span->len <= 0 || span->font == nullptr) {
             continue;
+        }
+        const char* fz_name = fz_font_name(ctx, span->font);
+        const std::string raw_name = fz_name != nullptr ? fz_name : "";
+        const CapturedFontInfo* info = nullptr;
+        if (dev->state != nullptr) {
+            const auto it = dev->state->fonts.find(raw_name);
+            if (it != dev->state->fonts.end()) info = &it->second;
         }
         TextOp item;
         item.clip_set = dev->current_clip_set;
@@ -516,15 +827,13 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         if (stroke) {
             fill_stroke_style(item.stroke_style, stroke_state, ctm);
         }
-        const char* font_name = fz_font_name(ctx, span->font);
-        item.font_name = font_name != nullptr ? font_name : "";
-        if (dev->state != nullptr) {
-            const auto it = dev->state->fonts.find(item.font_name);
-            if (it != dev->state->fonts.end()) {
-                if (!it->second.family.empty()) {
-                    item.font_name = it->second.family;
-                }
-                item.embedded = it->second.embedded;
+        item.font_name = raw_name;
+        if (info != nullptr) {
+            if (!info->family.empty()) item.font_name = info->family;
+            item.embedded = info->embedded;
+            if (info->has_program && info->embedded == nullptr) {
+                page.add_warning(reason::kFontProgramUnusable,
+                                 "font '" + raw_name + "' program unusable: " + info->program_issue);
             }
         }
         const fz_font_flags_t* flags = fz_font_flags(span->font);
@@ -534,23 +843,18 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             item.serif = flags->is_serif != 0;
             item.mono = flags->is_mono != 0;
         }
-        item.type3 = fz_font_t3_procs(ctx, span->font) != nullptr;
-        if (item.type3) {
+        const bool is_type3 = fz_font_t3_procs(ctx, span->font) != nullptr;
+        item.type3 = is_type3;
+        if (is_type3) {
             page.counts.type3_texts++;
-            page.add_fallback(reason::kType3Font);
         }
-        item.color = to_rgb(ctx, cs, color);
-        if (!colorspace_is_direct(ctx, cs)) {
-            page.add_warning(reason::kColorConverted, "text color space converted to RGB");
-        }
+        item.color = rgb;
         item.alpha = alpha;
         item.vertical = span->wmode != 0;
-        if (item.vertical) {
-            page.add_fallback(reason::kVerticalText);
-        }
 
         bool have_bbox = false;
         bool mirrored = false;
+        bool unmapped = false;
         fz_rect union_rect{1e30f, 1e30f, -1e30f, -1e30f};
         float first_size = 0.0f;
 
@@ -583,8 +887,8 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
 
             const int ucs = gi.ucs;
             if (ucs <= 0 || ucs == 0xFFFD || ucs > 0x10FFFF) {
+                unmapped = true;
                 page.counts.unmapped_unicode++;
-                page.add_fallback(reason::kUnmappedUnicode);
             }
             if (gi.gid >= 0) {
                 const fz_rect gr = fz_bound_glyph(ctx, span->font, gi.gid, gm);
@@ -606,8 +910,9 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         if (item.rotated) {
             page.counts.rotated_texts++;
         }
-        if (mirrored) {
-            page.add_fallback(reason::kMirroredText);
+        if (unmapped) {
+            page.add_warning(reason::kUnmappedUnicode,
+                             "font '" + raw_name + "' has glyphs without reliable Unicode mapping");
         }
         if (item.glyphs.empty()) {
             continue;
@@ -633,6 +938,73 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         }
         if (!(item.bbox[2] > item.bbox[0] && item.bbox[3] > item.bbox[1])) {
             continue;
+        }
+
+        enum class FontAction { Embed, System, Substitute, Outline };
+        FontAction action = FontAction::System;
+        if (unmapped || is_type3 || mirrored) {
+            action = FontAction::Outline;
+        }
+        else if (item.embedded != nullptr) {
+            action = FontAction::Embed;
+        }
+        else if (dev->font_policy == OFDIUM_FONT_POLICY_PREFER_VISUAL) {
+            action = FontAction::Outline;
+        }
+        else if (dev->font_policy == OFDIUM_FONT_POLICY_PREFER_TEXT) {
+            action = FontAction::Substitute;
+        }
+
+        if (action == FontAction::Outline) {
+            if (outline_text_span(ctx, dev, span, ctm, rgb, alpha, !stroke, stroke, stroke_state)) {
+                page.add_font_usage(font_usage_name(item), "outlined");
+                continue;
+            }
+            if (is_type3) {
+                page.add_fallback(reason::kType3Font);
+            }
+            else if (mirrored) {
+                page.add_fallback(reason::kMirroredText);
+            }
+            else if (unmapped) {
+                page.add_fallback(reason::kUnmappedUnicode);
+            }
+            else {
+                page.add_fallback(reason::kFontOutlined);
+            }
+            continue;
+        }
+
+        if (action == FontAction::Substitute) {
+            const bool needs_cjk = span_needs_cjk(span);
+            auto substitute = ensure_substitute_font(ctx, *dev->state, needs_cjk);
+            if (substitute != nullptr) {
+                const char* why = nullptr;
+                fz_font* substitute_fz = substitute_slot(*dev->state, needs_cjk).fz;
+                if (remap_glyphs_for_substitute(ctx, substitute_fz, item, why)) {
+                    item.embedded = substitute;
+                    item.substituted = true;
+                    item.font_name = substitute->family;
+                    page.add_font_usage(embedded_font_name(*substitute), "substituted");
+                    page.push_text(std::move(item));
+                    continue;
+                }
+                // 替换字库缺字时保留原字形轮廓，禁止输出错误字符或缺字。
+                if (outline_text_span(ctx, dev, span, ctm, rgb, alpha, !stroke, stroke, stroke_state)) {
+                    page.add_font_usage(font_usage_name(item), "outlined");
+                    continue;
+                }
+                page.add_fallback(reason::kFontOutlined);
+                continue;
+            }
+            // 没有可用替换字库时退回系统字体引用，由阅读器匹配本机字体。
+        }
+
+        if (item.embedded != nullptr) {
+            page.add_font_usage(embedded_font_name(*item.embedded), "embedded");
+        }
+        else {
+            page.add_font_usage(font_usage_name(item), "system_reference");
         }
         page.push_text(std::move(item));
     }
@@ -1385,12 +1757,15 @@ void append_utf16be(std::string& out, const unsigned char* p, size_t bytes)
     }
 }
 
-bool ttf_names_from_name_table(const unsigned char* data, size_t len, std::string& family, std::string& ps_name)
+bool sfnt_names_from_name_table(const unsigned char* data, size_t len, std::string& family, std::string& ps_name)
 {
     family.clear();
     ps_name.clear();
     if (data == nullptr || len < 12) return false;
-    if (!(data[0] == 0x00 && data[1] == 0x01 && data[2] == 0x00 && data[3] == 0x00)) return false;
+    const uint32_t magic = be32(data);
+    const bool sfnt = magic == 0x00010000U || magic == 0x4F54544FU /* OTTO */ ||
+                      std::memcmp(data, "true", 4) == 0 || std::memcmp(data, "typ1", 4) == 0;
+    if (!sfnt) return false;
     const size_t num_tables = be16(data + 4);
     if (12 + num_tables * 16 > len) return false;
     size_t name_off = 0;
@@ -1452,6 +1827,52 @@ bool ttf_names_from_name_table(const unsigned char* data, size_t len, std::strin
     return !family.empty() || !ps_name.empty();
 }
 
+bool read_font_program(fz_context* ctx, pdf_obj* stream, std::vector<uint8_t>& bytes, std::string& family,
+                       std::string& ps_name, std::string& format, std::string& issue)
+{
+    bytes.clear();
+    family.clear();
+    ps_name.clear();
+    format.clear();
+    issue.clear();
+    fz_buffer* buf = nullptr;
+    fz_try(ctx) {
+        buf = pdf_load_stream(ctx, stream);
+    }
+    fz_catch(ctx) {
+        buf = nullptr;
+    }
+    if (buf == nullptr) {
+        issue = "cannot load font stream";
+        return false;
+    }
+    unsigned char* data = nullptr;
+    const size_t len = fz_buffer_storage(ctx, buf, &data);
+    if (data != nullptr && len > 0) {
+        bytes.assign(data, data + len);
+    }
+    fz_drop_buffer(ctx, buf);
+    if (bytes.size() < 12) {
+        issue = "font stream too small";
+        return false;
+    }
+    const uint32_t magic = be32(bytes.data());
+    const bool sfnt = magic == 0x00010000U || magic == 0x4F54544FU /* OTTO */ ||
+                      std::memcmp(bytes.data(), "true", 4) == 0 || std::memcmp(bytes.data(), "typ1", 4) == 0;
+    if (!sfnt) {
+        issue = "font program is not TrueType/OpenType (raw CFF/Type1 unsupported)";
+        return false;
+    }
+    format = (magic == 0x4F54544FU) ? "otf" : "ttf";
+    if (!sfnt_names_from_name_table(bytes.data(), bytes.size(), family, ps_name)) {
+        issue = "font name table unavailable";
+        return false;
+    }
+    if (ps_name.empty()) ps_name = family;
+    if (family.empty()) family = ps_name;
+    return true;
+}
+
 std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page* page)
 {
     std::map<std::string, CapturedFontInfo> out;
@@ -1480,39 +1901,40 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
                     }
                 }
             }
-            if (desc == nullptr) continue;
-            desc = pdf_resolve_indirect(ctx, desc);
-            pdf_obj* stream = pdf_dict_gets(ctx, desc, "FontFile2");
-            if (stream == nullptr || !pdf_is_stream(ctx, stream)) continue;
-            fz_buffer* buf = nullptr;
-            fz_try(ctx) {
-                buf = pdf_load_stream(ctx, stream);
-            }
-            fz_catch(ctx) {
-                buf = nullptr;
-            }
-            if (buf == nullptr) continue;
-            unsigned char* data = nullptr;
-            const size_t len = fz_buffer_storage(ctx, buf, &data);
-            std::string family;
-            std::string ps_name;
-            const bool names_ok = ttf_names_from_name_table(data, len, family, ps_name);
-            std::vector<uint8_t> bytes;
-            if (data != nullptr && len > 0) {
-                bytes.assign(data, data + len);
-            }
-            fz_drop_buffer(ctx, buf);
-            if (!names_ok || bytes.empty()) continue;
-            if (ps_name.empty()) ps_name = family;
-            if (family.empty()) family = ps_name;
-            auto embedded = std::make_shared<EmbeddedFont>();
-            embedded->bytes = std::move(bytes);
-            embedded->postscript_name = ps_name;
-            embedded->family = family;
             CapturedFontInfo info;
-            info.family = family;
-            info.ps_name = ps_name;
-            info.embedded = std::move(embedded);
+            if (desc != nullptr) {
+                desc = pdf_resolve_indirect(ctx, desc);
+                pdf_obj* stream = nullptr;
+                for (const char* key : {"FontFile2", "FontFile3", "FontFile"}) {
+                    pdf_obj* cand = pdf_dict_gets(ctx, desc, key);
+                    if (cand != nullptr && pdf_is_stream(ctx, cand)) {
+                        stream = cand;
+                        break;
+                    }
+                }
+                if (stream != nullptr) {
+                    std::vector<uint8_t> bytes;
+                    std::string family;
+                    std::string ps_name;
+                    std::string format;
+                    std::string issue;
+                    info.has_program = true;
+                    if (read_font_program(ctx, stream, bytes, family, ps_name, format, issue)) {
+                        auto embedded = std::make_shared<EmbeddedFont>();
+                        embedded->bytes = std::move(bytes);
+                        embedded->format = format.empty() ? "ttf" : format;
+                        embedded->postscript_name = ps_name;
+                        embedded->family = family;
+                        info.family = family;
+                        info.ps_name = ps_name;
+                        info.embedded = std::move(embedded);
+                        info.has_program = false;
+                    }
+                    else {
+                        info.program_issue = issue.empty() ? "unusable font program" : issue;
+                    }
+                }
+            }
             auto add_alias = [&out, &info](const std::string& alias) {
                 if (!alias.empty() && out.find(alias) == out.end()) {
                     out.emplace(alias, info);
@@ -1520,19 +1942,19 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
             };
             add_alias(base);
             add_alias(cid_base);
-            auto add_stripped = [&](const std::string& n) {
-                if (n.size() > 7 && n[6] == '+') {
+            auto add_stripped = [&](const std::string& name) {
+                if (name.size() > 7 && name[6] == '+') {
                     bool prefix_ok = true;
                     for (size_t k = 0; k < 6; ++k) {
-                        prefix_ok = prefix_ok && n[k] >= 'A' && n[k] <= 'Z';
+                        prefix_ok = prefix_ok && name[k] >= 'A' && name[k] <= 'Z';
                     }
-                    if (prefix_ok) add_alias(n.substr(7));
+                    if (prefix_ok) add_alias(name.substr(7));
                 }
             };
             add_stripped(base);
             add_stripped(cid_base);
-            add_alias(ps_name);
-            add_alias(family);
+            add_alias(info.ps_name);
+            add_alias(info.family);
         }
     }
     fz_catch(ctx) {
@@ -1543,7 +1965,8 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
 
 }  // namespace
 
-bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::string& error)
+bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::string& error,
+                       ofdium_font_policy font_policy)
 {
     out = model::PageIR{};
     const fz_rect bound = fz_bound_page(ctx, page);
@@ -1564,6 +1987,7 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
     dev->tile_depth = 0;
     dev->layer_depth = 0;
     dev->current_clip_set = -1;
+    dev->font_policy = font_policy;
     CaptureState capture_state;
     capture_state.fonts = build_font_map(ctx, page);
     dev->state = &capture_state;
@@ -1601,6 +2025,14 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
     }
     fz_catch(ctx) {
         caught = fz_caught_message(ctx);
+    }
+    if (capture_state.substitute_latin.fz != nullptr) {
+        fz_drop_font(ctx, capture_state.substitute_latin.fz);
+        capture_state.substitute_latin.fz = nullptr;
+    }
+    if (capture_state.substitute_cjk.fz != nullptr) {
+        fz_drop_font(ctx, capture_state.substitute_cjk.fz);
+        capture_state.substitute_cjk.fz = nullptr;
     }
     if (!caught.empty()) {
         error = "capture_page: " + caught;

@@ -247,44 +247,27 @@ void append_page_warnings(const PageIR& page, ReportPage& rp, Report& report)
 
 void collect_font_reports(const PageIR& page, ReportPage& rp, Report& report)
 {
-    struct FontEntry {
-        std::string key;
-        std::string name;
-        bool embedded = false;
-    };
-    std::vector<FontEntry> entries;
-    for (const OpRef& ref : page.z_order) {
-        if (ref.kind != OpKind::Text || ref.index >= page.texts.size()) continue;
-        const TextOp& t = page.texts[ref.index];
-        if (t.embedded != nullptr && !t.embedded->bytes.empty()) {
-            const std::string name = !t.embedded->postscript_name.empty() ? t.embedded->postscript_name
-                                                                            : t.embedded->family;
-            const std::string key = "E|" + name;
-            bool exists = false;
-            for (const FontEntry& e : entries) exists = exists || e.key == key;
-            if (!exists) entries.push_back({key, name, true});
-            continue;
+    for (const FontUsage& usage : page.font_usages) {
+        rp.fonts.push_back(ReportFont{usage.name, usage.strategy, false});
+        const char* warning_code = nullptr;
+        std::string message;
+        if (usage.strategy == "system_reference") {
+            warning_code = reason::kFontSystemReference;
+            message = "font '" + usage.name + "' referenced from system fonts";
         }
-        std::string name = t.font_name;
-        bool bold = t.bold;
-        bool italic = t.italic;
-        canonicalize_font(name, bold, italic);
-        if (name.empty()) name = "Unknown";
-        const std::string key = "S|" + name;
-        bool exists = false;
-        for (const FontEntry& e : entries) exists = exists || e.key == key;
-        if (!exists) entries.push_back({key, name, false});
-    }
-    for (const FontEntry& e : entries) {
-        if (e.embedded) {
-            rp.fonts.push_back(ReportFont{e.name, "embedded", false});
-            continue;
+        else if (usage.strategy == "substituted") {
+            warning_code = reason::kFontSubstituted;
+            message = "font '" + usage.name + "' substituted from built-in open-source font";
         }
-        rp.fonts.push_back(ReportFont{e.name, "system_reference", false});
+        else if (usage.strategy == "outlined") {
+            warning_code = reason::kFontOutlined;
+            message = "font '" + usage.name + "' outlined as vector paths";
+        }
+        if (warning_code == nullptr) continue;
         ReportWarning w;
-        w.code = reason::kFontSystemReference;
+        w.code = warning_code;
         w.has_page = false;
-        w.message = "font '" + e.name + "' referenced from system fonts";
+        w.message = message;
         rp.warnings.push_back(w);
         ReportWarning gw = w;
         gw.has_page = true;
@@ -433,7 +416,7 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
 
         PageIR captured;
         engine::EngineError cap_err;
-        if (!doc->capture_page(static_cast<int>(source_idx), captured, cap_err)) {
+        if (!doc->capture_page(static_cast<int>(source_idx), captured, cap_err, options.font_policy)) {
             throw Fatal{cap_err.code, cap_err.message};
         }
         if (captured.operation_count() > options.max_ops_per_page) {

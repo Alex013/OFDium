@@ -59,56 +59,72 @@
 cmake --preset release -DOFDIUM_MUPDF_ROOT=D:/Workspace/SDK/mupdf
 cmake --build --preset release
 ctest --preset release
-# 示例：
-build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd --report out\simple_report.json
+# 示例（报告自动写到 out\simple.ofd.report.json）：
+build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
 ```
 
 （基线度量脚本/命令沿用 `poc/tools/OfdRender.java`、`poc/tools/ImageCompare.java` 与 zc310 `ofd-validator`/`ofd-converter`；P1 度量产物保存在本地 `out\p1_verify\`，不入库。）
 
+## P2 矢量主链路增量基线（2026-12-31）
 
-## P2 ??????????2026-12-31?
+- 同一天、同一测试环境与工具版本；固定样本扩充到 21 份（`tests/data/`，全部为最小合成 PDF），均通过 zc310 strict 校验（errors=0、warnings=0）。
+- 固定样本测量参数：`--mode auto --dpi 150`（与 PDF 侧 150 DPI 渲染一致）；代表性语料 01/02/03 仍按默认 AUTO 参数测量。
+- 度量口径同 P1：`ImageCompare` 阈值 16，OFD 输出按 150 DPI 渲染；表内为“平均差异 / 最大差异 / 平均 MAE”。
 
-- ??????????????????????? 21 ??`tests/data/`???????? PDF????? zc310 strict ???errors=0?warnings=0??
-- ?????????`--mode auto --dpi 150`?? PDF ? 150 DPI ??????????? 01/02/03 ???? AUTO ?????
-- ????? P1?`ImageCompare` ?? 16?OFD ??? 150 DPI ??????????? / ???? / ?? MAE??
+### 代表性语料（P2 重新测量）
 
-### ??????P2 ?????
-
-| ?? | ????? | OFD ?? | OFDRW ??/??/MAE | zc310 ??/??/MAE | ???? | ?????? |
+| 用例 | 模式与页数 | OFD 大小 | OFDRW 平均/最大/MAE | zc310 平均/最大/MAE | 严格校验 | 结构等级分布 |
 |---|---|---:|---|---|---|---|
-| 01 ??????? | AUTO?vector 1 ??????? | 900.6 KB | 3.29% / 3.29% / 2.18 | 18.59% / 18.59% / 14.21 | valid 0/0 | A1 |
-| 02 CMP_RST_032 | AUTO?vector 29 ? | 543.9 KB | 1.40% / 4.24% / 0.89 | 1.35% / 4.19% / 0.80 | valid 0/0 | A4 / B25 |
-| 03 Sifter-Tool SOP | AUTO?vector 4 ??TrueType ?????? | 819.1 KB | 1.61% / 2.52% / 0.76 | 2.69% / 4.21% / 1.85 | valid 0/0 | A4 |
+| 01 龍華（扫描件） | AUTO，vector 1 页，扫描件直通 | 900.6 KB | 3.29% / 3.29% / 2.18 | 18.59% / 18.59% / 14.21 | valid 0/0 | A1 |
+| 02 CMP_RST_032 | AUTO，vector 29 页 | 543.9 KB | 1.40% / 4.24% / 0.89 | 1.35% / 4.19% / 0.80 | valid 0/0 | A4 / B25 |
+| 03 Sifter-Tool SOP | AUTO，vector 4 页（TrueType 整字体嵌入） | 819.1 KB | 1.61% / 2.52% / 0.76 | 2.69% / 4.21% / 1.85 | valid 0/0 | A4 |
 
-- 03 ? 4 ??????? `<ofd:FontFile>` ????????? `FONT_SYSTEM_REFERENCE`???? P1 ? 234 KB ?? 819 KB?????????????? P3??????? P1 ???
-- 02 ? B ???? `COLOR_CONVERTED`/`IMAGE_REENCODED` ??????????????
+- 03 的 4 页全部字体已从 `<ofd:FontFile>` 嵌入，报告不再出现 `FONT_SYSTEM_REFERENCE`；体积由 P1 的 234 KB 增至 819 KB，原因是整字体嵌入（子集化留 P3）。渲染差异与 P1 持平。
+- 02 的 B 级页来自 `COLOR_CONVERTED`/`IMAGE_REENCODED` 等已记录降级告警；无回退页。
 
-### P2 ??????
+### P2 特性固定样本
 
-| ?? | ??/??? | OFD ?? | OFDRW ??/??/MAE | zc310 ??/??/MAE | ???? | ???? |
+| 夹具 | 模式/原因码 | OFD 大小 | OFDRW 平均/最大/MAE | zc310 平均/最大/MAE | 结构等级 | 严格校验 |
 |---|---|---:|---|---|---|---|
-| `shading.pdf` | vector????? `AxialShd`? | 1,280 B | 0.48% / 0.48% / 0.68 | 0.48% / 0.48% / 0.62 | A | valid 0/0 |
-| `radial_shading.pdf` | vector????? `RadialShd`? | 1,339 B | 0.48% / 0.48% / 0.62 | 0.48% / 0.48% / 0.47 | A | valid 0/0 |
-| `rotated_crop.pdf` | vector?????+CropBox? | 1,670 B | 1.28% / 1.28% / 2.07 | 2.66% / 2.66% / 2.03 | A | valid 0/0 |
-| `rotated_text.pdf` | vector?0/90/180/270? ??? | 1,726 B | 2.48% / 2.48% / 3.45 | 3.34% / 3.34% / 3.24 | A | valid 0/0 |
-| `rotated_image.pdf` | vector????? CTM? | 2,433 B | 0.00% / 0.00% / 0.06 | 0.25% / 0.25% / 0.18 | A | valid 0/0 |
-| `text_clip.pdf` | vector?????? | 2,048 B | 1.23% / 1.23% / 1.89 | 1.07% / 1.07% / 1.44 | A | valid 0/0 |
-| `stroke_clip.pdf` | vector?`Tr=5` ????+????? | 2,100 B | 1.90% / 1.90% / 2.43 | 1.87% / 1.87% / 1.73 | A | valid 0/0 |
-| `clip_complex.pdf` | vector???????+????+?????? | 1,272 B | 1.39% / 1.39% / 1.79 | 0.67% / 0.67% / 0.41 | A | valid 0/0 |
-| `image_smask.pdf` | vector?`/SMask` ?? PNG alpha? | 7,797 B | 0.00% / 0.00% / 1.01 | 0.00% / 0.00% / 0.88 | A | valid 0/0 |
-| `image_stencil.pdf` | vector?`/ImageMask` ?? RGBA? | 3,478 B | 1.71% / 1.71% / 1.15 | 1.71% / 1.71% / 1.25 | A | valid 0/0 |
-| `cmyk.pdf` | vector?DeviceCMYK ??? RGB? | 1,169 B | 0.00% / 0.00% / 0.04 | 0.67% / 0.67% / 0.33 | B | valid 0/0 |
-| `cmyk_image.pdf` | vector?DeviceCMYK ??? RGB PNG? | 2,758 B | 0.72% / 0.72% / 0.45 | 0.89% / 0.89% / 0.46 | B | valid 0/0 |
-| `indexed_image.pdf` | vector?Indexed ??? RGB PNG? | 3,459 B | 1.91% / 1.91% / 1.21 | 1.91% / 1.91% / 1.29 | B | valid 0/0 |
-| `embedded_font.pdf` | vector?`/FontFile2` ?????? | 295,280 B | 0.60% / 0.60% / 0.45 | 1.74% / 1.74% / 1.20 | A | valid 0/0 |
+| `shading.pdf` | vector（轴向渐变 `AxialShd`） | 1,280 B | 0.48% / 0.48% / 0.68 | 0.48% / 0.48% / 0.62 | A | valid 0/0 |
+| `radial_shading.pdf` | vector（径向渐变 `RadialShd`） | 1,339 B | 0.48% / 0.48% / 0.62 | 0.48% / 0.48% / 0.47 | A | valid 0/0 |
+| `rotated_crop.pdf` | vector（页面旋转+CropBox） | 1,670 B | 1.28% / 1.28% / 2.07 | 2.66% / 2.66% / 2.03 | A | valid 0/0 |
+| `rotated_text.pdf` | vector（0/90/180/270° 文字） | 1,726 B | 2.48% / 2.48% / 3.45 | 3.34% / 3.34% / 3.24 | A | valid 0/0 |
+| `rotated_image.pdf` | vector（旋转图片 CTM） | 2,433 B | 0.00% / 0.00% / 0.06 | 0.25% / 0.25% / 0.18 | A | valid 0/0 |
+| `text_clip.pdf` | vector（文字裁剪） | 2,048 B | 1.23% / 1.23% / 1.89 | 1.07% / 1.07% / 1.44 | A | valid 0/0 |
+| `stroke_clip.pdf` | vector（`Tr=5` 描边文字+文字裁剪） | 2,100 B | 1.90% / 1.90% / 2.43 | 1.87% / 1.87% / 1.73 | A | valid 0/0 |
+| `clip_complex.pdf` | vector（偶奇环路裁剪+矩形交集+裁剪外图元） | 1,272 B | 1.39% / 1.39% / 1.79 | 0.67% / 0.67% / 0.41 | A | valid 0/0 |
+| `image_smask.pdf` | vector（`/SMask` 烘焙 PNG alpha） | 7,797 B | 0.00% / 0.00% / 1.01 | 0.00% / 0.00% / 0.88 | A | valid 0/0 |
+| `image_stencil.pdf` | vector（`/ImageMask` 着色 RGBA） | 3,478 B | 1.71% / 1.71% / 1.15 | 1.71% / 1.71% / 1.25 | A | valid 0/0 |
+| `cmyk.pdf` | vector（DeviceCMYK 矢量转 RGB） | 1,169 B | 0.00% / 0.00% / 0.04 | 0.67% / 0.67% / 0.33 | B | valid 0/0 |
+| `cmyk_image.pdf` | vector（DeviceCMYK 图像转 RGB PNG） | 2,758 B | 0.72% / 0.72% / 0.45 | 0.89% / 0.89% / 0.46 | B | valid 0/0 |
+| `indexed_image.pdf` | vector（Indexed 图像转 RGB PNG） | 3,459 B | 1.91% / 1.91% / 1.21 | 1.91% / 1.91% / 1.29 | B | valid 0/0 |
+| `embedded_font.pdf` | vector（`/FontFile2` 整字体嵌入） | 295,280 B | 0.60% / 0.60% / 0.45 | 1.74% / 1.74% / 1.20 | A | valid 0/0 |
 | `pattern_fill.pdf` | raster_fallback / `PATTERN` | 4,708 B | 9.11% / 9.11% / 2.66 | 9.19% / 9.19% / 2.70 | C | valid 0/0 |
 | `clip_degenerate.pdf` | raster_fallback / `COMPLEX_CLIP` | 2,874 B | 0.00% / 0.00% / 0.00 | 0.00% / 0.00% / 0.00 | C | valid 0/0 |
 | `stroke_shading_clip.pdf` | raster_fallback / `STROKE_CLIP` | 6,277 B | 0.39% / 0.39% / 0.17 | 0.20% / 0.20% / 0.06 | C | valid 0/0 |
 | `group_softmask.pdf` | raster_fallback / `SOFT_MASK` | 3,338 B | 0.38% / 0.38% / 0.11 | 0.38% / 0.38% / 0.11 | C | valid 0/0 |
 
-???
+说明：
 
-- `pattern_fill.pdf` ?????? PNG ?? PDF ? MuPDF 150 DPI ????????ImageCompare 0.00%??OFDRW/zc310 ? 9% ?????????? 417?417 ??????????????????/????????????????????
-- `image_stencil.pdf` ? `indexed_image.pdf` ? 8?8 ?????? ?16 px ?????????????? OFDRW ??????? 35% ??????????? 1.71% / 1.91%??zc310 ???????????????
-- ?????? `clip_complex.pdf` ???????????? `NonZero` ???????????? `Clip/Area/Path@Rule="Even-Odd"` ????
-- ???????? `simple.pdf`?2 ??OFDRW 0.84%??`scan_jpeg.pdf`?0.00%??`scan_flate.pdf`?0.00%?? P1 ????? 21 ?????? `tests/data/README.md`?
+- `pattern_fill.pdf` 的回退页内嵌 PNG 与源 PDF 的 MuPDF 150 DPI 渲染逐像素一致（ImageCompare 0.00%）；OFDRW/zc310 的 9% 差异来自参考渲染器把 417×417 高对比平铺图案图像再次按页面尺寸缩放/抗锯齿，属于渲染器局限，不作为转换缺陷。
+- `image_stencil.pdf` 与 `indexed_image.pdf` 为 8×8 极小图像；对 ≤16 px 图像做最近邻整数放大是为避免 OFDRW 双线性放大造成 35% 级模糊差异（放大后降至 1.71% / 1.91%），zc310 结果保持一致，几何与比例不变。
+- 偶奇裁剪路径 `clip_complex.pdf` 已按轮廓包含深度重定向为 `NonZero` 写出，规避参考渲染器忽略 `Clip/Area/Path@Rule="Even-Odd"` 的差异。
+- 其余固定样本 `simple.pdf`（2 页，OFDRW 0.84%）、`scan_jpeg.pdf`（0.00%）、`scan_flate.pdf`（0.00%）与 P1 一致；所有 21 份夹具均纳入 `tests/data/README.md`。
+
+## P3 字体管线增量基线（2026-12-31）
+
+- 固定样本增至 27 份，全部通过 18 个 XSD 直接校验与 zc310 strict 校验；`python tools/ofdium_metrics.py --out out/metrics_p3_all` 27/27 通过。
+- P3 新增夹具在 AUTO / 150 DPI 下的结果：
+
+| 夹具 | 策略/模式 | 报告字体策略 | OFDRW 平均/最大/MAE | zc310 平均/最大/MAE | 严格校验 |
+|---|---|---|---:|---|---|
+| `cff_opentype.pdf` | vector（OTF/CFF 整字体嵌入） | embedded（NotoSans-Regular） | 0.46% / 0.46% / 0.33 | 0.56% / 0.56% / 0.66 | valid 0/0 |
+| `cff_raw.pdf` | vector（裸 CFF 不可用，AUTO 系统引用） | system_reference（FONT_PROGRAM_UNUSABLE） | 1.49% / 1.49% / 2.95 | 1.16% / 1.16% / 2.08 | valid 0/0 |
+| `cjk_substitute.pdf` | vector（未嵌入 CJK 字体，AUTO 系统引用） | system_reference（SimSun） | 1.71% / 1.71% / 2.45 | 1.78% / 1.78% / 2.58 | valid 0/0 |
+| `vertical_text.pdf` | vector（竖排 `ReadDirection=90` + `DeltaY`） | system_reference（SimSun） | 1.71% / 1.71% / 2.45 | 1.78% / 1.78% / 2.58 | valid 0/0 |
+| `unmapped_unicode.pdf` | vector（无 ToUnicode，字形轮廓化） | outlined（UNICODE_UNMAPPED） | 0.61% / 0.61% / 0.52 | 0.74% / 0.74% / 0.76 | valid 0/0 |
+| `type3.pdf` | raster_fallback / `TYPE3_FONT` | — | 0.18% / 0.18% / 0.07 | 0.29% / 0.29% / 0.18 | valid 0/0 |
+
+- `PREFER_TEXT`（`simple.pdf` 拉丁）替换为 Noto Serif OTF（289,412 B），报告 `substituted` + `FONT_SUBSTITUTED`，OFDRW 差异约 1.20%；`PREFER_TEXT`（`cjk_substitute.pdf`）替换为 Source Han Serif SC OTF（23,613,432 B，从内置 TTC 提取），OFD 约 18.23 MB（整字体嵌入，待子集化）；`PREFER_VISUAL`（`simple.pdf`）全部字形轮廓化，报告 `outlined` + `FONT_OUTLINED`，OFDRW 差异约 0.67%。
+- 已知待优化：整字体嵌入与替换字体会显著增大输出体积；子集化、CGTransform 连字和文本抽取/位置误差指标留待后续阶段。

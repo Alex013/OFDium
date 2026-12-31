@@ -60,7 +60,7 @@
    4. `ofd` 在资源池中登记本页需要的字体/图片/颜色等资源，生成 `Content.xml`，写入 ZIP 流；
    5. 记录本页结果到 `report`，上报进度，检查取消标记。
 5. **收尾（FINALIZING）**：写出 `PublicRes.xml`、`DocumentRes.xml`、`Document.xml`、`OFD.xml`；关闭 ZIP；将临时输出原子替换为目标文件。
-6. **报告（WRITING_REPORT）**：按选项写出报告 JSON（即使转换失败或被取消，只要设置了 `report_path` 也尽力写出，便于诊断）。
+6. **报告（WRITING_REPORT）**：自动写出侧车报告 JSON（固定为 `<ofd_path>.report.json`；即使转换失败或被取消，只要路径校验已通过也尽力写出，便于诊断）。
 
 **页面级失败处理**：
 

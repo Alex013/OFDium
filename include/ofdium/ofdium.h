@@ -83,7 +83,8 @@ typedef enum ofdium_log_level {
 
 /*
  * 选项：先调用 ofdium_options_init(&opt)，再按需修改字段。
- * 结构体大小 64 字节（Windows x64，ABI v1）；末尾只能追加字段。
+ * 结构体大小 56 字节（Windows x64，ABI v1）；末尾只能追加字段。
+ * 报告 JSON 固定写到输出 OFD 同目录的 "<ofd_path>.report.json"。
  */
 typedef struct ofdium_options {
     uint32_t struct_size;                  /* 必须为 sizeof(ofdium_options)，由 init 填写 */
@@ -97,8 +98,7 @@ typedef struct ofdium_options {
     uint32_t max_ops_per_page;             /* 单页图元操作上限；0 默认 2000000 */
     uint32_t flags;                        /* 保留；必须为 0 */
     uint64_t max_raster_pixels;            /* 单页位图像素上限；0 默认 64000000 */
-    const char* password;                  /* UTF-8；NULL 表示未提供；调用期间有效，库不保留 */
-    const char* report_path;               /* 普通窄字符路径（系统 ANSI 代码页）；NULL 表示不写；库不保留 */
+    const char* password;                  /* 普通窄字符（CP_ACP）；NULL 表示未提供；调用期间有效，库不保留 */
 } ofdium_options;
 
 typedef struct ofdium_progress {

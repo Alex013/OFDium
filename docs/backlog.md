@@ -32,11 +32,11 @@
 
 ### 遗留待补
 
-- [ ] 语料库 v0 扩充：当前 `corpus/` 40 份、基线仅 3 份，规划目标 100–200 份（持续补充公开可分发/用户提供样本；本轮按用户要求暂缓）
-- [x] 自动化度量工具：`tools/ofdium_metrics.py` 整合转换、XSD 校验、zc310 strict、OFDRW/zc310 渲染与 ImageCompare，输出 `summary.json` / `summary.csv`；已跑通 21 份固定夹具
+- [x] 语料库 v0 扩充：按用户确认取消，不再纳入本轮交付（D-37）
+- [x] 自动化度量工具：`tools/ofdium_metrics.py` 整合转换、XSD 校验、zc310 strict、OFDRW/zc310 渲染与 ImageCompare，输出 `summary.json` / `summary.csv`；已跑通 27 份非加密固定夹具（另有 1 份加密口令样本）
 - [x] 仓库内 18 个 XSD 接入自动化校验：`tools/ofd_xsd_validate.py` 编译全部 18 个 Schema 并按根元素校验包内 XML；CTest `ofdium.xsd` 覆盖正例与坏 XML 反例
-- [ ] 商业阅读器抽检矩阵：数科/福昕/WPS 对 P1/P2 新输出复核并记录差异
-- [x] ABI v1 边界回归与跨编译器验证：补充 `struct_size`/错误缓冲截断/回调取消阶段/非法 UTF-8/路径冲突/预算边界等测试；MSVC Release/Debug 与 clang-cl 辅助构建均 4/4 通过
+- [x] 商业阅读器抽检矩阵：按用户确认取消，不再纳入本轮交付（D-37）
+- [x] ABI v1 边界回归与跨编译器验证：补充 `struct_size`/错误缓冲截断/回调取消阶段/非法 CP_ACP 口令/预算边界等测试；MSVC Release/Debug 与 clang-cl 辅助构建均 4/4 通过（D-36 移除 report_path、password 改 CP_ACP）
 
 ## P2 矢量主链路（已完成）
 
@@ -59,17 +59,19 @@
 - [x] **矢量覆盖率诊断**：`VECTOR_ONLY` 在错误信息与报告 `pages[].fallback_reasons` 列出该页全部原因码；报告增加 `pages[].grade` 与 `summary.grade_counts`（A/B/C/D 结构预判）
 - [x] **办公/教材/扫描三类样本**视觉质量基线更新到 P2：01 扫描件直通、02 29 页矢量、03 4 页嵌入字体；21 份固定夹具全部通过 zc310 strict 校验并记录 OFDRW/zc310 差异（见 `docs/quality-baseline.md`）
 
-## P3 字体管线
+## P3 字体管线（进行中）
 
-- [ ] 嵌入字体完整流程：字体程序提取、`FontName` 一致性校验、整字体嵌入
-- [ ] CFF（`FontFile3` 裸 CFF）→ OTF 包装或替换策略
-- [ ] 子集化（先测试后启用；保留 GID/文本抽取/像素回归）
-- [ ] 字体策略三选项完整实现：`AUTO` / `PREFER_TEXT` / `PREFER_VISUAL`（当前后两者返回 `UNSUPPORTED_FEATURE`）
-- [ ] 系统字体引用（D-17）：逻辑字体名/族名规范化扩展、常见中文字体别名、各阅读器匹配固化
-- [ ] `PREFER_TEXT` 内置开源替换字体接入与许可证登记
-- [ ] Type3、无 ToUnicode/CMap、`CGTransform` 连字、竖排文字
-- [ ] 字体错误/告警细化：`FONT_PROGRAM_UNUSABLE`、`FONT_SUBSTITUTED`、`FONT_OUTLINED`、`UNICODE_UNMAPPED`
-- [ ] 字体专项样本集（公文五类字体、Type3、CFF、未嵌入、无 ToUnicode）与文本抽取/位置误差指标
+- [x] 嵌入字体完整流程：TrueType（`FontFile2`）与 OpenType/CFF（`FontFile3 /OpenType`）字体程序提取、内部 `name` 表校验、`FontName` 一致性、整字体嵌入（`.ttf`/`.otf`）
+- [x] CFF（`FontFile3` 裸 CFF/Type1）处理策略：OpenType/CFF 直接嵌入；裸 CFF/Type1 明确告警 `FONT_PROGRAM_UNUSABLE`，AUTO 回退系统引用、`PREFER_TEXT` 替换、`PREFER_VISUAL` 轮廓化
+- [ ] 子集化（先测试后启用；保留 GID/文本抽取/像素回归）——留待体积优化阶段（D-38）
+- [x] 字体策略三选项完整实现：`AUTO` / `PREFER_TEXT` / `PREFER_VISUAL`（替换字体嵌入、轮廓化、报告策略与告警）
+- [x] 系统字体引用（D-17）：逻辑字体名/族名规范化与常见中文字体别名扩展（STSong/PingFang SC 等；商业阅读器矩阵按 D-37 取消）
+- [x] `PREFER_TEXT` 内置开源替换字体接入与许可证登记：拉丁 Noto Serif、CJK Source Han Serif SC（内置 TTC 子字体提取），见 `docs/third-party-notices.md`
+- [x] Type3、无 ToUnicode/CMap、竖排文字：Type3 无法轮廓化时显式回退 `TYPE3_FONT`；无 ToUnicode 字形轮廓化并记 `UNICODE_UNMAPPED`；竖排文字输出 `ReadDirection="90"` + `DeltaY`
+- [ ] `CGTransform` 连字（多字符对应单字形）映射
+- [x] 字体错误/告警细化：`FONT_PROGRAM_UNUSABLE`、`FONT_SUBSTITUTED`、`FONT_OUTLINED`、`UNICODE_UNMAPPED`
+- [x] 字体专项样本集：TrueType/OTF(CFF)/裸 CFF、未嵌入替换、Type3、无 ToUnicode、竖排（`tests/data/embedded_font.pdf`、`cff_opentype.pdf`、`cff_raw.pdf`、`cjk_substitute.pdf`、`vertical_text.pdf`、`unmapped_unicode.pdf`、`type3.pdf`）
+- [ ] 文本抽取/位置误差指标纳入自动度量（P3/P5 后续）
 
 ## P4 高级图形与回退判定完善
 

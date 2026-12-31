@@ -170,7 +170,7 @@ def process_case(
     input_copy = case_dir / "input.pdf"
     shutil.copyfile(src_pdf, input_copy)
     ofd = case_dir / "output.ofd"
-    report_path = case_dir / "report.json"
+    report_path = Path(str(ofd) + ".report.json")
 
     result: dict = {
         "name": name,
@@ -193,8 +193,6 @@ def process_case(
         args.mode,
         "--dpi",
         str(args.dpi),
-        "--report",
-        report_path,
     ]
     if args.password:
         cmd += ["--password", args.password]

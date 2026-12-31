@@ -15,12 +15,12 @@ void print_usage()
     std::printf(
         "usage: ofdium-cli <input.pdf> <output.ofd> [options]\n"
         "  --mode auto|vector-only|raster\n"
+        "  --font-policy auto|prefer-text|prefer-visual\n"
         "  --dpi N               fallback/RASTER DPI (72..1200)\n"
         "  --format png|jpeg     raster image format\n"
         "  --quality N           JPEG quality (1..100)\n"
         "  --first N --last N    1-based inclusive page range\n"
-        "  --password P          PDF password\n"
-        "  --report PATH         write JSON report\n"
+        "  --password P          PDF password (system ANSI code page / CP_ACP)\n"
         "  --help\n");
 }
 
@@ -57,6 +57,16 @@ int main(int argc, char** argv)
         else if (a == "--dpi" && i + 1 < argc) {
             options.fallback_dpi = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         }
+        else if (a == "--font-policy" && i + 1 < argc) {
+            const std::string p = argv[++i];
+            if (p == "auto") options.font_policy = OFDIUM_FONT_POLICY_AUTO;
+            else if (p == "prefer-text" || p == "prefer_text") options.font_policy = OFDIUM_FONT_POLICY_PREFER_TEXT;
+            else if (p == "prefer-visual" || p == "prefer_visual") options.font_policy = OFDIUM_FONT_POLICY_PREFER_VISUAL;
+            else {
+                std::fprintf(stderr, "invalid --font-policy: %s\n", p.c_str());
+                return 2;
+            }
+        }
         else if (a == "--format" && i + 1 < argc) {
             const std::string f = argv[++i];
             if (f == "png") options.fallback_format = OFDIUM_RASTER_PNG;
@@ -77,9 +87,6 @@ int main(int argc, char** argv)
         }
         else if (a == "--password" && i + 1 < argc) {
             options.password = argv[++i];
-        }
-        else if (a == "--report" && i + 1 < argc) {
-            options.report_path = argv[++i];
         }
         else if (a.rfind("--", 0) == 0) {
             std::fprintf(stderr, "unknown or incomplete option: %s\n", a.c_str());

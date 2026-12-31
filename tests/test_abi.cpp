@@ -82,6 +82,13 @@ bool starts_with_pk(const std::filesystem::path& path)
     return b.size() > 4 && b[0] == 'P' && b[1] == 'K' && b[2] == 3 && b[3] == 4;
 }
 
+std::filesystem::path report_for(const std::filesystem::path& out)
+{
+    std::filesystem::path p = out;
+    p += L".report.json";
+    return p;
+}
+
 struct CancelState {
     int cancel_stage = -1;
     int progress_calls = 0;
@@ -128,15 +135,6 @@ int null_progress_cb(const ofdium_progress* p, void*)
 
 void null_log_cb(ofdium_log_level, const char*, void*) {}
 
-void log_cb(ofdium_log_level level, const char* message, void* user)
-{
-    auto* state = static_cast<CancelState*>(user);
-    if (level == OFDIUM_LOG_WARNING || level == OFDIUM_LOG_ERROR) {
-        state->log_warnings++;
-        state->last_warning = message;
-    }
-}
-
 }  // namespace
 
 int main()
@@ -174,7 +172,7 @@ int main()
             CHECK(std::strcmp(ofdium_error_string(item.code), item.name) == 0);
         }
     }
-    CHECK(sizeof(ofdium_options) == 64);
+    CHECK(sizeof(ofdium_options) == 56);
     CHECK(sizeof(ofdium_callbacks) == 32);
     CHECK(sizeof(ofdium_progress) == 12);
 
@@ -186,7 +184,7 @@ int main()
     CHECK(defaults.first_page == 0 && defaults.last_page == 0);
     CHECK(defaults.fallback_dpi == 0 && defaults.fallback_format == OFDIUM_RASTER_PNG);
     CHECK(defaults.jpeg_quality == 0 && defaults.max_ops_per_page == 0 && defaults.max_raster_pixels == 0);
-    CHECK(defaults.flags == 0 && defaults.password == nullptr && defaults.report_path == nullptr);
+    CHECK(defaults.flags == 0 && defaults.password == nullptr);
     ofdium_options_init(nullptr);
     ofdium_callbacks cb_init;
     ofdium_callbacks_init(&cb_init);
@@ -245,16 +243,23 @@ int main()
         opt.last_page = 1;
         CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
         ofdium_options_init(&opt);
-        opt.password = "\xFF\xFE";
-        CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
-        for (const char* bad_utf8 : {"\xC0\xAF", "\xE2\x82", "\xED\xA0\x80", "\xF5\x80\x80\x80"}) {
-            ofdium_options_init(&opt);
-            opt.password = bad_utf8;
-            CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
-        }
-        ofdium_options_init(&opt);
         opt.font_policy = OFDIUM_FONT_POLICY_PREFER_TEXT;
-        CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+        const std::filesystem::path text_out = work / "prefer_text.ofd";
+        CHECK(convert(simple, text_out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+        CHECK(starts_with_pk(text_out));
+        const std::string tr = read_text(report_for(text_out));
+        CHECK(tr.find("\"strategy\": \"substituted\"") != std::string::npos);
+        CHECK(tr.find("\"FONT_SUBSTITUTED\"") != std::string::npos);
+
+        ofdium_options_init(&opt);
+        opt.font_policy = OFDIUM_FONT_POLICY_PREFER_VISUAL;
+        const std::filesystem::path visual_out = work / "prefer_visual.ofd";
+        CHECK(convert(simple, visual_out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+        CHECK(starts_with_pk(visual_out));
+        const std::string vrep = read_text(report_for(visual_out));
+        CHECK(vrep.find("\"strategy\": \"outlined\"") != std::string::npos);
+        CHECK(vrep.find("\"FONT_OUTLINED\"") != std::string::npos);
+        CHECK(vrep.find("\"text\": 0") != std::string::npos);
         ofdium_callbacks cb;
         ofdium_callbacks_init(&cb);
         cb.struct_size = 16;
@@ -284,56 +289,25 @@ int main()
         CHECK(sentinel == 'X');
         CHECK(ofdium_convert_file(in.c_str(), out.c_str(), &opt, nullptr, nullptr, 0) == OFDIUM_ERR_INVALID_ARGUMENT);
 
-        ofdium_options_init(&opt);
-        const std::string conflict_out = acp(work / "conflict_path.ofd");
-        opt.report_path = conflict_out.c_str();
-        CHECK(convert(simple, work / "conflict_path.ofd", &opt, nullptr, err, sizeof(err)) ==
-              OFDIUM_ERR_INVALID_ARGUMENT);
-        const std::filesystem::path conflict_in = work / "conflict_input.pdf";
-        std::filesystem::copy_file(simple, conflict_in, std::filesystem::copy_options::overwrite_existing);
-        const std::string conflict_in_acp = acp(conflict_in);
-        ofdium_options_init(&opt);
-        opt.report_path = conflict_in_acp.c_str();
-        CHECK(convert(conflict_in, work / "conflict_path2.ofd", &opt, nullptr, err, sizeof(err)) ==
-              OFDIUM_ERR_INVALID_ARGUMENT);
-
         // 预算边界：VECTOR_ONLY 超 max_ops_per_page 返回 BUDGET_EXCEEDED，且不提交输出。
         ofdium_options_init(&opt);
         opt.mode = OFDIUM_MODE_VECTOR_ONLY;
         opt.max_ops_per_page = 1;
-        const std::filesystem::path budget_report = work / "budget_report.json";
-        const std::string budget_report_acp = acp(budget_report);
-        opt.report_path = budget_report_acp.c_str();
         const std::filesystem::path budget_out = work / "budget.ofd";
+        const std::filesystem::path budget_report = report_for(budget_out);
         CHECK(convert(simple, budget_out, &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_BUDGET_EXCEEDED);
         CHECK(!std::filesystem::exists(budget_out));
         CHECK(read_text(budget_report).find("\"PAGE_BUDGET_EXCEEDED\"") != std::string::npos);
 
-        ofdium_options_init(&opt);
-        const std::string report = acp(work / "x_report.json");
-        opt.report_path = report.c_str();
-        CHECK(convert(simple, work / "x_report.json", &opt, nullptr, err, sizeof(err)) ==
-              OFDIUM_ERR_INVALID_ARGUMENT);
-        const std::string simple_acp = acp(simple);
-        opt.report_path = simple_acp.c_str();
-        CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
-        // 小缓冲错误信息截断且 NUL 结尾。
-        char small[8];
-        std::memset(small, 'x', sizeof(small));
-        CHECK(convert(simple, work / "x.ofd", &opt, nullptr, small, sizeof(small)) == OFDIUM_ERR_INVALID_ARGUMENT);
-        CHECK(small[sizeof(small) - 1] == '\0');
-        CHECK(small[0] != '\0');
     }
 
     // 3) 简单矢量文档 AUTO（含报告）。
     {
         ofdium_options opt;
         ofdium_options_init(&opt);
-        const std::filesystem::path report_path = work / "simple_report.json";
-        const std::string report_acp = acp(report_path);
-        opt.report_path = report_acp.c_str();
         char err[512] = {0};
         const std::filesystem::path out = work / "simple.ofd";
+        const std::filesystem::path report_path = report_for(out);
         CHECK(convert(simple, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
         CHECK(err[0] == '\0');
         CHECK(starts_with_pk(out));
@@ -351,11 +325,9 @@ int main()
         char err[512] = {0};
         for (const auto& scan : {scan_jpeg, scan_flate}) {
             const std::filesystem::path out = work / (scan.stem().string() + ".ofd");
-            const std::filesystem::path report = work / (scan.stem().string() + "_report.json");
+            const std::filesystem::path report = report_for(out);
             ofdium_options opt;
             ofdium_options_init(&opt);
-            const std::string rp = acp(report);
-            opt.report_path = rp.c_str();
             CHECK(convert(scan, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
             CHECK(starts_with_pk(out));
             const std::string r = read_text(report);
@@ -368,10 +340,8 @@ int main()
         opt.fallback_dpi = 100;
         opt.fallback_format = OFDIUM_RASTER_JPEG;
         opt.jpeg_quality = 85;
-        const std::filesystem::path report = work / "raster_report.json";
-        const std::string rp = acp(report);
-        opt.report_path = rp.c_str();
         const std::filesystem::path out = work / "raster.ofd";
+        const std::filesystem::path report = report_for(out);
         CHECK(convert(simple, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
         const std::string r = read_text(report);
         CHECK(r.find("\"pages_raster_forced\": 2") != std::string::npos);
@@ -384,10 +354,8 @@ int main()
         clamp_opt.mode = OFDIUM_MODE_RASTER;
         clamp_opt.fallback_dpi = 300;
         clamp_opt.max_raster_pixels = 1000000;
-        const std::filesystem::path clamp_report = work / "clamp_report.json";
-        const std::string crp = acp(clamp_report);
-        clamp_opt.report_path = crp.c_str();
         const std::filesystem::path clamp_out = work / "clamp.ofd";
+        const std::filesystem::path clamp_report = report_for(clamp_out);
         CHECK(convert(simple, clamp_out, &clamp_opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
         const std::string cr = read_text(clamp_report);
         CHECK(cr.find("RASTER_DPI_CLAMPED") != std::string::npos);
@@ -399,10 +367,8 @@ int main()
         char err[512] = {0};
         ofdium_options opt;
         ofdium_options_init(&opt);
-        const std::filesystem::path report = work / "pattern_auto_report.json";
-        const std::string rp = acp(report);
-        opt.report_path = rp.c_str();
         const std::filesystem::path out = work / "pattern_auto.ofd";
+        const std::filesystem::path report = report_for(out);
         const std::filesystem::path pattern = data_dir() / "pattern_fill.pdf";
         CHECK(convert(pattern, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
         const std::string r = read_text(report);
@@ -415,10 +381,8 @@ int main()
         ofdium_options vector_opt;
         ofdium_options_init(&vector_opt);
         vector_opt.mode = OFDIUM_MODE_VECTOR_ONLY;
-        const std::filesystem::path vreport = work / "pattern_vector_report.json";
-        const std::string vrp = acp(vreport);
-        vector_opt.report_path = vrp.c_str();
         const std::filesystem::path vout = work / "pattern_vector.ofd";
+        const std::filesystem::path vreport = report_for(vout);
         err[0] = '\0';
         CHECK(convert(pattern, vout, &vector_opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
         CHECK(std::strstr(err, "PATTERN") != nullptr);
@@ -437,11 +401,9 @@ int main()
         for (const char* name : {"rotated_crop", "rotated_text", "rotated_image"}) {
             const std::filesystem::path in = data_dir() / (std::string(name) + ".pdf");
             const std::filesystem::path out = work / (std::string(name) + ".ofd");
-            const std::filesystem::path report = work / (std::string(name) + "_report.json");
+            const std::filesystem::path report = report_for(out);
             ofdium_options opt;
             ofdium_options_init(&opt);
-            const std::string rp = acp(report);
-            opt.report_path = rp.c_str();
             CHECK(convert(in, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
             const std::string r = read_text(report);
             CHECK(r.find("\"pages_vector\": 1") != std::string::npos);
@@ -458,11 +420,9 @@ int main()
         auto convert_expect_vector = [&](const char* name, const std::string& expect_warning) {
             const std::filesystem::path in = data_dir() / (std::string(name) + ".pdf");
             const std::filesystem::path out = work / (std::string(name) + ".ofd");
-            const std::filesystem::path report = work / (std::string(name) + "_report.json");
+            const std::filesystem::path report = report_for(out);
             ofdium_options opt;
             ofdium_options_init(&opt);
-            const std::string rp = acp(report);
-            opt.report_path = rp.c_str();
             CHECK(convert(in, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
             const std::string r = read_text(report);
             CHECK(r.find("\"pages_vector\": 1") != std::string::npos);
@@ -503,11 +463,9 @@ int main()
         auto expect_auto_fallback = [&](const char* name, const char* reason) {
             const std::filesystem::path in = data_dir() / (std::string(name) + ".pdf");
             const std::filesystem::path out = work / (std::string(name) + "_auto.ofd");
-            const std::filesystem::path report = work / (std::string(name) + "_auto_report.json");
+            const std::filesystem::path report = report_for(out);
             ofdium_options opt;
             ofdium_options_init(&opt);
-            const std::string rp = acp(report);
-            opt.report_path = rp.c_str();
             CHECK(convert(in, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
             const std::string r = read_text(report);
             CHECK(r.find("\"pages_raster_fallback\": 1") != std::string::npos);
@@ -519,10 +477,8 @@ int main()
             ofdium_options vopt;
             ofdium_options_init(&vopt);
             vopt.mode = OFDIUM_MODE_VECTOR_ONLY;
-            const std::filesystem::path vreport = work / (std::string(name) + "_vector_report.json");
-            const std::string vrp = acp(vreport);
-            vopt.report_path = vrp.c_str();
             const std::filesystem::path vout = work / (std::string(name) + "_vector.ofd");
+            const std::filesystem::path vreport = report_for(vout);
             err[0] = '\0';
             CHECK(convert(in, vout, &vopt, nullptr, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
             CHECK(std::strstr(err, reason) != nullptr);
@@ -538,6 +494,60 @@ int main()
         expect_auto_fallback("group_softmask", "SOFT_MASK");
     }
 
+    // 5.3) P3：OpenType/CFF 嵌入、字体策略、Type3、Unicode 映射与竖排。
+    {
+        char err[512] = {0};
+        auto convert_font_case = [&](const char* name, ofdium_font_policy policy,
+                                     const std::string& out_name) -> std::string {
+            const std::filesystem::path in = data_dir() / (std::string(name) + ".pdf");
+            const std::filesystem::path out = work / out_name;
+            ofdium_options opt;
+            ofdium_options_init(&opt);
+            opt.font_policy = policy;
+            CHECK(convert(in, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(starts_with_pk(out));
+            return read_text(report_for(out));
+        };
+
+        const std::string cff_otf = convert_font_case("cff_opentype", OFDIUM_FONT_POLICY_AUTO, "cff_otf.ofd");
+        CHECK(cff_otf.find("\"strategy\": \"embedded\"") != std::string::npos);
+        CHECK(cff_otf.find("\"name\": \"NotoSans-Regular\"") != std::string::npos);
+        CHECK(cff_otf.find("FONT_SYSTEM_REFERENCE") == std::string::npos);
+
+        const std::string cff_raw_auto = convert_font_case("cff_raw", OFDIUM_FONT_POLICY_AUTO, "cff_raw_auto.ofd");
+        CHECK(cff_raw_auto.find("\"strategy\": \"system_reference\"") != std::string::npos);
+        CHECK(cff_raw_auto.find("FONT_PROGRAM_UNUSABLE") != std::string::npos);
+
+        const std::string cff_raw_text =
+            convert_font_case("cff_raw", OFDIUM_FONT_POLICY_PREFER_TEXT, "cff_raw_text.ofd");
+        CHECK(cff_raw_text.find("\"strategy\": \"substituted\"") != std::string::npos);
+        CHECK(cff_raw_text.find("FONT_SUBSTITUTED") != std::string::npos);
+
+        const std::string cjk_text =
+            convert_font_case("cjk_substitute", OFDIUM_FONT_POLICY_PREFER_TEXT, "cjk_text.ofd");
+        CHECK(cjk_text.find("\"name\": \"SourceHanSerifSC-Regular\"") != std::string::npos);
+        CHECK(cjk_text.find("\"strategy\": \"substituted\"") != std::string::npos);
+
+        const std::string unmapped = convert_font_case("unmapped_unicode", OFDIUM_FONT_POLICY_AUTO, "unmapped.ofd");
+        CHECK(unmapped.find("UNICODE_UNMAPPED") != std::string::npos);
+        CHECK(unmapped.find("FONT_OUTLINED") != std::string::npos);
+        CHECK(unmapped.find("\"strategy\": \"outlined\"") != std::string::npos);
+        CHECK(unmapped.find("\"text\": 0") != std::string::npos);
+
+        const std::string vertical = convert_font_case("vertical_text", OFDIUM_FONT_POLICY_AUTO, "vertical.ofd");
+        CHECK(vertical.find("VERTICAL_TEXT") == std::string::npos);
+        CHECK(vertical.find("\"text\": 1") != std::string::npos);
+
+        ofdium_options topt;
+        ofdium_options_init(&topt);
+        const std::filesystem::path type3_in = data_dir() / "type3.pdf";
+        const std::filesystem::path type3_out = work / "type3_auto.ofd";
+        CHECK(convert(type3_in, type3_out, &topt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+        const std::string type3_report = read_text(report_for(type3_out));
+        CHECK(type3_report.find("TYPE3_FONT") != std::string::npos);
+        CHECK(type3_report.find("\"mode\": \"raster_fallback\"") != std::string::npos);
+    }
+
     // 6) 页范围、密码、IO/OPEN_PDF。
     {
         char err[512] = {0};
@@ -545,10 +555,8 @@ int main()
         ofdium_options_init(&opt);
         opt.first_page = 2;
         opt.last_page = 2;
-        const std::filesystem::path report = work / "range_report.json";
-        const std::string rp = acp(report);
-        opt.report_path = rp.c_str();
         const std::filesystem::path out = work / "range.ofd";
+        const std::filesystem::path report = report_for(out);
         CHECK(convert(simple, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
         const std::string r = read_text(report);
         CHECK(r.find("\"selected_pages\": 1") != std::string::npos);
@@ -557,7 +565,6 @@ int main()
 
         ofdium_options_init(&opt);
         opt.first_page = 5;
-        opt.report_path = rp.c_str();
         CHECK(convert(simple, work / "bad_range.ofd", &opt, nullptr, err, sizeof(err)) ==
               OFDIUM_ERR_INVALID_ARGUMENT);
         CHECK(!std::filesystem::exists(work / "bad_range.ofd"));
@@ -568,16 +575,13 @@ int main()
         std::string wrong = "bad";
         opt.password = wrong.c_str();
         CHECK(convert(encrypted, work / "enc.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_WRONG_PASSWORD);
-        const char* utf8_wrong = "\xE5\xAF\x86\xE7\xA0\x81";
-        opt.password = utf8_wrong;
-        CHECK(convert(encrypted, work / "enc.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_WRONG_PASSWORD);
+        opt.password = "\xFF\xFE";
+        CHECK(convert(encrypted, work / "enc.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
         std::string good = "test123";
         opt.password = good.c_str();
-        const std::filesystem::path ereport = work / "enc_report.json";
-        const std::string erp = acp(ereport);
-        opt.report_path = erp.c_str();
-        CHECK(convert(encrypted, work / "enc.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
-        CHECK(read_text(ereport).find("\"encrypted\": true") != std::string::npos);
+        const std::filesystem::path enc_out = work / "enc.ofd";
+        CHECK(convert(encrypted, enc_out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+        CHECK(read_text(report_for(enc_out)).find("\"encrypted\": true") != std::string::npos);
 
         CHECK(convert(work / "no_such_file.pdf", work / "no.out", nullptr, nullptr, err, sizeof(err)) ==
               OFDIUM_ERR_IO);
@@ -593,36 +597,27 @@ int main()
         std::filesystem::create_directories(dir);
         const std::filesystem::path in = dir / L"輸入檔案.pdf";
         const std::filesystem::path out = dir / L"輸出檔案.ofd";
-        const std::filesystem::path report = dir / L"報告.json";
+        const std::filesystem::path report = report_for(out);
         std::filesystem::copy_file(simple, in, std::filesystem::copy_options::overwrite_existing);
         ofdium_options opt;
         ofdium_options_init(&opt);
-        const std::string rp = acp(report);
-        opt.report_path = rp.c_str();
         char err[512] = {0};
         CHECK(convert(in, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
         CHECK(starts_with_pk(out));
         CHECK(std::filesystem::exists(report));
     }
 
-    // 8) 报告写失败只告警，不改变成功状态。
+    // 8) 报告固定写到输出 OFD 同目录（<ofd_path>.report.json）。
     {
-        CancelState logs;
-        ofdium_callbacks cb;
-        ofdium_callbacks_init(&cb);
-        cb.on_log = log_cb;
-        cb.user_data = &logs;
         ofdium_options opt;
         ofdium_options_init(&opt);
-        const std::filesystem::path bad_report = work / L"不存在的目錄" / "report.json";
-        const std::string brp = acp(bad_report);
-        opt.report_path = brp.c_str();
         char err[512] = {0};
-        const std::filesystem::path out = work / "report_fail.ofd";
-        CHECK(convert(simple, out, &opt, &cb, err, sizeof(err)) == OFDIUM_OK);
+        const std::filesystem::path out = work / "auto_report.ofd";
+        CHECK(convert(simple, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
         CHECK(starts_with_pk(out));
-        CHECK(logs.log_warnings > 0);
-        CHECK(logs.last_warning.find("failed to write report") != std::string::npos);
+        const std::filesystem::path sidecar = report_for(out);
+        CHECK(std::filesystem::exists(sidecar));
+        CHECK(read_text(sidecar).find("\"schema\": \"ofdium.report/1\"") != std::string::npos);
     }
 
     // 9) 取消、原子性（已有目标文件不被破坏）与无临时残留。
@@ -635,11 +630,9 @@ int main()
         cb.on_progress = progress_cb;
         cb.user_data = &state;
         state.cancel_stage = static_cast<int>(OFDIUM_STAGE_CONVERTING);
-        const std::filesystem::path report = work / "cancel_report.json";
+        const std::filesystem::path report = report_for(out);
         ofdium_options opt;
         ofdium_options_init(&opt);
-        const std::string rp = acp(report);
-        opt.report_path = rp.c_str();
         char err[512] = {0};
         CHECK(convert(simple, out, &opt, &cb, err, sizeof(err)) == OFDIUM_ERR_CANCELLED);
         CHECK(!state.progress_after_cancel);
@@ -684,18 +677,16 @@ int main()
 
     // 10) 确定性：同一输入与选项两次输出字节、报告一致；失败前已有目标文件保持原内容。
     {
-        const std::filesystem::path r1 = work / "det1_report.json";
-        const std::filesystem::path r2 = work / "det2_report.json";
+        const std::filesystem::path det1 = work / "det1.ofd";
+        const std::filesystem::path det2 = work / "det2.ofd";
+        const std::filesystem::path r1 = report_for(det1);
+        const std::filesystem::path r2 = report_for(det2);
         ofdium_options opt;
         ofdium_options_init(&opt);
-        const std::string rp1 = acp(r1);
-        opt.report_path = rp1.c_str();
         char err[512] = {0};
-        CHECK(convert(simple, work / "det1.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
-        const std::string rp2 = acp(r2);
-        opt.report_path = rp2.c_str();
-        CHECK(convert(simple, work / "det2.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
-        CHECK(read_bytes(work / "det1.ofd") == read_bytes(work / "det2.ofd"));
+        CHECK(convert(simple, det1, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+        CHECK(convert(simple, det2, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+        CHECK(read_bytes(det1) == read_bytes(det2));
         CHECK(read_text(r1) == read_text(r2));
 
         // VECTOR_ONLY 失败时已有目标文件保持不变。

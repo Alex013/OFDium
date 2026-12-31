@@ -48,6 +48,35 @@ bool acp_to_wide(const char* text, std::wstring& out)
     return !out.empty();
 }
 
+bool acp_to_utf8(const char* text, std::string& out)
+{
+    out.clear();
+    if (text == nullptr) {
+        return false;
+    }
+    const int wlen = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, text, -1, nullptr, 0);
+    if (wlen <= 0) {
+        return false;
+    }
+    std::vector<wchar_t> wbuf(static_cast<size_t>(wlen));
+    if (MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, text, -1, wbuf.data(), wlen) <= 0) {
+        return false;
+    }
+    const int ulen = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wbuf.data(), wlen - 1, nullptr, 0, nullptr,
+                                         nullptr);
+    if (ulen < 0) {
+        return false;
+    }
+    std::vector<char> ubuf(static_cast<size_t>(ulen));
+    if (ulen > 0 &&
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wbuf.data(), wlen - 1, ubuf.data(), ulen, nullptr,
+                            nullptr) <= 0) {
+        return false;
+    }
+    out.assign(ubuf.data(), ubuf.size());
+    return true;
+}
+
 std::wstring normalized_path(const std::wstring& path)
 {
     if (path.empty()) {

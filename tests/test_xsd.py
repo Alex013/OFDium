@@ -34,15 +34,16 @@ def main(argv: list[str]) -> int:
         "text_clip",
         "image_stencil",
         "embedded_font",
+        "cff_opentype",
+        "vertical_text",
         "pattern_fill",
         "group_softmask",
     ]
     for name in fixtures:
         pdf = repo_root / "tests" / "data" / f"{name}.pdf"
         ofd = work / f"{name}.ofd"
-        report = work / f"{name}_report.json"
         proc = subprocess.run(
-            [str(cli), str(pdf), str(ofd), "--mode", "auto", "--report", str(report)],
+            [str(cli), str(pdf), str(ofd), "--mode", "auto"],
             capture_output=True,
             text=True,
             encoding="utf-8",

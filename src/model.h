@@ -55,7 +55,8 @@ struct PathOp {
 };
 
 struct EmbeddedFont {
-    std::vector<uint8_t> bytes;  // TrueType/OpenType 程序字节（P2 仅 FontFile2 TrueType）
+    std::vector<uint8_t> bytes;  // TrueType/OpenType 字体程序字节（P3 支持 TrueType 与 OpenType/CFF 整字体）
+    std::string format = "ttf";  // "ttf" 或 "otf"
     std::string postscript_name;
     std::string family;
     bool bold = false;
@@ -71,7 +72,8 @@ struct Glyph {
 
 struct TextOp {
     std::string font_name;
-    std::shared_ptr<const EmbeddedFont> embedded;  // 非空表示可嵌入字体
+    std::shared_ptr<const EmbeddedFont> embedded;  // 非空表示可嵌入字体（源嵌入或 PREFER_TEXT 替换字体）
+    bool substituted = false;  // true 表示使用内置开源替换字体
     bool bold = false;
     bool italic = false;
     bool serif = false;
@@ -133,6 +135,11 @@ struct PageWarning {
     std::string message;
 };
 
+struct FontUsage {
+    std::string name;
+    std::string strategy = "system_reference";  // embedded / system_reference / substituted / outlined
+};
+
 struct OpRef {
     OpKind kind = OpKind::Path;
     uint32_t index = 0;
@@ -180,10 +187,12 @@ struct PageIR {
     Counts counts;
     std::vector<std::string> fallback_reasons;  // 去重后的回退原因码
     std::vector<PageWarning> warnings;
+    std::vector<FontUsage> font_usages;  // 按首次使用顺序去重；供报告与字体策略统计
     bool scan_page = false;
 
     void add_fallback(std::string_view reason);
     void add_warning(std::string_view code, std::string message);
+    void add_font_usage(std::string name, std::string strategy);
     void push_path(PathOp&& op);
     void push_text(TextOp&& op);
     void push_image(ImageOp&& op);
@@ -296,7 +305,7 @@ inline constexpr const char* kMeshShading = "MESH_SHADING";
 inline constexpr const char* kColorConverted = "COLOR_CONVERTED";
 inline constexpr const char* kImageReencoded = "IMAGE_REENCODED";
 inline constexpr const char* kComplexClip = "COMPLEX_CLIP";
-inline constexpr const char* kUnmappedUnicode = "UNMAPPED_UNICODE";
+inline constexpr const char* kUnmappedUnicode = "UNICODE_UNMAPPED";
 inline constexpr const char* kImageDecodeFallback = "IMAGE_DECODE_FALLBACK";
 inline constexpr const char* kPageBudgetExceeded = "PAGE_BUDGET_EXCEEDED";
 inline constexpr const char* kRasterDpiClamped = "RASTER_DPI_CLAMPED";
@@ -304,5 +313,8 @@ inline constexpr const char* kRasterRenderFailed = "RASTER_RENDER_FAILED";
 inline constexpr const char* kVectorWriteFailed = "VECTOR_WRITE_FAILED";
 inline constexpr const char* kUnsupportedEvent = "UNSUPPORTED_EVENT";
 inline constexpr const char* kFontSystemReference = "FONT_SYSTEM_REFERENCE";
+inline constexpr const char* kFontProgramUnusable = "FONT_PROGRAM_UNUSABLE";
+inline constexpr const char* kFontSubstituted = "FONT_SUBSTITUTED";
+inline constexpr const char* kFontOutlined = "FONT_OUTLINED";
 
 }  // namespace ofdium::model::reason

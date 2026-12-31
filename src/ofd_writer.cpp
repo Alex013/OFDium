@@ -431,10 +431,11 @@ int Builder::intern_font(const TextOp& text)
 {
     if (text.embedded != nullptr && !text.embedded->bytes.empty()) {
         const EmbeddedFont& ef = *text.embedded;
+        const std::string format = ef.format == "otf" ? "otf" : "ttf";
         const uint64_t h1 = fnv1a64(ef.bytes.data(), ef.bytes.size(), 1469598103934665603ULL);
         const uint64_t h2 = fnv1a64(ef.bytes.data(), ef.bytes.size(), 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL);
         const std::string ps = ef.postscript_name.empty() ? ef.family : ef.postscript_name;
-        const std::string key = "E|" + ps + "|" + hex64(h1) + ":" + hex64(h2);
+        const std::string key = "E|" + format + "|" + ps + "|" + hex64(h1) + ":" + hex64(h2);
         const auto found = font_index_.find(key);
         if (found != font_index_.end()) {
             return found->second;
@@ -448,7 +449,7 @@ int Builder::intern_font(const TextOp& text)
         fr.serif = text.serif;
         fr.mono = text.mono;
         fr.embedded = true;
-        fr.filename = "font_" + std::to_string(font_counter_++) + ".ttf";
+        fr.filename = "font_" + std::to_string(font_counter_++) + (format == "otf" ? ".otf" : ".ttf");
         fr.bytes = ef.bytes;
         fonts_.push_back(fr);
         font_index_[key] = fr.id;
@@ -596,6 +597,9 @@ std::string Builder::page_xml(const PageIR& page)
                               "\"" + ctm_attr + " Font=\"" + std::to_string(font_id) + "\" Size=\"" +
                               fmt_num(t.size) + "\" Stroke=\"" + (t.stroke ? "true" : "false") + "\" Fill=\"" +
                               (t.fill ? "true" : "false") + "\"";
+            if (t.vertical) {
+                obj += " ReadDirection=\"90\"";
+            }
             if (t.stroke) {
                 obj += stroke_style_attrs(t.stroke_style);
             }
@@ -605,7 +609,7 @@ std::string Builder::page_xml(const PageIR& page)
             if (t.stroke) obj += "<ofd:StrokeColor Value=\"" + rgb_value(t.color) + "\"/>";
             obj += "<ofd:TextCode X=\"" + fmt_num(first_x) + "\" Y=\"" + fmt_num(first_y) + "\"";
             if (t.glyphs.size() > 1) {
-                obj += " DeltaX=\"" + dx + "\"";
+                if (!t.vertical) obj += " DeltaX=\"" + dx + "\"";
                 if (any_dy) obj += " DeltaY=\"" + dy + "\"";
             }
             obj += ">" + make_text_code(t) + "</ofd:TextCode></ofd:TextObject>";
