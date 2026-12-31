@@ -2,7 +2,7 @@
 
 将 PDF 转换为 OFD（GB/T 33190-2016《电子文件存储与交换格式 版式文档》）的 Windows C++ 动态库项目。
 
-> 当前状态：**P3 完成（D-39）、P4 完成（D-40～D-43，2027-01-01）**（TrueType/OpenType-CFF 嵌入与保留 GID 子集化、CGTransform 连字、字体策略与替换、透明组等价展平、镜像文字 CTM、径向渐变椭圆参数、图像编码长尾转 PNG、捕获期预算与自动降 DPI；本地语料回退页 3.62%→0.87%，固定样本 29/29 度量通过；文本抽取/位置误差指标与 CID CFF local subrs 裁剪后置）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。P1～P4 基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
+> 当前状态：**P0～P5 全部完成（2027-01-01，P5 交付 D-44）**（字体嵌入/子集化/CGTransform、透明组展平与镜像文字、径向渐变椭圆参数、图像长尾转 PNG、预算策略；P5 元数据/书签/链接注释、DLL 版本资源与交付打包、集成/限制文档、健壮性测试与最终验收；固定样本 31 份/30 非加密全量度量 30/30 通过，D 级清零，Release/Debug ctest 5/5）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；集成/限制见 [docs/08-integration-guide.md](docs/08-integration-guide.md) 与 [docs/09-limitations-and-known-issues.md](docs/09-limitations-and-known-issues.md)。
 
 ## 目标
 
@@ -48,6 +48,8 @@
 | [docs/poc-report.md](docs/poc-report.md) | P0 技术验证报告：V-01 ～ V-14 结论、实测指标、发现的问题与 P1 优先项 |
 | [docs/quality-baseline.md](docs/quality-baseline.md) | P1 首份质量基线：测试结果、代表语料指标、已知边界 |
 | [docs/backlog.md](docs/backlog.md) | 未完成任务清单（可勾选，按 P1 遗留 / P2～P6 组织） |
+| [docs/08-integration-guide.md](docs/08-integration-guide.md) | 集成指南、交付物布局、P5 文档结构支持、构建/打包/验收 |
+| [docs/09-limitations-and-known-issues.md](docs/09-limitations-and-known-issues.md) | 限制清单、显式回退原因码、已知问题与兼容性说明 |
 | [docs/third-party-notices.md](docs/third-party-notices.md) | 第三方组件、内置替换字体与测试字体的许可登记 |
 
 ## 仓库结构（P1 实际布局）
@@ -77,7 +79,14 @@ cmake --build --preset release
 ctest --preset release
 ```
 
-产物位于 `build/release/bin/Release/`：`OFDium.dll`、`OFDium.lib`、`ofdium-cli.exe` 与测试可执行文件。每次转换同时自动写出侧车报告 `<ofd_path>.report.json`；`options.password` 按 CP_ACP 普通窄字符解释。CTest 包含 `ofdium.unit`、`ofdium.abi`、`ofdium.c_consumer` 与 `ofdium.xsd`（需要 PATH 上的 Python 具备 `lxml`）。
+产物位于 `build/release/bin/Release/`：`OFDium.dll`（含 Windows 版本资源）、`OFDium.lib`、`ofdium-cli.exe` 与测试可执行文件。每次转换同时自动写出侧车报告 `<ofd_path>.report.json`；`options.password` 按 CP_ACP 普通窄字符解释。CTest 包含 `ofdium.unit`、`ofdium.abi`、`ofdium.robustness`、`ofdium.c_consumer` 与 `ofdium.xsd`（需要 PATH 上的 Python 具备 `lxml`）。
+
+交付打包（DLL/导入库/CLI/头文件/许可与文档，输出 `out/deliverables/`）：
+
+```powershell
+cmake --install build/release --config Release --prefix out/install
+powershell -ExecutionPolicy Bypass -File tools/package_deliverable.ps1
+```
 
 自动化度量（默认 21 份固定样本；外部工具路径可用 `--help` 查看或通过环境变量覆盖）：
 
@@ -100,8 +109,8 @@ P2 其余能力（轴向/径向渐变、文字裁剪、SMask/ImageMask、颜色�
 
 ## 当前步骤
 
-1. P0 技术验证、P1 工程骨架与首份基线、P2 矢量主链路、P3 字体管线（含子集化与 CGTransform 收尾）与 P4 高级图形/回退判定均已完成（见 [docs/quality-baseline.md](docs/quality-baseline.md) 与 [docs/backlog.md](docs/backlog.md)）。
-2. P1 遗留的自动化度量脚本、18 个 XSD 直接校验、ABI 边界回归与 clang-cl 辅助验证已补齐；语料库扩充与商业阅读器抽检按 D-37 取消。
-3. 下一步进入 **P5 结构与交付打磨**；P3/P4 剩余的文本抽取/位置误差指标与 CID-keyed CFF local subrs 裁剪作为后续微调项（D-39）。
+1. P0 技术验证、P1 工程骨架与首份基线、P2 矢量主链路、P3 字体管线、P4 高级图形/回退判定与 P5 结构/性能/交付打磨均已完成（见 [docs/quality-baseline.md](docs/quality-baseline.md) 与 [docs/backlog.md](docs/backlog.md)）。
+2. P5 已交付：元数据/书签/链接注释（`structure.pdf`）、DLL 版本资源与打包脚本、安装布局、集成/限制文档、错误注入健壮性测试、性能基线与最终验收（31 份固定样本，30 非加密全量度量通过）。
+3. 后续可选微调（P6）：文本抽取/位置误差指标、CID-keyed CFF local subrs 裁剪、区域级回退与更多 ABI 扩展函数。
 
 P0 已于 2026-12-31 完成技术验证并通过（见 [docs/poc-report.md](docs/poc-report.md)）。

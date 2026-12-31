@@ -362,6 +362,45 @@ void optimize_embedded_fonts(std::vector<PageIR>& pages, std::set<std::string>& 
     }
 }
 
+// 把源页序号过滤/重映射到当前输出页范围；范围外的内部跳转丢弃（外部 URI 保留）。
+std::vector<OutlineNode> remap_outline(const std::vector<OutlineNode>& src, uint32_t first_page, uint32_t selected)
+{
+    std::vector<OutlineNode> out;
+    for (const OutlineNode& node : src) {
+        OutlineNode item;
+        item.title = node.title;
+        item.has_uri = node.has_uri;
+        item.uri = node.uri;
+        if (node.has_goto) {
+            const long adjusted = static_cast<long>(node.target_page) - static_cast<long>(first_page - 1);
+            if (adjusted >= 0 && adjusted < static_cast<long>(selected)) {
+                item.has_goto = true;
+                item.target_page = static_cast<int>(adjusted);
+            }
+        }
+        item.children = remap_outline(node.children, first_page, selected);
+        if (item.has_goto || item.has_uri || !item.children.empty()) out.push_back(std::move(item));
+    }
+    return out;
+}
+
+void remap_links(std::vector<PageIR>& pages, uint32_t first_page, uint32_t selected)
+{
+    for (PageIR& page : pages) {
+        std::vector<LinkAnnot> kept;
+        kept.reserve(page.links.size());
+        for (LinkAnnot link : page.links) {
+            if (link.has_goto) {
+                const long adjusted = static_cast<long>(link.target_page) - static_cast<long>(first_page - 1);
+                if (adjusted < 0 || adjusted >= static_cast<long>(selected)) continue;
+                link.target_page = static_cast<int>(adjusted);
+            }
+            if (link.has_uri || link.has_goto) kept.push_back(std::move(link));
+        }
+        page.links = std::move(kept);
+    }
+}
+
 std::string make_doc_id(uint64_t h1, uint64_t h2, uint32_t first_page, uint32_t last_page, ofdium_mode mode)
 {
     h1 ^= static_cast<uint64_t>(first_page) * 0x9E3779B97F4A7C15ULL;
@@ -570,6 +609,7 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
         fallback_page.box_pt[3] = box_pt[3];
         fallback_page.width_mm = w_pt * kMmPerPt;
         fallback_page.height_mm = h_pt * kMmPerPt;
+        fallback_page.links = captured.links;
         make_full_page_image(fallback_page, std::move(rendered.image));
 
         ReportPage rp = make_report_page(out_idx, source_page_no, "raster_fallback", captured.scan_page,
@@ -593,6 +633,11 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
     // 字体子集化在全部页捕获完成后统一做，跨页共享同一字体资源；失败则保留整字体。
     std::set<std::string> subset_font_names;
     optimize_embedded_fonts(output_pages, subset_font_names);
+    // P5：链接目标重映射到输出页范围，书签/元数据装入文档结构。
+    remap_links(output_pages, first_page, selected);
+    DocumentExtras extras;
+    extras.metadata = doc->metadata();
+    extras.outline = remap_outline(doc->outline(), first_page, selected);
     if (!subset_font_names.empty()) {
         for (ReportPage& rp : report.pages) {
             for (ReportFont& rf : rp.fonts) {
@@ -608,7 +653,7 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
         throw Fatal{OFDIUM_ERR_CANCELLED, "conversion cancelled"};
     }
 
-    const ofd::WriteResult ofd_result = ofd::build_ofd(output_pages, doc_id);
+    const ofd::WriteResult ofd_result = ofd::build_ofd(output_pages, doc_id, extras);
     if (!ofd_result.ok) {
         throw Fatal{OFDIUM_ERR_INTERNAL, "failed to build OFD: " + ofd_result.error};
     }

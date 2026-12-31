@@ -54,6 +54,61 @@ std::string xml_escape(const std::string& s)
     return out;
 }
 
+// 去掉 XML 1.0 不允许的控制字符后转义，用于 PDF 元数据/标题/URI。
+std::string xml_safe(const std::string& s)
+{
+    std::string clean;
+    clean.reserve(s.size());
+    for (const char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') continue;
+        clean.push_back(ch);
+    }
+    return xml_escape(clean);
+}
+
+std::string normalize_ofd_date(const std::string& raw)
+{
+    // PDF 日期形如 D:20240101120000+08'00'；OFD xs:date 需要 YYYY-MM-DD。
+    size_t pos = 0;
+    if (raw.size() >= 2 && (raw[0] == 'D' || raw[0] == 'd') && raw[1] == ':') pos = 2;
+    if (raw.size() >= pos + 10 && raw[pos + 4] == '-' && raw[pos + 7] == '-') {
+        const std::string candidate = raw.substr(pos, 10);
+        for (size_t i = 0; i < 10; ++i) {
+            if (i == 4 || i == 7) continue;
+            if (candidate[i] < '0' || candidate[i] > '9') return {};
+        }
+        return candidate;
+    }
+    if (raw.size() >= pos + 8) {
+        for (size_t i = 0; i < 8; ++i) {
+            if (raw[pos + i] < '0' || raw[pos + i] > '9') return {};
+        }
+        return raw.substr(pos, 4) + "-" + raw.substr(pos + 4, 2) + "-" + raw.substr(pos + 6, 2);
+    }
+    return {};
+}
+
+std::vector<std::string> split_keywords(const std::string& raw)
+{
+    std::vector<std::string> out;
+    std::string cur;
+    auto flush = [&]() {
+        size_t a = 0;
+        size_t b = cur.size();
+        while (a < b && (cur[a] == ' ' || cur[a] == '\t' || cur[a] == '\r' || cur[a] == '\n')) ++a;
+        while (b > a && (cur[b - 1] == ' ' || cur[b - 1] == '\t' || cur[b - 1] == '\r' || cur[b - 1] == '\n')) --b;
+        if (b > a) out.push_back(cur.substr(a, b - a));
+        cur.clear();
+    };
+    for (const char ch : raw) {
+        if (ch == ',' || ch == ';' || ch == '；' || ch == '，') flush();
+        else cur.push_back(ch);
+    }
+    flush();
+    return out;
+}
+
 void append_utf8(std::string& out, uint32_t cp)
 {
     if (cp < 0x80) {
@@ -480,7 +535,8 @@ struct ImageRes {
 
 class Builder {
 public:
-    std::vector<uint8_t> finish(const std::vector<PageIR>& pages, const std::string& doc_id_hex);
+    std::vector<uint8_t> finish(const std::vector<PageIR>& pages, const std::string& doc_id_hex,
+                                const DocumentExtras& extras);
     void check_page(const PageIR& page) { (void)page_xml(page); }
 
 private:
@@ -488,10 +544,17 @@ private:
     int intern_font(const TextOp& text);
     int intern_image(const ImageOp& image);
     std::string page_xml(const PageIR& page);
+    std::string action_xml(bool has_uri, const std::string& uri, bool has_goto, int target_page) const;
+    void append_outline_xml(std::string& out, const std::vector<OutlineNode>& nodes) const;
+    std::string page_annot_xml(const PageIR& page);
+    std::string annotations_index_xml() const;
+    std::string doc_info_xml(const std::string& doc_id, const DocumentMetadata& md) const;
 
     int next_id_ = 1;
     std::vector<int> page_ids_;
     std::vector<std::string> page_xmls_;
+    std::vector<std::string> annotation_xmls_;
+    std::vector<int> annotation_page_indices_;
     std::vector<FontRes> fonts_;
     std::map<std::string, int> font_index_;
     std::vector<ImageRes> images_;
@@ -501,6 +564,96 @@ private:
     double doc_w_ = 0.0;
     double doc_h_ = 0.0;
 };
+
+std::string Builder::action_xml(bool has_uri, const std::string& uri, bool has_goto, int target_page) const
+{
+    if (has_uri && !uri.empty()) {
+        return "<ofd:Action Event=\"CLICK\"><ofd:URI URI=\"" + xml_safe(uri) + "\"/></ofd:Action>";
+    }
+    if (has_goto && target_page >= 0 && static_cast<size_t>(target_page) < page_ids_.size()) {
+        return "<ofd:Action Event=\"CLICK\"><ofd:Goto><ofd:Dest Type=\"Fit\" PageID=\"" +
+               std::to_string(page_ids_[static_cast<size_t>(target_page)]) +
+               "\"/></ofd:Goto></ofd:Action>";
+    }
+    return {};
+}
+
+void Builder::append_outline_xml(std::string& out, const std::vector<OutlineNode>& nodes) const
+{
+    for (const OutlineNode& node : nodes) {
+        const std::string action = action_xml(node.has_uri, node.uri, node.has_goto, node.target_page);
+        if (action.empty() && node.children.empty()) continue;
+        std::string child;
+        append_outline_xml(child, node.children);
+        const std::string title = node.title.empty() ? std::string("Untitled") : node.title;
+        out += "<ofd:OutlineElem Title=\"" + xml_safe(title) + "\">";
+        if (!action.empty()) out += "<ofd:Actions>" + action + "</ofd:Actions>";
+        out += child;
+        out += "</ofd:OutlineElem>";
+    }
+}
+
+std::string Builder::page_annot_xml(const PageIR& page)
+{
+    std::string body;
+    for (const LinkAnnot& link : page.links) {
+        double x0 = link.rect[0];
+        double y0 = link.rect[1];
+        double x1 = link.rect[2];
+        double y1 = link.rect[3];
+        if (x1 < x0) std::swap(x0, x1);
+        if (y1 < y0) std::swap(y0, y1);
+        const double w = x1 - x0;
+        const double h = y1 - y0;
+        if (!(w > 0.0) || !(h > 0.0)) continue;
+        const std::string action = action_xml(link.has_uri, link.uri, link.has_goto, link.target_page);
+        if (action.empty()) continue;
+        const int annot_id = alloc_id();
+        const int path_id = alloc_id();
+        body += "<ofd:Annot ID=\"" + std::to_string(annot_id) +
+                "\" Type=\"Link\" Creator=\"OFDium\" LastModDate=\"1980-01-01\"><ofd:Appearance>" +
+                "<ofd:PathObject ID=\"" + std::to_string(path_id) + "\" Boundary=\"" + fmt_num(x0) + " " +
+                fmt_num(y0) + " " + fmt_num(w) + " " + fmt_num(h) +
+                "\" Stroke=\"false\" Fill=\"false\"><ofd:Actions>" + action + "</ofd:Actions>" +
+                "<ofd:AbbreviatedData>M 0 0 L " + fmt_num(w) + " 0 L " + fmt_num(w) + " " + fmt_num(h) +
+                " L 0 " + fmt_num(h) +
+                " C</ofd:AbbreviatedData></ofd:PathObject></ofd:Appearance></ofd:Annot>";
+    }
+    if (body.empty()) return {};
+    return std::string(kXmlHead) + "<ofd:PageAnnot " + kOfdNs + ">" + body + "</ofd:PageAnnot>";
+}
+
+std::string Builder::annotations_index_xml() const
+{
+    std::string xml = std::string(kXmlHead) + "<ofd:Annotations " + kOfdNs + ">";
+    for (size_t i = 0; i < annotation_page_indices_.size(); ++i) {
+        const int page_index = annotation_page_indices_[i];
+        xml += "<ofd:Page PageID=\"" + std::to_string(page_ids_[static_cast<size_t>(page_index)]) +
+               "\"><ofd:FileLoc>Annotations/Page_" + std::to_string(page_index) + ".xml</ofd:FileLoc></ofd:Page>";
+    }
+    xml += "</ofd:Annotations>";
+    return xml;
+}
+
+std::string Builder::doc_info_xml(const std::string& doc_id, const DocumentMetadata& md) const
+{
+    std::string out = "<ofd:DocInfo><ofd:DocID>" + doc_id + "</ofd:DocID>";
+    if (!md.title.empty()) out += "<ofd:Title>" + xml_safe(md.title) + "</ofd:Title>";
+    if (!md.author.empty()) out += "<ofd:Author>" + xml_safe(md.author) + "</ofd:Author>";
+    if (!md.subject.empty()) out += "<ofd:Subject>" + xml_safe(md.subject) + "</ofd:Subject>";
+    const std::string cdate = normalize_ofd_date(md.creation_date);
+    if (!cdate.empty()) out += "<ofd:CreationDate>" + cdate + "</ofd:CreationDate>";
+    const std::string mdate = normalize_ofd_date(md.mod_date);
+    if (!mdate.empty()) out += "<ofd:ModDate>" + mdate + "</ofd:ModDate>";
+    const std::vector<std::string> keywords = split_keywords(md.keywords);
+    if (!keywords.empty()) {
+        out += "<ofd:Keywords>";
+        for (const std::string& k : keywords) out += "<ofd:Keyword>" + xml_safe(k) + "</ofd:Keyword>";
+        out += "</ofd:Keywords>";
+    }
+    out += "<ofd:Creator>OFDium</ofd:Creator><ofd:CreatorVersion>0.1.0</ofd:CreatorVersion></ofd:DocInfo>";
+    return out;
+}
 
 int Builder::intern_font(const TextOp& text)
 {
@@ -781,10 +934,19 @@ std::string Builder::page_xml(const PageIR& page)
            std::to_string(layer_id) + "\" Type=\"Body\">" + objects + "</ofd:Layer></ofd:Content></ofd:Page>";
 }
 
-std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std::string& doc_id_hex)
+std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std::string& doc_id_hex,
+                                     const DocumentExtras& extras)
 {
     for (const PageIR& page : pages) {
         page_xmls_.push_back(page_xml(page));
+    }
+    for (size_t i = 0; i < pages.size(); ++i) {
+        if (pages[i].links.empty()) continue;
+        std::string axml = page_annot_xml(pages[i]);
+        if (!axml.empty()) {
+            annotation_xmls_.push_back(std::move(axml));
+            annotation_page_indices_.push_back(static_cast<int>(i));
+        }
     }
 
     std::string doc_id = doc_id_hex;
@@ -800,8 +962,7 @@ std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std
     std::vector<ZipEntry> entries;
 
     const std::string ofd_xml = std::string(kXmlHead) + "<ofd:OFD " + kOfdNs + " Version=\"1.0\" DocType=\"OFD\">" +
-                                "<ofd:DocBody><ofd:DocInfo><ofd:DocID>" + doc_id +
-                                "</ofd:DocID><ofd:Creator>OFDium</ofd:Creator></ofd:DocInfo>"
+                                "<ofd:DocBody>" + doc_info_xml(doc_id, extras.metadata) +
                                 "<ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>";
     entries.push_back({"OFD.xml", std::vector<uint8_t>(ofd_xml.begin(), ofd_xml.end()), true});
 
@@ -816,8 +977,26 @@ std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std
         document_xml += "<ofd:Page ID=\"" + std::to_string(page_ids_[i]) + "\" BaseLoc=\"Pages/Page_" +
                         std::to_string(i) + "/Content.xml\"/>";
     }
-    document_xml += "</ofd:Pages></ofd:Document>";
+    document_xml += "</ofd:Pages>";
+    if (!extras.outline.empty()) {
+        std::string outline;
+        append_outline_xml(outline, extras.outline);
+        if (!outline.empty()) document_xml += "<ofd:Outlines>" + outline + "</ofd:Outlines>";
+    }
+    if (!annotation_xmls_.empty()) document_xml += "<ofd:Annotations>Annotations.xml</ofd:Annotations>";
+    document_xml += "</ofd:Document>";
     entries.push_back({"Doc_0/Document.xml", std::vector<uint8_t>(document_xml.begin(), document_xml.end()), true});
+
+    if (!annotation_xmls_.empty()) {
+        const std::string axml = annotations_index_xml();
+        entries.push_back({"Doc_0/Annotations.xml", std::vector<uint8_t>(axml.begin(), axml.end()), true});
+        for (size_t i = 0; i < annotation_xmls_.size(); ++i) {
+            const int page_index = annotation_page_indices_[i];
+            const std::string& content = annotation_xmls_[i];
+            entries.push_back({"Doc_0/Annotations/Page_" + std::to_string(page_index) + ".xml",
+                               std::vector<uint8_t>(content.begin(), content.end()), true});
+        }
+    }
 
     if (!fonts_.empty()) {
         std::string xml = std::string(kXmlHead) + "<ofd:Res " + kOfdNs + " BaseLoc=\"Res\"><ofd:Fonts>";
@@ -866,12 +1045,13 @@ std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std
 
 }  // namespace
 
-WriteResult build_ofd(const std::vector<model::PageIR>& pages, const std::string& doc_id_hex)
+WriteResult build_ofd(const std::vector<model::PageIR>& pages, const std::string& doc_id_hex,
+                      const model::DocumentExtras& extras)
 {
     WriteResult result;
     try {
         Builder builder;
-        result.bytes = builder.finish(pages, doc_id_hex);
+        result.bytes = builder.finish(pages, doc_id_hex, extras);
         result.ok = true;
     }
     catch (const std::exception& e) {

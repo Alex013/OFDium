@@ -2123,6 +2123,55 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
         return false;
     }
 
+    // P5：页面链接注释（URI / 内部跳转）。
+    fz_link* links = nullptr;
+    fz_try(ctx) {
+        links = fz_load_links(ctx, page);
+    }
+    fz_catch(ctx) {
+        links = nullptr;
+    }
+    for (fz_link* l = links; l != nullptr; l = l->next) {
+        if (l->uri == nullptr || l->uri[0] == '\0') continue;
+        double x0 = (static_cast<double>(l->rect.x0) - static_cast<double>(bound.x0)) * kMmPerPt;
+        double x1 = (static_cast<double>(l->rect.x1) - static_cast<double>(bound.x0)) * kMmPerPt;
+        double y0 = (static_cast<double>(l->rect.y0) - static_cast<double>(bound.y0)) * kMmPerPt;
+        double y1 = (static_cast<double>(l->rect.y1) - static_cast<double>(bound.y0)) * kMmPerPt;
+        if (x1 < x0) std::swap(x0, x1);
+        if (y1 < y0) std::swap(y0, y1);
+        x0 = std::clamp(x0, 0.0, out.width_mm);
+        x1 = std::clamp(x1, 0.0, out.width_mm);
+        y0 = std::clamp(y0, 0.0, out.height_mm);
+        y1 = std::clamp(y1, 0.0, out.height_mm);
+        if (!(x1 > x0) || !(y1 > y0)) continue;
+        LinkAnnot annot;
+        annot.rect[0] = x0;
+        annot.rect[1] = y0;
+        annot.rect[2] = x1;
+        annot.rect[3] = y1;
+        if (l->uri[0] == '#') {
+            fz_location loc{-1, -1};
+            float lx = 0.0f;
+            float ly = 0.0f;
+            fz_try(ctx) {
+                loc = fz_resolve_link(ctx, page->doc, l->uri, &lx, &ly);
+            }
+            fz_catch(ctx) {
+                loc.page = -1;
+            }
+            if (loc.page >= 0) {
+                annot.has_goto = true;
+                annot.target_page = loc.page;
+            }
+        }
+        else {
+            annot.has_uri = true;
+            annot.uri = l->uri;
+        }
+        if (annot.has_goto || annot.has_uri) out.links.push_back(std::move(annot));
+    }
+    if (links != nullptr) fz_drop_link(ctx, links);
+
     // 扫描件判定：单张图片覆盖近整页，且无矢量路径/文字。
     if (out.paths.empty() && out.texts.empty() && out.images.size() == 1) {
         const ImageOp& img = out.images.front();

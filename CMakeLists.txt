@@ -83,7 +83,7 @@ target_link_libraries(ofdium_core
 )
 
 # 对外 DLL：仅 ABI 导出层 + 静态核心。
-add_library(OFDium SHARED src/abi.cpp)
+add_library(OFDium SHARED src/abi.cpp src/ofdium.rc)
 target_include_directories(OFDium
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -104,3 +104,15 @@ if(OFDIUM_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
 endif()
+
+# 交付安装布局：DLL/导入库/CLI、公开头文件、许可与文档。
+install(TARGETS OFDium ofdium-cli
+    RUNTIME DESTINATION bin
+    ARCHIVE DESTINATION lib)
+install(FILES include/ofdium/ofdium.h DESTINATION include/ofdium)
+install(FILES README.md docs/04-ofd-writer-design.md docs/05-dll-api-design.md
+              docs/08-integration-guide.md docs/09-limitations-and-known-issues.md
+              docs/quality-baseline.md docs/decisions.md docs/third-party-notices.md
+        DESTINATION share/doc/ofdium)
+install(FILES third_party/zlib/LICENSE DESTINATION share/doc/ofdium RENAME zlib-LICENSE.txt)
+

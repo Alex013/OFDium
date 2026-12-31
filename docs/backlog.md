@@ -84,16 +84,16 @@
 - [x] 回退原因码与 `docs/04` 7.2 对齐：补齐 `SHADING`、`TYPE3_FONT` 行；`docs/04` 7.2 与 `src/model.h` 常量对齐（历史保留常量不删除）
 - [x] 基于完整语料的回退比例优化：本地 159 份语料向量模式扫描回退页 3.62%→0.87%（`GROUP_TRANSPARENCY` 41→4、`MIRRORED_TEXT` 12→0；剩余 BLEND_MODE 8、GROUP_TRANSPARENCY 4、COMPLEX_CLIP 1；30M/5M 两份大文件扫描超时待性能/预算阶段排查）
 
-## P5 结构、性能与交付打磨
+## P5 结构、性能与交付打磨（已完成，2027-01-01）
 
-- [ ] 书签（Outline/大纲）输出
-- [ ] 链接注释与元数据（标题/作者/创建修改时间等）映射到 `DocInfo`
-- [ ] 性能与内存基线与优化：热点、大页数/大图、资源复用、流式写出
-- [ ] 多阅读器兼容性矩阵（数科、福昕、WPS）与差异修正
-- [ ] DLL 打包、版本信息、许可证声明（MuPDF、zlib、替换字体）与第三方声明
-- [ ] 集成指南、限制清单、已知问题文档；API 冻结检查
-- [ ] 错误注入与健壮性测试（畸形/超大/截断/压缩炸弹类样本、模糊测试）
-- [ ] 最终验收语料通过校准后的阈值；D 级清零；交付物齐全
+- [x] 书签（Outline/大纲）输出：PDF 大纲树映射 `Document.xml/Outlines`（`Goto/Dest` + 嵌套子节点，D-44）
+- [x] 链接注释与元数据（标题/作者/创建修改时间等）映射到 `DocInfo`：`OFD.xml/DocInfo` 与 `Doc_0/Annotations*`（URI/Goto，页范围重映射）；新增 `structure.pdf` 夹具与单测/ABI 测试
+- [x] 性能与内存基线与优化：记录典型小文档与 943 页/2143 页大文档基线（见 `docs/quality-baseline.md`）；未做并行/流式写出（列入限制清单）
+- [x] 多阅读器兼容性矩阵（数科、福昕、WPS）：按 D-37 取消，保留 OFDRW 2.5.5 / zc310 0.3.2 / 18 XSD 交叉验证结论与 OFDRW 径向渐变局限登记
+- [x] DLL 打包、版本信息、许可证声明（MuPDF、zlib、替换字体）与第三方声明：版本资源 0.1.0.0、CMake install、`tools/package_deliverable.ps1`、`docs/third-party-notices.md`
+- [x] 集成指南、限制清单、已知问题文档；API 冻结检查：`docs/08`、`docs/09`；导出符号 6 个、options 56 字节、报告侧车路径校验通过
+- [x] 错误注入与健壮性测试：新增 `ofdium.robustness`（空/截断/损坏/超大流声明与 120 组确定性损坏输入）
+- [x] 最终验收语料通过校准后的阈值；D 级清零；交付物齐全：固定样本 31 份（30 非加密）度量 30/30 通过，grade A21/B6/C5/D0，XSD + zc310 strict 全通过；Release/Debug ctest 5/5
 
 ## P6 长尾与可选方向（不承诺日期）
 

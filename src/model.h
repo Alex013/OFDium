@@ -147,6 +147,40 @@ struct PageWarning {
     std::string message;
 };
 
+// 页面链接注释（矩形为页面 mm，左上原点）。target_page 为 0 起始源页序号。
+struct LinkAnnot {
+    double rect[4] = {0, 0, 0, 0};
+    bool has_uri = false;
+    std::string uri;
+    bool has_goto = false;
+    int target_page = -1;
+};
+
+// P5 文档结构：元数据与书签（outline target 为 0 起始源页序号）。
+struct DocumentMetadata {
+    std::string title;
+    std::string author;
+    std::string subject;
+    std::string keywords;
+    std::string creator;
+    std::string creation_date;
+    std::string mod_date;
+};
+
+struct OutlineNode {
+    std::string title;
+    bool has_uri = false;
+    std::string uri;
+    bool has_goto = false;
+    int target_page = -1;
+    std::vector<OutlineNode> children;
+};
+
+struct DocumentExtras {
+    DocumentMetadata metadata;
+    std::vector<OutlineNode> outline;
+};
+
 struct FontUsage {
     std::string name;
     std::string strategy = "system_reference";  // embedded / system_reference / substituted / outlined
@@ -193,6 +227,7 @@ struct PageIR {
     std::vector<TextOp> texts;
     std::vector<ImageOp> images;
     std::vector<ShadingOp> shadings;
+    std::vector<LinkAnnot> links;  // 页面链接注释
     std::vector<OpRef> z_order;  // 绘制顺序（从底到顶）
     std::vector<std::vector<ClipPath>> clip_sets;
 

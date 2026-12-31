@@ -385,6 +385,72 @@ int main()
         CHECK(xml.find("CTM=\"1 0 0 -1 ") != std::string::npos);
         CHECK(xml.find("DeltaX=\"5\"") != std::string::npos);
     }
+    {
+        // P5：元数据、书签 Outlines、链接注释 Annotations 与独立分页注释文件。
+        model::PageIR p0;
+        p0.width_mm = 100.0;
+        p0.height_mm = 100.0;
+        model::LinkAnnot uri_link;
+        uri_link.rect[0] = 10.0;
+        uri_link.rect[1] = 20.0;
+        uri_link.rect[2] = 40.0;
+        uri_link.rect[3] = 30.0;
+        uri_link.has_uri = true;
+        uri_link.uri = "https://example.com/?a=1&b=2";
+        p0.links.push_back(uri_link);
+        model::PageIR p1 = p0;
+        p1.links.clear();
+        model::LinkAnnot goto_link;
+        goto_link.rect[0] = 5.0;
+        goto_link.rect[1] = 5.0;
+        goto_link.rect[2] = 25.0;
+        goto_link.rect[3] = 15.0;
+        goto_link.has_goto = true;
+        goto_link.target_page = 0;
+        p1.links.push_back(goto_link);
+
+        model::DocumentExtras extras;
+        extras.metadata.title = "T & <doc>";
+        extras.metadata.author = "Author";
+        extras.metadata.keywords = "one, two; three";
+        extras.metadata.creation_date = "D:20240102030405+08'00'";
+        extras.metadata.mod_date = "2024-06-07";
+        model::OutlineNode ch;
+        ch.title = "Chapter 1";
+        ch.has_goto = true;
+        ch.target_page = 0;
+        model::OutlineNode ext;
+        ext.title = "External";
+        ext.has_uri = true;
+        ext.uri = "https://example.com/?a=1&b=2";
+        ch.children.push_back(ext);
+        extras.outline.push_back(ch);
+
+        const ofd::WriteResult r = ofd::build_ofd({p0, p1}, "0123456789abcdef0123456789abcdef", extras);
+        CHECK(r.ok);
+        std::string ofd_xml;
+        CHECK(zip_entry(r.bytes, "OFD.xml", ofd_xml));
+        CHECK(ofd_xml.find("<ofd:Title>T &amp; &lt;doc&gt;</ofd:Title>") != std::string::npos);
+        CHECK(ofd_xml.find("<ofd:CreationDate>2024-01-02</ofd:CreationDate>") != std::string::npos);
+        CHECK(ofd_xml.find("<ofd:ModDate>2024-06-07</ofd:ModDate>") != std::string::npos);
+        CHECK(ofd_xml.find("<ofd:Keyword>one</ofd:Keyword><ofd:Keyword>two</ofd:Keyword><ofd:Keyword>three</ofd:Keyword>") !=
+              std::string::npos);
+        std::string doc_xml;
+        CHECK(zip_entry(r.bytes, "Doc_0/Document.xml", doc_xml));
+        CHECK(doc_xml.find("<ofd:Outlines><ofd:OutlineElem Title=\"Chapter 1\">") != std::string::npos);
+        CHECK(doc_xml.find("<ofd:OutlineElem Title=\"External\">") != std::string::npos);
+        CHECK(doc_xml.find("<ofd:Annotations>Annotations.xml</ofd:Annotations>") != std::string::npos);
+        std::string annots_xml;
+        CHECK(zip_entry(r.bytes, "Doc_0/Annotations.xml", annots_xml));
+        CHECK(annots_xml.find("<ofd:FileLoc>Annotations/Page_0.xml</ofd:FileLoc>") != std::string::npos);
+        std::string annot0;
+        CHECK(zip_entry(r.bytes, "Doc_0/Annotations/Page_0.xml", annot0));
+        CHECK(annot0.find("Type=\"Link\"") != std::string::npos);
+        CHECK(annot0.find("<ofd:URI URI=\"https://example.com/?a=1&amp;b=2\"/>") != std::string::npos);
+        std::string annot1;
+        CHECK(zip_entry(r.bytes, "Doc_0/Annotations/Page_1.xml", annot1));
+        CHECK(annot1.find("<ofd:Goto><ofd:Dest Type=\"Fit\" PageID=") != std::string::npos);
+    }
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d unit check(s) failed\n", g_failures);

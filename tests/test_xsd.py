@@ -38,6 +38,9 @@ def main(argv: list[str]) -> int:
         "vertical_text",
         "pattern_fill",
         "group_softmask",
+        "radial_shading_eccentric",
+        "cmyk_jpeg",
+        "structure",
     ]
     for name in fixtures:
         pdf = repo_root / "tests" / "data" / f"{name}.pdf"

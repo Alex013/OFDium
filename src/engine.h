@@ -30,6 +30,10 @@ public:
 
     const DocumentInfo& info() const;
 
+    // P5：文档元数据与书签（outline 目标页为 0 起始源页序号）。
+    model::DocumentMetadata metadata() const;
+    std::vector<model::OutlineNode> outline() const;
+
     // 读取页面几何（pt，已应用 CropBox/旋转，左上原点）。
     bool page_box_pt(int page_index, double box[4], EngineError& error) const;
 

@@ -562,6 +562,29 @@ int main()
         CHECK(type3_report.find("\"mode\": \"raster_fallback\"") != std::string::npos);
     }
 
+    // 5.4) P5：元数据、书签、链接注释与页范围重映射。
+    {
+        char err[512] = {0};
+        const std::filesystem::path in = data_dir() / "structure.pdf";
+        const std::filesystem::path out = work / "structure.ofd";
+        ofdium_options opt;
+        ofdium_options_init(&opt);
+        CHECK(convert(in, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+        CHECK(starts_with_pk(out));
+        CHECK(std::filesystem::exists(report_for(out)));
+        const std::string report = read_text(report_for(out));
+        CHECK(report.find("\"pages_total\": 2") != std::string::npos);
+        CHECK(report.find("\"pages_vector\": 2") != std::string::npos);
+
+        // 仅输出第 2 页：内部跳转到第 1 页的链接被丢弃，输出仍合法生成。
+        ofdium_options_init(&opt);
+        opt.first_page = 2;
+        opt.last_page = 2;
+        const std::filesystem::path range_out = work / "structure_p2.ofd";
+        CHECK(convert(in, range_out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+        CHECK(read_text(report_for(range_out)).find("\"selected_pages\": 1") != std::string::npos);
+    }
+
     // 6) 页范围、密码、IO/OPEN_PDF。
     {
         char err[512] = {0};

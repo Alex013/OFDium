@@ -147,6 +147,17 @@ build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
 - 镜像文字样本 `corpus/11.pdf`（6 页，SimSun 系统引用）：OFD 全矢量输出，OFDRW 平均/最大 1.99%/2.69%、MAE 1.13；zc310 5.15%/6.20%、MAE 4.80（单一样本，环境字体与渲染器差异未进一步归类）。
 - 仍保留显式回退：非 Normal 混合模式、组 alpha<1/挖空组、退化/描边裁剪；待后续处理：大文件超时（性能/预算）、Pattern/软蒙版、图像编码长尾。
 
+### P5 最终交付基线与验收（2027-01-01，D-44）
+
+- 固定样本 31 份（30 非加密 + 1 加密）：`python tools/ofdium_metrics.py --out out/metrics_final` **30/30 通过**；全部 18 XSD valid、zc310 strict valid；结构等级合计 **A=21、B=6、C=5、D=0**（D 级清零）。
+- 新增结构夹具 `structure.pdf`（2 页，中文元数据、2 级书签、URI 链接 + 内部 Goto 链接）：OFD 输出通过 18 XSD 与 zc310 strict；OFDRW 1.19%/最大 1.22%/MAE 1.73、zc310 1.13%/最大 1.24%/MAE 1.29；`OFD.xml` 含 Title/Author/Subject/Keywords/CreationDate/ModDate，`Document.xml` 含嵌套 `Outlines` 与 `Annotations` 入口，`Annotations/Page_0.xml`/`Page_1.xml` 含 URI/Goto 动作；页范围裁剪时内部跳转正确过滤。
+- 测试：Release 与 Debug `ctest` 均为 **5/5 通过**（unit / abi / robustness / c_consumer / xsd）；`ofdium.robustness` 覆盖空文件、截断、随机损坏与超大长度声明。
+- 交付检查：`OFDium.dll` 版本资源 0.1.0.0；`dumpbin /exports` 仅 6 个 `ofdium_*` 符号；`tools/package_deliverable.ps1` 生成 `out/deliverables/OFDium-0.1.0-win-x64/` 与 zip（bin/lib/include/share/doc）。
+- 性能基线（本机 Release，`--mode auto`）：
+  - `simple.pdf`（2 页）/`structure.pdf`（2 页）：< 0.1 s；
+  - `corpus/5M.pdf`（943 页，全矢量）：约 3 分 40 秒，输出约 7.41 MB，报告 A=943、无回退；
+  - `corpus/30M.pdf`（2143 页）：分钟级批处理任务（未纳入自动测试）；未实现并行页处理与流式写出，列为已知限制。
+
 #### P4 收尾汇总（2027-01-01）
 
 - 固定样本 30 份（29 非加密 + 1 加密），`python tools/ofdium_metrics.py --out out/metrics_p4_final` **29/29 通过**：全部 18 XSD valid、zc310 strict valid。

@@ -156,6 +156,116 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
     return std::unique_ptr<Document>(new Document(std::move(impl)));
 }
 
+namespace {
+
+std::string lookup_meta_string(fz_context* ctx, fz_document* doc, const char* key)
+{
+    std::vector<char> buf(2048, 0);
+    int needed = -1;
+    bool ok = false;
+    fz_try(ctx) {
+        needed = fz_lookup_metadata(ctx, doc, key, buf.data(), static_cast<int>(buf.size()));
+        ok = needed >= 0;
+    }
+    fz_catch(ctx) {
+        ok = false;
+    }
+    if (!ok || needed <= 0) return {};
+    if (static_cast<size_t>(needed) >= buf.size()) {
+        buf.assign(static_cast<size_t>(needed) + 1, 0);
+        ok = false;
+        fz_try(ctx) {
+            needed = fz_lookup_metadata(ctx, doc, key, buf.data(), static_cast<int>(buf.size()));
+            ok = needed >= 0;
+        }
+        fz_catch(ctx) {
+            ok = false;
+        }
+        if (!ok) return {};
+    }
+    size_t len = 0;
+    while (len < buf.size() && buf[len] != '\0') ++len;
+    return std::string(buf.data(), len);
+}
+
+void append_outline_nodes(fz_context* ctx, fz_document* doc, int page_count, const fz_outline* node,
+                          std::vector<model::OutlineNode>& out, int depth)
+{
+    if (depth > 32) return;
+    int count = 0;
+    for (const fz_outline* cur = node; cur != nullptr && count < 20000; cur = cur->next, ++count) {
+        model::OutlineNode item;
+        item.title = cur->title != nullptr ? cur->title : "";
+        const std::string uri = cur->uri != nullptr ? cur->uri : "";
+        if (cur->page.page >= 0 && cur->page.page < page_count) {
+            item.has_goto = true;
+            item.target_page = cur->page.page;
+        }
+        else if (!uri.empty()) {
+            if (uri[0] == '#') {
+                fz_location loc{-1, -1};
+                float x = 0.0f;
+                float y = 0.0f;
+                fz_try(ctx) {
+                    loc = fz_resolve_link(ctx, doc, uri.c_str(), &x, &y);
+                }
+                fz_catch(ctx) {
+                    loc.page = -1;
+                }
+                if (loc.page >= 0 && loc.page < page_count) {
+                    item.has_goto = true;
+                    item.target_page = loc.page;
+                }
+            }
+            else {
+                item.has_uri = true;
+                item.uri = uri;
+            }
+        }
+        if (cur->down != nullptr) {
+            append_outline_nodes(ctx, doc, page_count, cur->down, item.children, depth + 1);
+        }
+        // 保留有动作的节点；无动作但有子节点的分组标题也保留。
+        if (item.has_goto || item.has_uri || !item.children.empty()) {
+            out.push_back(std::move(item));
+        }
+    }
+}
+
+}  // namespace
+
+model::DocumentMetadata Document::metadata() const
+{
+    model::DocumentMetadata md;
+    fz_context* ctx = impl_->ctx;
+    md.title = lookup_meta_string(ctx, impl_->doc, FZ_META_INFO_TITLE);
+    md.author = lookup_meta_string(ctx, impl_->doc, FZ_META_INFO_AUTHOR);
+    md.subject = lookup_meta_string(ctx, impl_->doc, FZ_META_INFO_SUBJECT);
+    md.keywords = lookup_meta_string(ctx, impl_->doc, FZ_META_INFO_KEYWORDS);
+    md.creator = lookup_meta_string(ctx, impl_->doc, FZ_META_INFO_CREATOR);
+    md.creation_date = lookup_meta_string(ctx, impl_->doc, FZ_META_INFO_CREATIONDATE);
+    md.mod_date = lookup_meta_string(ctx, impl_->doc, FZ_META_INFO_MODIFICATIONDATE);
+    return md;
+}
+
+std::vector<model::OutlineNode> Document::outline() const
+{
+    std::vector<model::OutlineNode> out;
+    fz_context* ctx = impl_->ctx;
+    fz_outline* root = nullptr;
+    fz_try(ctx) {
+        root = fz_load_outline(ctx, impl_->doc);
+    }
+    fz_catch(ctx) {
+        root = nullptr;
+    }
+    if (root != nullptr) {
+        append_outline_nodes(ctx, impl_->doc, impl_->info.page_count, root, out, 0);
+    }
+    fz_drop_outline(ctx, root);
+    return out;
+}
+
 bool Document::page_box_pt(int page_index, double box[4], EngineError& error) const
 {
     PageGuard guard{impl_->ctx};

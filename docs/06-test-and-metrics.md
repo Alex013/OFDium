@@ -188,6 +188,6 @@ PDF 侧渲染：使用固定版本 MuPDF 的 draw device，按同一页面范围
 ## 12. 当前状态
 
 - P1 首份基线见 `docs/quality-baseline.md`；P2 矢量主链路（旋转、渐变、裁剪/SMask/ImageMask、颜色转换、TrueType 字体嵌入、报告分级）已完成，P2 增量基线已追加到同一文档。
-- 固定样本增至 30 份（29 份非加密 + 1 份加密）；`tools/ofdium_metrics.py` 已完整跑通 29/29（18 XSD + zc310 strict + OFDRW/zc310 视觉对比）。文本抽取/位置误差指标按 D-39 后置。
+- 固定样本增至 31 份（30 份非加密 + 1 份加密）；`tools/ofdium_metrics.py` 已完整跑通 30/30（18 XSD + zc310 strict + OFDRW/zc310 视觉对比）。文本抽取/位置误差指标按 D-39 后置。
 - P1 遗留项中语料库扩充与商业阅读器抽检矩阵暂缓；其余度量脚本、XSD 直接校验和 ABI/clang-cl 回归已完成。
-- P2/P3 已完成；下一步 P4 高级图形与回退判定完善。
+- P2/P3/P4/P5 已完成（2027-01-01）：最终固定样本 31 份（30 非加密）度量 30/30 通过，Release/Debug ctest 5/5（unit/abi/robustness/c_consumer/xsd），grade A21/B6/C5/D0；交付打包与集成/限制文档见 `docs/08`、`docs/09`。
