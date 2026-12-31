@@ -48,8 +48,8 @@ extern "C" {
 #define OFDIUM_VERSION_PATCH 0u
 #define OFDIUM_VERSION_STRING "0.1.0"
 
-/* 状态码：数值稳定，只追加，不重排。 */
-typedef enum ofdium_status {
+/* 错误码：数值稳定，只追加，不重排；OFDIUM_OK=0 表示无错误。 */
+typedef enum ofdium_error_code {
     OFDIUM_OK = 0,
     OFDIUM_ERR_INVALID_ARGUMENT = 1,
     OFDIUM_ERR_IO = 2,
@@ -62,7 +62,7 @@ typedef enum ofdium_status {
     OFDIUM_ERR_BUDGET_EXCEEDED = 9,
     OFDIUM_ERR_OUT_OF_MEMORY = 10,
     OFDIUM_ERR_INTERNAL = 11
-} ofdium_status;
+} ofdium_error_code;
 
 /* 转换模式。 */
 typedef enum ofdium_mode {
@@ -144,7 +144,7 @@ OFDIUM_API void OFDIUM_CALL ofdium_options_init(ofdium_options* options);
 OFDIUM_API void OFDIUM_CALL ofdium_callbacks_init(ofdium_callbacks* callbacks);
 OFDIUM_API uint32_t OFDIUM_CALL ofdium_abi_version(void);
 OFDIUM_API const char* OFDIUM_CALL ofdium_version_string(void);
-OFDIUM_API const char* OFDIUM_CALL ofdium_status_string(ofdium_status status);
+OFDIUM_API const char* OFDIUM_CALL ofdium_error_string(ofdium_error_code error_code);
 
 /*
  * 文件转文件：
@@ -153,7 +153,7 @@ OFDIUM_API const char* OFDIUM_CALL ofdium_status_string(ofdium_status status);
  *   输出先写到输出目录下的临时文件，成功后原子替换 utf8_ofd_path；
  *   失败或取消不产生/不修改目标文件。
  */
-OFDIUM_API ofdium_status OFDIUM_CALL ofdium_convert_file(
+OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
     const char* utf8_pdf_path,
     const char* utf8_ofd_path,
     const ofdium_options* options,
@@ -239,12 +239,12 @@ OFDIUM_API ofdium_status OFDIUM_CALL ofdium_convert_file(
 - 所有指针字段只在调用期间被库读取，函数返回后不保留。
 - 参数校验失败时（除 `report_path` 本身非法等无法安全写报告的情况外）不写报告；无法写 `error_message` 的情况（NULL 缓冲且 size>0）直接返回 `INVALID_ARGUMENT`。
 
-### 3.3 状态码、状态字符串与错误信息
+### 3.3 错误码与错误信息
 
-- 返回值为总状态；`OFDIUM_OK` 表示输出已成功提交（文件原子替换完成）。报告写失败不改变状态。
-- `ofdium_status_string(status)` 返回静态字符串，非法枚举值返回 `"UNKNOWN"`。
+- 返回值为总错误码；`OFDIUM_OK`（0）表示无错误、输出已成功提交（文件原子替换完成）；非 0 表示失败或取消。报告写失败不改变返回值。
+- `ofdium_error_string(error_code)` 返回静态字符串，非法枚举值返回 `"UNKNOWN"`。
 
-| 数值 | 枚举 | `status_string` / 报告 `status` | 触发条件 |
+| 数值 | 枚举 | `error_string` / 报告 `error` | 触发条件 |
 |---:|---|---|---|
 | 0 | `OFDIUM_OK` | `OK` | 成功提交输出 |
 | 1 | `OFDIUM_ERR_INVALID_ARGUMENT` | `INVALID_ARGUMENT` | 空指针、`struct_size` 不符、非法枚举、`flags != 0`、页码范围/DPI/质量非法、输入输出/report 路径冲突、非法 UTF-8 等 |
@@ -262,8 +262,8 @@ OFDIUM_API ofdium_status OFDIUM_CALL ofdium_convert_file(
 - `error_message` 语义：
   - 当 `error_message == NULL` 时，`error_message_size` 必须为 0；否则返回 `INVALID_ARGUMENT`。
   - 当 `error_message != NULL` 且 `error_message_size > 0` 时：成功写入空串；失败/取消写入以 `\0` 结尾的 UTF-8 英文可读信息（超长截断，保证 NUL 结尾）；`error_message_size == 0` 时不写入。
-  - 错误信息不作为稳定契约；稳定判断依据为状态码与报告原因码。错误信息开头建议包含状态名（如 `[OPEN_PDF] cannot open ...`），便于日志定位。
-- 校验顺序（同时存在多个问题时返回第一个命中）：`error_message` 参数一致性 → `options` 结构/枚举/范围 → `callbacks` 结构 → 调用的输入/输出路径与指针约束 → UTF-8 校验 → 打开 PDF。同一 `INVALID_ARGUMENT` 下具体信息可能随实现调整，但状态码一致。
+  - 错误信息不作为稳定契约；稳定判断依据为错误码与报告原因码。错误信息开头建议包含错误码名（如 `[OPEN_PDF] cannot open ...`），便于日志定位。
+- 校验顺序（同时存在多个问题时返回第一个命中）：`error_message` 参数一致性 → `options` 结构/枚举/范围 → `callbacks` 结构 → 调用的输入/输出路径与指针约束 → UTF-8 校验 → 打开 PDF。同一 `INVALID_ARGUMENT` 下具体信息可能随实现调整，但错误码一致。
 
 ### 3.4 模式、字体策略与回退
 
@@ -299,7 +299,7 @@ OFDIUM_API ofdium_status OFDIUM_CALL ofdium_convert_file(
 {
   "schema": "ofdium.report/1",
   "tool": { "name": "OFDium", "version": "0.1.0", "mupdf_version": "1.28.7" },
-  "result": { "status": "OK", "status_code": 0, "message": "" },
+  "result": { "error": "OK", "error_code": 0, "message": "" },
   "input": { "page_count": 12, "selected_pages": 12, "first_page": 1, "last_page": 12, "encrypted": false },
   "output": { "pages_written": 12, "byte_size": 345678 },
   "options": {
@@ -351,7 +351,7 @@ OFDIUM_API ofdium_status OFDIUM_CALL ofdium_convert_file(
 |---|---|
 | `schema` | 固定 `"ofdium.report/1"` |
 | `tool.name/version/mupdf_version` | 固定 `"OFDium"`、`ofdium_version_string()`、MuPDF 版本 `"1.28.7"` |
-| `result.status` / `status_code` / `message` | 与 C API 返回值及错误信息一致；成功时 `message` 为空串；失败/取消时尽量保留已生成的摘要信息 |
+| `result.error` / `error_code` / `message` | 与 C API 返回值及错误信息一致（`error` 为错误码稳定的英文名，如 `"OK"`/`"OPEN_PDF"`；`error_code` 为数值）；成功时 `message` 为空串；失败/取消时尽量保留已生成的摘要信息 |
 | `input.page_count` / `selected_pages` / `first_page` / `last_page` | 源 PDF 总页数、选中页数、解析后的 1 起始首尾页；打开失败时页数字段为 0 |
 | `input.encrypted` | 源 PDF 带加密字典（即使无口令或 owner 口令无密码打开）为 true |
 | `output.pages_written` / `byte_size` | 成功时为已提交页数与最终 OFD 字节数；失败/取消时为已写出页数（0）与 0 |
@@ -387,7 +387,7 @@ OFDIUM_API ofdium_status OFDIUM_CALL ofdium_convert_file(
 
 ### 3.9 文件原子性、路径与临时文件
 
-- 文件输入：路径必须是可读文件；不存在/不可读/打开失败按状态码区分（路径不存在/无法访问 → `IO`；文件内容不是合法 PDF → `OPEN_PDF`）。
+- 文件输入：路径必须是可读文件；不存在/不可读/打开失败按错误码区分（路径不存在/无法访问 → `IO`；文件内容不是合法 PDF → `OPEN_PDF`）。
 - 文件输出：
   - 先在输出目标所在目录创建临时文件（命名由库生成，含 PID/序号/随机或单调后缀，不位于用户可控子路径），完整写出并关闭/刷新后再原子替换目标文件（Windows `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 或等价实现）。
   - 成功前目标文件保持原状（若存在）；失败/取消删除临时文件；不创建空目标文件。
@@ -427,7 +427,7 @@ OFDIUM_API ofdium_status OFDIUM_CALL ofdium_convert_file(
   - 需要口令且 `password == NULL` → `PASSWORD_REQUIRED`；提供口令但认证失败 → `WRONG_PASSWORD`；`password` 非 `NULL` 且为空串视为已提供空口令尝试。
   - 无用户口令（仅 owner 口令）可无密码打开，`input.encrypted = true`。
 - 分析/转换页数范围：打开后若 `first_page`/`last_page` 超出实际页数或解析后不合法 → `INVALID_ARGUMENT`（写报告，`input.page_count` 已知）。
-- 页面级可恢复失败（AUTO）：产出回退页并继续；若回退也失败则整次返回相应致命状态（`BUDGET_EXCEEDED` 等），保留已完成页的报告摘要但输出不提交。
+- 页面级可恢复失败（AUTO）：产出回退页并继续；若回退也失败则整次返回相应致命错误码（`BUDGET_EXCEEDED` 等），保留已完成页的报告摘要但输出不提交。
 - 取消：
   - 在任一进度回调返回非 0 后进入取消流程；不得再调用进度回调；允许触发 ERROR 日志和写报告；清理全部临时文件；返回 `OFDIUM_ERR_CANCELLED`。
   - 在 `FINALIZING` 或 `WRITING_REPORT` 阶段取消：若输出已提交（原子替换完成）则不再可取消，按成功返回；因此最终提交前的最后一个取消检查点必须在提交前。提交后 `on_progress(WRITING_REPORT)` 即使返回非 0 也只是忽略或按约定不再影响 `OK`（实现须固定并测试，建议：提交后不再接受取消，进度回调仅在 `FINALIZING` 之前检查返回值）。

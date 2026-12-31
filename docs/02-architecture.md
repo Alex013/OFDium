@@ -134,7 +134,7 @@ ResourceTable
 
 ## 6. 错误模型、取消与原子性
 
-- **内部错误类型**：`Error { status（对应 C ABI 状态码）, stage, page_index（可选）, reason_code（可选）, message（英文可读） }`。`engine` 内用 `fz_try/fz_catch` 把 MuPDF 错误转换为内部错误，其余模块用返回值/异常在内部表达，**仅在 `abi` 边界统一捕获**，不跨 DLL 边界抛异常。
+- **内部错误类型**：`Error { error_code（对应 C ABI 错误码）, stage, page_index（可选）, reason_code（可选）, message（英文可读） }`。`engine` 内用 `fz_try/fz_catch` 把 MuPDF 错误转换为内部错误，其余模块用返回值/异常在内部表达，**仅在 `abi` 边界统一捕获**，不跨 DLL 边界抛异常。
 - **错误分级**：
   - 致命错误：无法打开输入、口令错误、输出 I/O 失败、预算无法满足、内部错误 → 终止转换，返回非成功状态；
   - 可恢复（仅 `AUTO`）：页面命中回退规则、单页矢量写出失败、单页光栅化超预算（先尝试降低 DPI 至下限并告警）→ 按策略降级并继续；
