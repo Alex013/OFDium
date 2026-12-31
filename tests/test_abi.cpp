@@ -456,6 +456,10 @@ int main()
         const std::string cmyk_image_report = convert_expect_vector("cmyk_image", "COLOR_CONVERTED");
         CHECK(cmyk_image_report.find("\"IMAGE_REENCODED\"") != std::string::npos);
         CHECK(cmyk_image_report.find("\"grade\": \"B\"") != std::string::npos);
+        const std::string cmyk_jpeg_report = convert_expect_vector("cmyk_jpeg", "COLOR_CONVERTED");
+        CHECK(cmyk_jpeg_report.find("\"IMAGE_REENCODED\"") != std::string::npos);
+        CHECK(cmyk_jpeg_report.find("\"grade\": \"B\"") != std::string::npos);
+        CHECK(cmyk_jpeg_report.find("IMAGE_DECODE_FALLBACK") == std::string::npos);
         const std::string indexed_report = convert_expect_vector("indexed_image", "COLOR_CONVERTED");
         CHECK(indexed_report.find("\"grade\": \"B\"") != std::string::npos);
         const std::string font_report = convert_expect_vector("embedded_font", "");

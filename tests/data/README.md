@@ -33,5 +33,6 @@
 | `rotated_text.pdf` | 1 页，0°/90°/180°/270° 四个文本方向 + 路径 | 任意角度旋转文字 |
 | `rotated_image.pdf` | 1 页，JPEG 图片旋转 30° 放置 | 旋转图片 `ImageObject CTM` |
 | `radial_shading_eccentric.pdf` | 1 页，径向渐变经旋转+非均匀缩放（椭圆 `Eccentricity/Angle`） | P4 径向渐变完整参数映射 |
+| `cmyk_jpeg.pdf` | 1 页，DeviceCMYK JPEG（DCTDecode）图像 | P4 图像编码长尾：CMYK JPEG 解码转 RGB PNG 重编码 |
 
 > 生成方式：各样本由最小 PDF 对象脚本生成（PDF 1.4，必要流使用 FlateDecode）；`encrypted_rc4.pdf` 用 pypdf（RC4-128）生成；`embedded_font.pdf` 嵌入 Noto Emoji Regular TrueType 字体；`cff_opentype.pdf`/`cff_raw.pdf` 提取自 Noto Sans Regular OTF；`vertical_text.pdf` 与 `cjk_substitute.pdf` 仅编码/WMode 不同。样本体积均很小，可随仓库分发。

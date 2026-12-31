@@ -1162,22 +1162,30 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
             }
             else if (pix != nullptr) {
                 fz_try(ctx) {
+                    // 长尾图像（CMYK/ICC/Indexed/CCITT/JBIG2/JPX 等）统一解码后重编码为 PNG；
+                    // 非 RGB/灰度像素先显式转换到 RGB，避免把 CMYK 等多通道样本直接交给 PNG。
                     fz_pixmap* encode_pix = pix;
-                    const int pw = pix->w;
-                    const int ph = pix->h;
+                    if (pix->colorspace != fz_device_rgb(ctx) && pix->colorspace != fz_device_gray(ctx)) {
+                        rgb = fz_convert_pixmap(ctx, pix, fz_device_rgb(ctx), nullptr, nullptr,
+                                                fz_default_color_params, pix->alpha ? 1 : 0);
+                        if (rgb != nullptr) encode_pix = rgb;
+                    }
+                    const int pw = encode_pix->w;
+                    const int ph = encode_pix->h;
                     const int max_dim = std::max(pw, ph);
                     // OFDRW 对极小图像做双线性放大；对 <=16px 的像素图做最近邻整数放大，
                     // 保持视觉比例不变并避免高对比小图被模糊（zc310 仍按最近邻匹配）。
                     if (max_dim > 0 && max_dim <= 16) {
                         const int factor = (256 + max_dim - 1) / max_dim;
-                        scaled = fz_new_pixmap(ctx, pix->colorspace, pw * factor, ph * factor, nullptr, pix->alpha);
-                        const int pn = pix->n;
-                        const unsigned char* ps = fz_pixmap_samples(ctx, pix);
+                        scaled = fz_new_pixmap(ctx, encode_pix->colorspace, pw * factor, ph * factor, nullptr,
+                                               encode_pix->alpha);
+                        const int pn = encode_pix->n;
+                        const unsigned char* ps = fz_pixmap_samples(ctx, encode_pix);
                         unsigned char* ds = fz_pixmap_samples(ctx, scaled);
                         for (int y = 0; y < ph; ++y) {
                             for (int x = 0; x < pw; ++x) {
                                 const unsigned char* sp =
-                                    ps + static_cast<size_t>(y) * static_cast<size_t>(pix->stride) +
+                                    ps + static_cast<size_t>(y) * static_cast<size_t>(encode_pix->stride) +
                                     static_cast<size_t>(x) * static_cast<size_t>(pn);
                                 for (int dy = 0; dy < factor; ++dy) {
                                     unsigned char* drow =
