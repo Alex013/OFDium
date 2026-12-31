@@ -1,6 +1,6 @@
 # 05 DLL 接口设计（OFDium C ABI v1 评审稿）
 
-> 状态：**v0.2 评审稿（2026-12-31，待用户审核冻结）**。P1 阶段先冻结本 C ABI 与公开头文件，再开始正式实现。
+> 状态：**v1.0 已冻结（2026-12-31，用户确认按当前功能进入 P1）**。P1 阶段据此创建公开头文件与正式实现，不再变更既有字段/枚举/函数语义；后续扩展只能追加（D-28）。
 >
 > 交付物命名：动态库 `OFDium.dll`、导入库 `OFDium.lib`、公开头文件 `include/ofdium/ofdium.h`（唯一对外头文件，可被纯 C99 与 C++ 直接包含）。公开 ABI 符号统一前缀 `ofdium_` / `OFDIUM_`；报告 schema 为 `ofdium.report/1`，`tool.name` 为 `"OFDium"`。仓库目录名 `Pdf2Ofd` 继续作为项目代号保留（D-24）。
 
@@ -450,7 +450,9 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 8. **导出符号与 ABI**：DLL 仅导出 6 个规定函数；导入库可被纯 C 工程链接；Release 与 Debug 行为一致；无 C++ 名称修饰泄漏。
 9. **多阅读器/校验**：生成 OFD 通过严格 XSD/校验器，OFDRW 与 zc310 渲染可打开；商业阅读器抽检纳入 P1 基线样本。
 
-## 6. 待审核确认项（请逐项确认或提出修改）
+## 6. 已确认项（v1.0 冻结，D-28）
+
+以下 13 项均已按用户评审意见确认并冻结：
 
 1. **命名**：`OFDium.dll` / `OFDium.lib` / `include/ofdium/ofdium.h`，C ABI 前缀 `ofdium_` / `OFDIUM_`，报告 `ofdium.report/1` 与 `tool.name="OFDium"`。（已按用户指定 DLL 名为 `OFDium` 推导，请确认 API 前缀同步更名。）
 2. **options 布局**：相较 v0.1 草案重排字段为 64 字节（见 2.2）；v1 尚未发布，建议现在冻结此布局。
@@ -466,4 +468,4 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 12. **路径编码（D-26）**：路径参数命名为 `pdf_path`/`ofd_path`，使用普通窄字符（Windows 系统 ANSI 代码页 `CP_ACP`），不限制为 UTF-8；`password`、错误信息、日志与报告内容仍为 UTF-8。
 13. **C++ 命名空间（D-27）**：头文件在 C++ 编译时以 `namespace ofdium` 包裹声明（`ofdium::ofdium_*`），DLL 导出仍为 C 链接 `ofdium_*`；纯 C 调用方不受影响。
 
-> 确认以上各项后，本文件转为 v1.0 冻结版，随后创建公开头文件并进入 P1 工程骨架实现（CMake/Presets、DLL、pipeline、OFD writer、报告、测试）。
+> v1.0 已冻结（D-28）。公开头文件 `include/ofdium/ofdium.h` 与 P1 工程骨架按本文件实现；后续新增渲染/文字搜索等能力只能通过追加新函数/枚举值/结构体末尾字段实现，不破坏现有 ABI。

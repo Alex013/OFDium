@@ -1,0 +1,260 @@
+// OFDium 内部 IR：与 MuPDF、OFD XML 均无关，几何坐标统一为页面毫米（左上原点，Y 向下）。
+#pragma once
+
+#include <ofdium/ofdium.h>
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace ofdium::model {
+
+constexpr double kMmPerPt = 25.4 / 72.0;
+
+struct Rgb {
+    uint8_t r = 0;
+    uint8_t g = 0;
+    uint8_t b = 0;
+};
+
+struct PathCmd {
+    char op = 0;  // 'M' 移动, 'L' 直线, 'B' 三次贝塞尔, 'C' 闭合
+    int n = 0;
+    double p[6] = {0, 0, 0, 0, 0, 0};  // 页面绝对毫米坐标
+};
+
+// 捕获时的活动裁剪路径（页面绝对毫米坐标）。
+struct ClipPath {
+    std::vector<PathCmd> cmds;
+    bool even_odd = false;
+    double bbox[4] = {0, 0, 0, 0};  // x0 y0 x1 y1
+};
+
+struct StrokeStyle {
+    double line_width = 0.3;  // 页面毫米
+    int cap = 0;              // 0 butt, 1 round, 2 square
+    int join = 0;             // 0 miter, 1 round, 2 bevel
+    double miter = 10.0;
+    double dash_phase = 0.0;   // 页面毫米
+    std::vector<double> dashes;  // 页面毫米
+};
+
+struct PathOp {
+    std::vector<PathCmd> cmds;
+    int clip_set = -1;  // PageIR::clip_sets 索引；-1 无裁剪
+    bool fill = false;
+    bool stroke = false;
+    bool even_odd = false;
+    Rgb color;
+    double alpha = 1.0;
+    StrokeStyle stroke_style;
+    double bbox[4] = {0, 0, 0, 0};  // x0 y0 x1 y1（含描边外扩）
+};
+
+struct Glyph {
+    int gid = -1;
+    int ucs = -1;
+    double ox = 0.0;  // 字形原点，页面毫米
+    double oy = 0.0;
+};
+
+struct TextOp {
+    std::string font_name;
+    bool bold = false;
+    bool italic = false;
+    bool serif = false;
+    bool mono = false;
+    bool type3 = false;
+    double size = 0.0;  // 字号，页面毫米
+    Rgb color;
+    double alpha = 1.0;
+    bool fill = true;
+    bool stroke = false;
+    int clip_set = -1;
+    StrokeStyle stroke_style;
+    bool vertical = false;
+    bool rotated = false;
+    double bbox[4] = {0, 0, 0, 0};
+    std::vector<Glyph> glyphs;
+};
+
+struct ImageOp {
+    std::string format;  // "png" 或 "jpg"
+    std::string codec;   // "jpeg-passthrough" 或 "png-reencoded"
+    std::vector<uint8_t> bytes;
+    int width = 0;
+    int height = 0;
+    double rect[4] = {0, 0, 0, 0};  // x0 y0 x1 y1，页面毫米
+    double alpha = 1.0;
+    int clip_set = -1;
+    bool rotated = false;
+};
+
+enum class OpKind : uint8_t { Path = 0, Text = 1, Image = 2 };
+
+struct OpRef {
+    OpKind kind = OpKind::Path;
+    uint32_t index = 0;
+};
+
+struct Counts {
+    uint32_t paths = 0;
+    uint32_t fills = 0;
+    uint32_t strokes = 0;
+    uint32_t texts = 0;
+    uint32_t glyphs = 0;
+    uint32_t images = 0;
+    uint32_t clips = 0;
+    uint32_t stroke_clips = 0;
+    uint32_t text_clips = 0;
+    uint32_t image_clips = 0;
+    uint32_t shadings = 0;
+    uint32_t tiles = 0;
+    uint32_t groups = 0;
+    uint32_t nondefault_groups = 0;
+    uint32_t masks = 0;
+    uint32_t layers = 0;
+    uint32_t image_masks = 0;
+    uint32_t stroke_texts = 0;
+    uint32_t ignore_texts = 0;
+    uint32_t type3_texts = 0;
+    uint32_t rotated_texts = 0;
+    uint32_t rotated_images = 0;
+    uint32_t unmapped_unicode = 0;
+};
+
+struct PageIR {
+    // 源 PDF 页尺寸（pt，左上原点）与最终页面尺寸（mm）。
+    double box_pt[4] = {0, 0, 0, 0};
+    double width_mm = 0.0;
+    double height_mm = 0.0;
+
+    std::vector<PathOp> paths;
+    std::vector<TextOp> texts;
+    std::vector<ImageOp> images;
+    std::vector<OpRef> z_order;  // 绘制顺序（从底到顶）
+    std::vector<std::vector<ClipPath>> clip_sets;
+
+    Counts counts;
+    std::vector<std::string> fallback_reasons;  // 去重后的回退原因码
+    bool scan_page = false;
+
+    void add_fallback(std::string_view reason);
+    void push_path(PathOp&& op);
+    void push_text(TextOp&& op);
+    void push_image(ImageOp&& op);
+
+    uint32_t operation_count() const { return static_cast<uint32_t>(z_order.size()); }
+};
+
+struct RenderedImage {
+    int width = 0;
+    int height = 0;
+    std::string format;  // "png" 或 "jpg"
+    std::vector<uint8_t> bytes;
+};
+
+// 逻辑字体名规范化：去子集前缀、拆分 ,Bold/Italic 后缀、PostScript 名 → 常见族名。
+void canonicalize_font(std::string& name, bool& bold, bool& italic);
+
+// 供 OFD writer 与报告使用的图形单元操作引用与资源模型见上；报告模型如下。
+}  // namespace ofdium::model
+
+namespace ofdium::model {
+
+struct ReportFont {
+    std::string name;
+    std::string strategy = "system_reference";
+    bool subset = false;
+};
+
+struct ReportWarning {
+    std::string code;
+    bool has_page = false;
+    uint32_t page = 0;
+    std::string message;
+};
+
+struct ReportObjects {
+    uint32_t text = 0;
+    uint32_t paths = 0;
+    uint32_t images = 0;
+    uint32_t shadings = 0;
+    uint32_t clips = 0;
+};
+
+struct ReportPage {
+    uint32_t index = 0;
+    uint32_t source_page = 0;
+    std::string mode;
+    bool scan_page = false;
+    std::vector<std::string> fallback_reasons;
+    uint32_t raster_dpi = 0;
+    ReportObjects objects;
+    std::vector<ReportFont> fonts;
+    std::vector<ReportWarning> warnings;
+};
+
+struct ReportOptions {
+    std::string mode = "auto";
+    std::string font_policy = "auto";
+    uint32_t fallback_dpi = 300;
+    std::string fallback_format = "png";
+    uint32_t jpeg_quality = 90;
+    uint64_t max_raster_pixels = 64000000;
+    uint32_t max_ops_per_page = 2000000;
+};
+
+struct Report {
+    std::string schema = "ofdium.report/1";
+    std::string tool_name = "OFDium";
+    std::string tool_version = "0.1.0";
+    std::string mupdf_version = "1.28.7";
+    ofdium::ofdium_error_code error_code = OFDIUM_OK;
+    std::string error_message;
+    uint32_t page_count = 0;
+    uint32_t selected_pages = 0;
+    uint32_t first_page = 0;
+    uint32_t last_page = 0;
+    bool encrypted = false;
+    uint32_t pages_written = 0;
+    uint64_t byte_size = 0;
+    ReportOptions options;
+    std::vector<ReportPage> pages;
+    std::vector<ReportWarning> warnings;
+};
+
+}  // namespace ofdium::model
+
+namespace ofdium::report {
+
+std::string to_json(const model::Report& report);
+
+}  // namespace ofdium::report
+
+namespace ofdium::model::reason {
+
+inline constexpr const char* kType3Font = "TYPE3_FONT";
+inline constexpr const char* kVerticalText = "VERTICAL_TEXT";
+inline constexpr const char* kRotatedText = "ROTATED_TEXT";
+inline constexpr const char* kRotatedImage = "ROTATED_IMAGE";
+inline constexpr const char* kStrokeClip = "STROKE_CLIP";
+inline constexpr const char* kTextClip = "TEXT_CLIP";
+inline constexpr const char* kImageClip = "IMAGE_CLIP";
+inline constexpr const char* kSoftMask = "SOFT_MASK";
+inline constexpr const char* kPattern = "PATTERN";
+inline constexpr const char* kGroupTransparency = "GROUP_TRANSPARENCY";
+inline constexpr const char* kBlendMode = "BLEND_MODE";
+inline constexpr const char* kShading = "SHADING";
+inline constexpr const char* kUnmappedUnicode = "UNMAPPED_UNICODE";
+inline constexpr const char* kImageDecodeFallback = "IMAGE_DECODE_FALLBACK";
+inline constexpr const char* kPageBudgetExceeded = "PAGE_BUDGET_EXCEEDED";
+inline constexpr const char* kRasterDpiClamped = "RASTER_DPI_CLAMPED";
+inline constexpr const char* kRasterRenderFailed = "RASTER_RENDER_FAILED";
+inline constexpr const char* kVectorWriteFailed = "VECTOR_WRITE_FAILED";
+inline constexpr const char* kUnsupportedEvent = "UNSUPPORTED_EVENT";
+inline constexpr const char* kFontSystemReference = "FONT_SYSTEM_REFERENCE";
+
+}  // namespace ofdium::model::reason

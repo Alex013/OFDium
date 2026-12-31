@@ -162,42 +162,39 @@ ResourceTable
 
 默认值是起点，P1/P2 依据语料实测与峰值内存调整，并在 API 文档同步更新。
 
-## 9. 规划中的源码目录与构建目标
+## 9. 源码目录与构建目标（P1 实际布局）
+
+按用户要求，实现代码不按子模块拆成多个文件夹；`src/` 保持扁平，模块边界通过文件与接口约束体现（`engine.*`/`capture.*` 是唯一包含 MuPDF 头文件的实现单元）：
 
 ```
 Pdf2Ofd/
-├─ include/ofdium/ofdium.h        公开 C ABI（唯一对外头文件）
+├─ include/ofdium/ofdium.h      公开 C ABI（唯一对外头文件）
 ├─ src/
-│  ├─ abi/                        ofdium_abi（DLL 导出层）
-│  ├─ pipeline/                   转换编排、临时文件、原子替换
-│  ├─ engine/                     MuPDF 上下文、文档、捕获设备、字体/图像提取、回退渲染
-│  ├─ model/                      IR、资源表、原因码、选项（头文件为主）
-│  ├─ planner/                    页面规划与回退规则
-│  ├─ ofd/                        OFD 文档模型、XML 生成、资源池、ZIP 打包
-│  └─ report/                     降级报告生成
-├─ tests/
-│  ├─ unit/                       坐标、路径、DeltaX、资源去重、规划规则、报告契约
-│  ├─ integration/                PDF → OFD 端到端、XSD 校验、错误/取消路径
-│  └─ data/                       小型可分发固定样本
-├─ tools/
-│  ├─ cli/                        调试/批量转换命令行
-│  └─ metrics/                    基线度量与回归（开发期工具）
-├─ cmake/                         查找 MuPDF、辅助函数
+│  ├─ abi.cpp                   DLL 导出层：参数校验、错误缓冲、C ABI 映射
+│  ├─ pipeline.h/.cpp           单次转换编排、页循环、回退渲染、原子输出、报告落盘
+│  ├─ engine.h/.cpp             MuPDF 上下文/文档/页面加载、密码、渲染
+│  ├─ capture_internal.h        engine 内部 MuPDF 捕获接口（不对外）
+│  ├─ capture.cpp               自定义 fz_device：PageIR 捕获与字体族名解析
+│  ├─ model.h/.cpp              IR、原因码、报告模型、字体名规范化
+│  ├─ ofd_writer.h/.cpp         OFD XML/资源池/ID/确定性 ZIP（zlib DEFLATE）
+│  ├─ report.cpp                报告 JSON 序列化（ofdium.report/1）
+│  └─ platform.h/.cpp           Windows 宽字符路径/CP_ACP 转码、原子写、哈希
+├─ tests/                      test_unit.cpp、test_abi.cpp、c_consumer.c、data/（小型固定样本）
+├─ tools/ofdium_cli.cpp        调试 CLI（调用 DLL，不进入 DLL 运行时）
+├─ third_party/zlib/           内置 zlib 1.3.2（D-29）
 ├─ docs/
 ├─ CMakeLists.txt
-├─ CMakePresets.json
-└─ vcpkg.json
+└─ CMakePresets.json
 ```
 
-**目标划分（P1 落地）**：最终交付动态库目标 `OFDium`（`SHARED`，`PREFIX ""`，输出 `OFDium.dll`）。内部库目标按稳定边界划分（建议 `ofdium_core` 静态库包含 pipeline/engine/model/planner/ofd/report，`OFDium` 仅含 abi 导出层；若单元测试需要单独测试 planner/ofd，可再拆为 `ofdium_model`、`ofdium_ofd` 等静态库）。**任何情况下公开头文件只依赖 C 标准头。**
+**目标划分**：最终交付动态库目标 `OFDium`（`SHARED`，`PREFIX ""`，输出 `OFDium.dll`）；`ofdium_core` 静态库包含除 ABI 外的全部实现，`ofdium_zlib` 静态库为内置 zlib；`OFDium` 仅含 `src/abi.cpp` 并链接核心库；`ofdium-cli` 调用 DLL。公开头文件只依赖 C 标准头，纯 C99 与 C++20 均可编译。**任何情况下公开头文件只依赖 C 标准头。**
 
-## 10. 构建与依赖策略（P1 细化，当前仅定方向）
+## 10. 构建与依赖策略（P1 已确定）
 
-- 工具链：MSVC v143（VS 2022）、x64、C++20、CMake ≥ 3.28 + Presets；警告 `/W4` 且视为错误；Release 启用优化，Debug 保留符号。
-- MuPDF：商业 SDK 不提交进仓库；通过 CMake 缓存变量（例如 `OFDIUM_MUPDF_ROOT`）或本机环境提供，`cmake/FindMuPDF.cmake` 负责查找静态库与第三方依赖。许可证文本随交付物。
-- 小型宽松许可依赖优先用 vcpkg 清单模式：ZIP 打包（候选 `libzip` / `miniz`）、JSON 输出（候选 `nlohmann/json` 或自研小型 writer）、单元测试（候选 GoogleTest / Catch2）。最终清单在 P1 固定并记录版本。
-- 运行时库（`/MD` 或 `/MT`）与 MuPDF 预编译静态库保持一致，P0 检查 SDK 产物后确定（已确定 `/MD`）；目标是交付尽量少的 DLL（理想为单一 `OFDium.dll`，MuPDF 静态链接）。
-- 格式化与静态检查：`.clang-format`、预提交钩子（格式、尾随空格、冲突标记）在 P1 建立。
+- 工具链：MSVC v143（VS 2022）、x64、C++20、CMake ≥ 3.28 + Presets；项目源码 `/W4 /WX`；Release `/MD`、Debug `/MDd`，与 MuPDF SDK 对应配置一致。
+- MuPDF：商业 SDK 不提交进仓库；通过 CMake 缓存变量 `OFDIUM_MUPDF_ROOT`（或同名环境变量）提供；`libmupdf.lib`/`libthirdparty.lib` 静态链接进 DLL。
+- 小型宽松许可依赖：P1 确定使用内置 zlib 1.3.2（`third_party/zlib/`，D-29）实现 ZIP DEFLATE/CRC32；JSON 报告 writer 与测试断言工具采用轻量自研实现（不引入 nlohmann/json、GoogleTest/Catch2、vcpkg）；目标是交付单一 `OFDium.dll`。
+- 格式化：`.editorconfig` 已约束 UTF-8/LF/4 空格；clang-format 与预提交钩子后续按需补充。
 
 ## 11. 安全考量
 

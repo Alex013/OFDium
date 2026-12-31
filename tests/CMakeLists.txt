@@ -1,0 +1,22 @@
+add_executable(ofdium_test_unit test_unit.cpp)
+target_sources(ofdium_test_unit PRIVATE "${CMAKE_SOURCE_DIR}/src/model.cpp" "${CMAKE_SOURCE_DIR}/src/report.cpp")
+target_include_directories(ofdium_test_unit PRIVATE "${CMAKE_SOURCE_DIR}/include" "${CMAKE_SOURCE_DIR}/src")
+target_compile_definitions(ofdium_test_unit PRIVATE NOMINMAX)
+target_compile_options(ofdium_test_unit PRIVATE /W4 /WX /EHsc /permissive- /utf-8)
+add_test(NAME ofdium.unit COMMAND ofdium_test_unit)
+
+add_executable(ofdium_test_abi test_abi.cpp)
+target_include_directories(ofdium_test_abi PRIVATE "${CMAKE_SOURCE_DIR}/include")
+target_compile_definitions(ofdium_test_abi PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS
+    OFDIUM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_compile_options(ofdium_test_abi PRIVATE /W4 /WX /EHsc /permissive- /utf-8)
+target_link_libraries(ofdium_test_abi PRIVATE OFDium)
+add_test(NAME ofdium.abi COMMAND ofdium_test_abi WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+add_executable(ofdium_test_c_consumer c_consumer.c)
+target_include_directories(ofdium_test_c_consumer PRIVATE "${CMAKE_SOURCE_DIR}/include")
+target_compile_definitions(ofdium_test_c_consumer PRIVATE _CRT_SECURE_NO_WARNINGS
+    OFDIUM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_compile_options(ofdium_test_c_consumer PRIVATE /W4 /WX /utf-8)
+target_link_libraries(ofdium_test_c_consumer PRIVATE OFDium)
+add_test(NAME ofdium.c_consumer COMMAND ofdium_test_c_consumer WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")

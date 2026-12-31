@@ -2,7 +2,7 @@
 
 将 PDF 转换为 OFD（GB/T 33190-2016《电子文件存储与交换格式 版式文档》）的 Windows C++ 动态库项目。
 
-> 当前状态：**P0 技术验证通过，进入 P1（2026-12-31）**。P1 首步为冻结 **OFDium C ABI v1**，评审稿见 [docs/05-dll-api-design.md](docs/05-dll-api-design.md)；用户审核通过后开始工程骨架与正式实现。P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
+> 当前状态：**P1 工程骨架与首份基线完成（2026-12-31）**。OFDium C ABI v1.0 已冻结（[docs/05-dll-api-design.md](docs/05-dll-api-design.md)，D-28）；首份基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
 
 ## 目标
 
@@ -37,36 +37,49 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-27） |
+| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-29） |
 | [docs/01-requirements-and-scope.md](docs/01-requirements-and-scope.md) | 背景、目标、范围、非目标、关键需求与验收原则 |
 | [docs/02-architecture.md](docs/02-architecture.md) | 总体架构、模块划分、IR、转换流程、错误模型、目录规划 |
 | [docs/03-mupdf-integration.md](docs/03-mupdf-integration.md) | MuPDF 设备捕获、字体/图像/渐变获取、回退渲染、P0 验证清单 |
 | [docs/04-ofd-writer-design.md](docs/04-ofd-writer-design.md) | OFD 包结构、对象映射规则、扫描件策略、回退规则与降级码 |
-| [docs/05-dll-api-design.md](docs/05-dll-api-design.md) | OFDium C ABI v1 评审稿、选项/回调/内存所有权、报告 JSON 契约 |
+| [docs/05-dll-api-design.md](docs/05-dll-api-design.md) | OFDium C ABI v1.0（已冻结）：选项/回调/错误码/所有权、报告 JSON 契约 |
 | [docs/06-test-and-metrics.md](docs/06-test-and-metrics.md) | 语料分层、度量指标、参考渲染器、基线校准流程、质量分级 |
 | [docs/07-roadmap-and-risks.md](docs/07-roadmap-and-risks.md) | 阶段计划（P0 ～ P6）、工作量估计、风险登记、待确认问题 |
-| [docs/poc-report.md](docs/poc-report.md) | P0 技术验证报告：V-01 ～ V-13 结论、实测指标、发现的问题与 P1 优先项 |
+| [docs/poc-report.md](docs/poc-report.md) | P0 技术验证报告：V-01 ～ V-14 结论、实测指标、发现的问题与 P1 优先项 |
+| [docs/quality-baseline.md](docs/quality-baseline.md) | P1 首份质量基线：测试结果、代表语料指标、已知边界 |
 
-## 规划中的仓库结构
+## 仓库结构（P1 实际布局）
 
 ```
 Pdf2Ofd/
-├─ docs/                    设计文档
+├─ docs/                    设计文档、P0 报告、首份质量基线
 ├─ references/              本地规范原文与提取文本（不入库，仅 README 入库）
-├─ include/ofdium/          公开 C ABI 头文件（ofdium.h）
-├─ src/                     实现（abi / pipeline / engine / model / planner / ofd / report）
-├─ tests/                   单元测试、集成测试、小型固定样本
-├─ tools/                   开发期命令行与度量工具（不进入 DLL 运行时）
-├─ CMakeLists.txt           构建入口（P1 阶段创建）
-├─ CMakePresets.json        构建预设（P1 阶段创建）
-└─ vcpkg.json               小型宽松许可依赖的清单（P1 阶段确定）
+├─ include/ofdium/ofdium.h  公开 C ABI 头文件（唯一对外头文件）
+├─ src/                     扁平实现（不按子模块拆目录）：
+│                            abi.cpp / pipeline.* / engine.* / capture.* /
+│                            model.* / ofd_writer.* / report.cpp / platform.*
+├─ tests/                   单元/ABI 测试与小型固定样本（tests/data/）
+├─ tools/ofdium_cli.cpp     调试命令行（不进入 DLL 运行时）
+├─ third_party/zlib/        内置 zlib 1.3.2（zlib License，D-29）
+├─ CMakeLists.txt           构建入口
+└─ CMakePresets.json        构建预设（release / debug）
 ```
 
-MuPDF 商业 SDK 不纳入版本库，由本机路径或外部包提供（P1 阶段确定具体接入方式）。GB/T 33190-2016 标准原文由用户提供，已保存到本地 `references/`（不入库，说明见 `references/README.md`）。
+MuPDF 商业 SDK 不纳入版本库，由 `OFDIUM_MUPDF_ROOT` 缓存变量或环境变量提供。GB/T 33190-2016 标准原文由用户提供，已保存到本地 `references/`（不入库，说明见 `references/README.md`）。
+
+## 构建与测试
+
+```powershell
+cmake --preset release -DOFDIUM_MUPDF_ROOT=D:/Workspace/SDK/mupdf
+cmake --build --preset release
+ctest --preset release
+```
+
+产物位于 `build/release/bin/Release/`：`OFDium.dll`、`OFDium.lib`、`ofdium-cli.exe` 与测试可执行文件。
 
 ## 当前步骤
 
-1. **审核并冻结 OFDium C ABI v1**（`docs/05-dll-api-design.md` 第 6 节待确认项）；
-2. 进入 **P1 工程骨架与首份基线**：CMake/Presets、DLL 与公开头文件、pipeline、OFD writer 基础版、报告、测试与 CLI。
+1. P1 工程骨架、C ABI v1、测试与首份基线已完成（见 [docs/quality-baseline.md](docs/quality-baseline.md)）；
+2. 下一步进入 **P2 矢量主链路**：在正式结构中完善裁剪/文字/图片/字体嵌入基础能力与语料基线（阈值校准在后续阶段）。
 
 P0 已于 2026-12-31 完成技术验证并通过（见 [docs/poc-report.md](docs/poc-report.md)）。

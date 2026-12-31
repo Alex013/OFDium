@@ -1,0 +1,48 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 89 >>
+stream
+q 0 0 1 RG 2 w 20 20 260 160 re S Q
+BT /F1 18 Tf 0 0 0 rg 40 100 Td (Hello OFDium) Tj ET
+
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 94 >>
+stream
+BT /F1 12 Tf 0.2 0.2 0.2 rg 30 100 Td (Second page) Tj ET
+q 1 0 0 RG 1 w 10 10 m 380 10 l S Q
+
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000127 00000 n 
+0000000253 00000 n 
+0000000392 00000 n 
+0000000462 00000 n 
+0000000588 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+732
+%%EOF

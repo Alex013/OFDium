@@ -1,0 +1,535 @@
+#include "pipeline.h"
+
+#include "engine.h"
+#include "model.h"
+#include "ofd_writer.h"
+#include "platform.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ofdium::pipeline {
+
+namespace {
+
+using namespace ofdium::model;
+
+struct Fatal {
+    ofdium_error_code code = OFDIUM_ERR_INTERNAL;
+    std::string message;
+};
+
+std::string mode_name(ofdium_mode mode)
+{
+    switch (mode) {
+        case OFDIUM_MODE_VECTOR_ONLY: return "vector_only";
+        case OFDIUM_MODE_RASTER: return "raster";
+        case OFDIUM_MODE_AUTO:
+        default: return "auto";
+    }
+}
+
+std::string font_policy_name(ofdium_font_policy policy)
+{
+    switch (policy) {
+        case OFDIUM_FONT_POLICY_PREFER_TEXT: return "prefer_text";
+        case OFDIUM_FONT_POLICY_PREFER_VISUAL: return "prefer_visual";
+        case OFDIUM_FONT_POLICY_AUTO:
+        default: return "auto";
+    }
+}
+
+std::string raster_format_name(ofdium_raster_format format)
+{
+    return format == OFDIUM_RASTER_JPEG ? "jpeg" : "png";
+}
+
+class Progress {
+public:
+    Progress(const CallbackSink& cb, uint32_t page_count) : cb_(cb), page_count_(page_count) {}
+
+    void set_page_count(uint32_t count) { page_count_ = count; }
+
+    // 返回 false 表示调用方请求取消。
+    bool call(ofdium_stage stage, uint32_t page_index) const
+    {
+        if (cb_.on_progress == nullptr) {
+            return true;
+        }
+        ofdium_progress p{};
+        p.stage = stage;
+        p.page_index = (stage == OFDIUM_STAGE_CONVERTING) ? page_index : UINT32_MAX;
+        p.page_count = page_count_;
+        return cb_.on_progress(&p, cb_.user_data) == 0;
+    }
+
+    void log(ofdium_log_level level, const std::string& message) const
+    {
+        if (cb_.on_log != nullptr) {
+            cb_.on_log(level, message.c_str(), cb_.user_data);
+        }
+    }
+
+private:
+    const CallbackSink& cb_;
+    uint32_t page_count_;
+};
+
+uint64_t predicted_pixels(double w_pt, double h_pt, int dpi)
+{
+    if (!(w_pt > 0.0) || !(h_pt > 0.0) || dpi <= 0) return std::numeric_limits<uint64_t>::max();
+    const double w = std::ceil((w_pt * static_cast<double>(dpi) / 72.0) - 1e-9);
+    const double h = std::ceil((h_pt * static_cast<double>(dpi) / 72.0) - 1e-9);
+    if (!(w > 0.0) || !(h > 0.0) || w > 1e9 || h > 1e9) return std::numeric_limits<uint64_t>::max();
+    return static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+}
+
+// 根据像素预算选择实际 DPI。desired_dpi 为期望值（72..1200）；72 仍超预算返回 false。
+bool clamp_dpi_by_budget(double w_pt, double h_pt, int desired_dpi, uint64_t max_pixels, int& actual_dpi)
+{
+    actual_dpi = desired_dpi;
+    if (max_pixels == 0) return true;
+    if (predicted_pixels(w_pt, h_pt, actual_dpi) <= max_pixels) return true;
+    // 用面积公式估算上限，再逐级下降保证预测像素不超限。
+    const double page_area_pt = w_pt * h_pt;
+    if (!(page_area_pt > 0.0)) return false;
+    double estimate = std::sqrt(static_cast<double>(max_pixels) * 72.0 * 72.0 / page_area_pt);
+    int candidate = static_cast<int>(std::floor(estimate));
+    if (candidate >= desired_dpi) candidate = desired_dpi - 1;
+    if (candidate < 72) candidate = 72;
+    while (candidate >= 72 && predicted_pixels(w_pt, h_pt, candidate) > max_pixels) {
+        --candidate;
+    }
+    if (candidate < 72) return false;
+    actual_dpi = candidate;
+    return true;
+}
+
+int source_image_dpi_hint(const PageIR& page)
+{
+    const double page_area = page.width_mm * page.height_mm;
+    if (!(page_area > 0.0)) return 0;
+    double best_area = 0.0;
+    double best_dpi = 0.0;
+    for (const ImageOp& img : page.images) {
+        const double w_mm = img.rect[2] - img.rect[0];
+        const double h_mm = img.rect[3] - img.rect[1];
+        if (!(w_mm > 0.0) || !(h_mm > 0.0) || img.width <= 0 || img.height <= 0) continue;
+        const double area = w_mm * h_mm;
+        if (area < 0.5 * page_area) continue;
+        const double dpi_x = static_cast<double>(img.width) * 25.4 / w_mm;
+        const double dpi_y = static_cast<double>(img.height) * 25.4 / h_mm;
+        const double dpi = std::max(dpi_x, dpi_y);
+        if (area > best_area && std::isfinite(dpi) && dpi > 0.0) {
+            best_area = area;
+            best_dpi = dpi;
+        }
+    }
+    if (best_area <= 0.0) return 0;
+    long rounded = std::lround(best_dpi);
+    if (rounded > 1200) rounded = 1200;
+    if (rounded < 1) rounded = 0;
+    return static_cast<int>(rounded);
+}
+
+struct BudgetedRender {
+    RenderedImage image;
+    int dpi = 0;
+    bool clamped = false;
+};
+
+BudgetedRender render_with_budget(const engine::Document& doc, int source_page_index, double w_pt, double h_pt,
+                                  int desired_dpi, ofdium_raster_format format, uint32_t jpeg_quality,
+                                  uint64_t max_pixels)
+{
+    BudgetedRender out;
+    int current = desired_dpi;
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        int dpi = 0;
+        if (!clamp_dpi_by_budget(w_pt, h_pt, current, max_pixels, dpi)) {
+            throw Fatal{OFDIUM_ERR_BUDGET_EXCEEDED, "raster pixel budget cannot be satisfied even at 72 DPI"};
+        }
+        engine::EngineError err;
+        RenderedImage img;
+        if (!doc.render_page(source_page_index, dpi, format, static_cast<int>(jpeg_quality), img, err)) {
+            if (err.code == OFDIUM_ERR_OUT_OF_MEMORY) {
+                throw Fatal{err.code, err.message};
+            }
+            throw Fatal{OFDIUM_ERR_INTERNAL, std::string("raster render failed: ") + err.message};
+        }
+        const uint64_t actual_pixels = static_cast<uint64_t>(img.width) * static_cast<uint64_t>(img.height);
+        if (max_pixels == 0 || actual_pixels <= max_pixels) {
+            out.image = std::move(img);
+            out.dpi = dpi;
+            out.clamped = (dpi < desired_dpi);
+            return out;
+        }
+        // 实际像素略高于预测（MuPDF 取整）：按比例降低 DPI 重试。
+        const double scale = std::sqrt(static_cast<double>(max_pixels) / static_cast<double>(actual_pixels));
+        int next_dpi = static_cast<int>(std::floor(static_cast<double>(dpi) * scale));
+        if (next_dpi >= dpi) next_dpi = dpi - 1;
+        if (next_dpi < 72) {
+            throw Fatal{OFDIUM_ERR_BUDGET_EXCEEDED, "raster pixel budget cannot be satisfied at 72 DPI"};
+        }
+        current = next_dpi;
+    }
+    throw Fatal{OFDIUM_ERR_BUDGET_EXCEEDED, "raster pixel budget cannot be satisfied"};
+}
+
+void make_full_page_image(PageIR& page, RenderedImage&& img)
+{
+    ImageOp op;
+    op.format = std::move(img.format);
+    op.codec = op.format == "jpg" ? "jpeg-encoded" : "png-encoded";
+    op.bytes = std::move(img.bytes);
+    op.width = img.width;
+    op.height = img.height;
+    op.alpha = 1.0;
+    op.clip_set = -1;
+    op.rect[0] = 0.0;
+    op.rect[1] = 0.0;
+    op.rect[2] = page.width_mm;
+    op.rect[3] = page.height_mm;
+    page.images.clear();
+    page.paths.clear();
+    page.texts.clear();
+    page.z_order.clear();
+    page.clip_sets.clear();
+    page.fallback_reasons.clear();
+    page.counts = Counts{};
+    page.push_image(std::move(op));
+}
+
+ReportPage make_report_page(uint32_t out_index, uint32_t source_page, const std::string& mode, bool scan_page,
+                            std::vector<std::string> reasons, uint32_t raster_dpi, ReportObjects objects)
+{
+    ReportPage rp;
+    rp.index = out_index;
+    rp.source_page = source_page;
+    rp.mode = mode;
+    rp.scan_page = scan_page;
+    std::sort(reasons.begin(), reasons.end());
+    reasons.erase(std::unique(reasons.begin(), reasons.end()), reasons.end());
+    rp.fallback_reasons = std::move(reasons);
+    rp.raster_dpi = raster_dpi;
+    rp.objects = objects;
+    return rp;
+}
+
+void collect_font_reports(const PageIR& page, ReportPage& rp, Report& report)
+{
+    std::vector<std::string> names;
+    for (const OpRef& ref : page.z_order) {
+        if (ref.kind != OpKind::Text || ref.index >= page.texts.size()) continue;
+        const TextOp& t = page.texts[ref.index];
+        std::string name = t.font_name;
+        bool bold = t.bold;
+        bool italic = t.italic;
+        canonicalize_font(name, bold, italic);
+        if (name.empty()) name = "Unknown";
+        if (std::find(names.begin(), names.end(), name) == names.end()) {
+            names.push_back(name);
+        }
+    }
+    for (const std::string& name : names) {
+        rp.fonts.push_back(ReportFont{name, "system_reference", false});
+        ReportWarning w;
+        w.code = reason::kFontSystemReference;
+        w.has_page = false;
+        w.message = "font '" + name + "' referenced from system fonts";
+        rp.warnings.push_back(w);
+        ReportWarning gw = w;
+        gw.has_page = true;
+        gw.page = rp.source_page;
+        report.warnings.push_back(std::move(gw));
+    }
+}
+
+std::string make_doc_id(uint64_t h1, uint64_t h2, uint32_t first_page, uint32_t last_page, ofdium_mode mode)
+{
+    h1 ^= static_cast<uint64_t>(first_page) * 0x9E3779B97F4A7C15ULL;
+    h2 ^= static_cast<uint64_t>(last_page) * 0xBF58476D1CE4E5B9ULL;
+    h2 ^= static_cast<uint64_t>(mode) * 0x94D049BB133111EBULL;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx", static_cast<unsigned long long>(h1),
+                  static_cast<unsigned long long>(h2));
+    return std::string(buf);
+}
+
+void fill_report_options(Report& report, const ConvertOptions& options)
+{
+    report.options.mode = mode_name(options.mode);
+    report.options.font_policy = font_policy_name(options.font_policy);
+    report.options.fallback_dpi = options.fallback_dpi;
+    report.options.fallback_format = raster_format_name(options.fallback_format);
+    report.options.jpeg_quality = options.jpeg_quality;
+    report.options.max_raster_pixels = options.max_raster_pixels;
+    report.options.max_ops_per_page = options.max_ops_per_page;
+}
+
+void write_report_if_requested(const ConvertOptions& options, const CallbackSink& callbacks, const Report& report)
+{
+    if (!options.has_report_path) return;
+    std::string json;
+    std::string err;
+    try {
+        json = report::to_json(report);
+    }
+    catch (const std::exception& e) {
+        if (callbacks.on_log != nullptr) {
+            const std::string msg = std::string("failed to serialize report: ") + e.what();
+            callbacks.on_log(OFDIUM_LOG_WARNING, msg.c_str(), callbacks.user_data);
+        }
+        return;
+    }
+    if (!platform::write_file_atomic(options.report_path, json.data(), json.size(), err)) {
+        if (callbacks.on_log != nullptr) {
+            const std::string msg = "failed to write report: " + err;
+            callbacks.on_log(OFDIUM_LOG_WARNING, msg.c_str(), callbacks.user_data);
+        }
+    }
+}
+
+void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks, Report& report,
+                    std::string& error_message)
+{
+    Progress progress(callbacks, 0);
+    if (!progress.call(OFDIUM_STAGE_OPENING, 0)) {
+        throw Fatal{OFDIUM_ERR_CANCELLED, "conversion cancelled"};
+    }
+
+    engine::EngineError open_err;
+    std::unique_ptr<engine::Document> doc =
+        engine::Document::open(options.pdf_path, options.password, options.has_password, open_err);
+    if (!doc) {
+        throw Fatal{open_err.code, open_err.message};
+    }
+    const engine::DocumentInfo& info = doc->info();
+    report.page_count = static_cast<uint32_t>(info.page_count);
+    report.encrypted = info.encrypted;
+
+    if (!progress.call(OFDIUM_STAGE_ANALYZING, 0)) {
+        throw Fatal{OFDIUM_ERR_CANCELLED, "conversion cancelled"};
+    }
+
+    uint32_t first_page = options.first_page == 0 ? 1u : options.first_page;
+    uint32_t last_page = options.last_page == 0 ? static_cast<uint32_t>(info.page_count) : options.last_page;
+    report.first_page = first_page;
+    report.last_page = last_page;
+    if (first_page < 1 || last_page < 1 || first_page > last_page || last_page > report.page_count) {
+        throw Fatal{OFDIUM_ERR_INVALID_ARGUMENT,
+                    "page range " + std::to_string(first_page) + "-" + std::to_string(last_page) +
+                        " is out of range (page_count=" + std::to_string(report.page_count) + ")"};
+    }
+    const uint32_t selected = last_page - first_page + 1;
+    report.selected_pages = selected;
+    progress.set_page_count(selected);
+
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    std::string hash_err;
+    if (!platform::hash_file(options.pdf_path, h1, h2, hash_err)) {
+        throw Fatal{OFDIUM_ERR_IO, hash_err};
+    }
+    const std::string doc_id = make_doc_id(h1, h2, first_page, last_page, options.mode);
+
+    std::vector<PageIR> output_pages;
+    output_pages.reserve(selected);
+
+    for (uint32_t out_idx = 0; out_idx < selected; ++out_idx) {
+        const uint32_t source_idx = (first_page - 1) + out_idx;
+        const uint32_t source_page_no = source_idx + 1;
+        if (!progress.call(OFDIUM_STAGE_CONVERTING, out_idx)) {
+            throw Fatal{OFDIUM_ERR_CANCELLED, "conversion cancelled"};
+        }
+
+        double box_pt[4] = {0, 0, 0, 0};
+        engine::EngineError geo_err;
+        if (!doc->page_box_pt(static_cast<int>(source_idx), box_pt, geo_err)) {
+            throw Fatal{geo_err.code, geo_err.message};
+        }
+        const double w_pt = box_pt[2] - box_pt[0];
+        const double h_pt = box_pt[3] - box_pt[1];
+
+        if (options.mode == OFDIUM_MODE_RASTER) {
+            BudgetedRender rendered = render_with_budget(*doc, static_cast<int>(source_idx), w_pt, h_pt,
+                                                         static_cast<int>(options.fallback_dpi),
+                                                         options.fallback_format, options.jpeg_quality,
+                                                         options.max_raster_pixels);
+            PageIR page;
+            page.box_pt[0] = box_pt[0];
+            page.box_pt[1] = box_pt[1];
+            page.box_pt[2] = box_pt[2];
+            page.box_pt[3] = box_pt[3];
+            page.width_mm = w_pt * kMmPerPt;
+            page.height_mm = h_pt * kMmPerPt;
+            make_full_page_image(page, std::move(rendered.image));
+
+            ReportPage rp = make_report_page(out_idx, source_page_no, "raster_forced", false, {},
+                                             static_cast<uint32_t>(rendered.dpi), ReportObjects{0, 0, 1, 0, 0});
+            if (rendered.clamped) {
+                ReportWarning w;
+                w.code = reason::kRasterDpiClamped;
+                w.has_page = false;
+                w.message = "raster DPI clamped by max_raster_pixels";
+                rp.warnings.push_back(w);
+                ReportWarning gw = w;
+                gw.has_page = true;
+                gw.page = source_page_no;
+                report.warnings.push_back(std::move(gw));
+            }
+            report.pages.push_back(std::move(rp));
+            output_pages.push_back(std::move(page));
+            continue;
+        }
+
+        PageIR captured;
+        engine::EngineError cap_err;
+        if (!doc->capture_page(static_cast<int>(source_idx), captured, cap_err)) {
+            throw Fatal{cap_err.code, cap_err.message};
+        }
+        if (captured.operation_count() > options.max_ops_per_page) {
+            captured.add_fallback(reason::kPageBudgetExceeded);
+        }
+
+        if (captured.fallback_reasons.empty()) {
+            ReportPage rp = make_report_page(out_idx, source_page_no, "vector", captured.scan_page, {}, 0,
+                                             ReportObjects{static_cast<uint32_t>(captured.texts.size()),
+                                                           static_cast<uint32_t>(captured.paths.size()),
+                                                           static_cast<uint32_t>(captured.images.size()), 0,
+                                                           captured.counts.clips});
+            collect_font_reports(captured, rp, report);
+            report.pages.push_back(std::move(rp));
+            output_pages.push_back(std::move(captured));
+            continue;
+        }
+
+        if (options.mode == OFDIUM_MODE_VECTOR_ONLY) {
+            std::vector<std::string> reasons = captured.fallback_reasons;
+            std::sort(reasons.begin(), reasons.end());
+            ReportPage rp = make_report_page(out_idx, source_page_no, "vector", captured.scan_page, reasons, 0,
+                                             ReportObjects{static_cast<uint32_t>(captured.texts.size()),
+                                                           static_cast<uint32_t>(captured.paths.size()),
+                                                           static_cast<uint32_t>(captured.images.size()), 0,
+                                                           captured.counts.clips});
+            report.pages.push_back(std::move(rp));
+            bool budget = std::find(reasons.begin(), reasons.end(), reason::kPageBudgetExceeded) != reasons.end();
+            std::string reason_list;
+            for (size_t i = 0; i < reasons.size(); ++i) {
+                if (i > 0) reason_list += ",";
+                reason_list += reasons[i];
+            }
+            throw Fatal{budget ? OFDIUM_ERR_BUDGET_EXCEEDED : OFDIUM_ERR_UNSUPPORTED_FEATURE,
+                        "page " + std::to_string(source_page_no) + " requires fallback: " + reason_list};
+        }
+
+        // AUTO 整页回退。
+        int desired_dpi = static_cast<int>(options.fallback_dpi);
+        const int hint = source_image_dpi_hint(captured);
+        if (hint > desired_dpi) {
+            desired_dpi = hint;
+        }
+        if (desired_dpi > 1200) desired_dpi = 1200;
+        BudgetedRender rendered =
+            render_with_budget(*doc, static_cast<int>(source_idx), w_pt, h_pt, desired_dpi, options.fallback_format,
+                               options.jpeg_quality, options.max_raster_pixels);
+
+        PageIR fallback_page;
+        fallback_page.box_pt[0] = box_pt[0];
+        fallback_page.box_pt[1] = box_pt[1];
+        fallback_page.box_pt[2] = box_pt[2];
+        fallback_page.box_pt[3] = box_pt[3];
+        fallback_page.width_mm = w_pt * kMmPerPt;
+        fallback_page.height_mm = h_pt * kMmPerPt;
+        make_full_page_image(fallback_page, std::move(rendered.image));
+
+        ReportPage rp = make_report_page(out_idx, source_page_no, "raster_fallback", captured.scan_page,
+                                         captured.fallback_reasons, static_cast<uint32_t>(rendered.dpi),
+                                         ReportObjects{0, 0, 1, 0, 0});
+        if (rendered.clamped) {
+            ReportWarning w;
+            w.code = reason::kRasterDpiClamped;
+            w.has_page = false;
+            w.message = "raster DPI clamped by max_raster_pixels";
+            rp.warnings.push_back(w);
+            ReportWarning gw = w;
+            gw.has_page = true;
+            gw.page = source_page_no;
+            report.warnings.push_back(std::move(gw));
+        }
+        report.pages.push_back(std::move(rp));
+        output_pages.push_back(std::move(fallback_page));
+    }
+
+    if (!progress.call(OFDIUM_STAGE_FINALIZING, 0)) {
+        throw Fatal{OFDIUM_ERR_CANCELLED, "conversion cancelled"};
+    }
+
+    const ofd::WriteResult ofd_result = ofd::build_ofd(output_pages, doc_id);
+    if (!ofd_result.ok) {
+        throw Fatal{OFDIUM_ERR_INTERNAL, "failed to build OFD: " + ofd_result.error};
+    }
+    std::string io_err;
+    if (!platform::write_file_atomic(options.ofd_path, ofd_result.bytes.data(), ofd_result.bytes.size(), io_err)) {
+        throw Fatal{OFDIUM_ERR_IO, io_err};
+    }
+    report.pages_written = static_cast<uint32_t>(output_pages.size());
+    report.byte_size = static_cast<uint64_t>(ofd_result.bytes.size());
+    report.error_code = OFDIUM_OK;
+    report.error_message.clear();
+
+    (void)progress.call(OFDIUM_STAGE_WRITING_REPORT, 0);
+    error_message.clear();
+}
+
+}  // namespace
+
+ofdium_error_code convert_file(const ConvertOptions& options, const CallbackSink& callbacks, std::string& error_message)
+{
+    Report report;
+    report.tool_version = OFDIUM_VERSION_STRING;
+    report.mupdf_version = engine::mupdf_version();
+    fill_report_options(report, options);
+
+    try {
+        run_conversion(options, callbacks, report, error_message);
+        write_report_if_requested(options, callbacks, report);
+        return OFDIUM_OK;
+    }
+    catch (const Fatal& f) {
+        if (report.pages_written != 0) {
+            report.pages_written = 0;
+            report.byte_size = 0;
+        }
+        report.error_code = f.code;
+        report.error_message = f.message;
+        error_message = f.message;
+        write_report_if_requested(options, callbacks, report);
+        return f.code;
+    }
+    catch (const std::bad_alloc&) {
+        const std::string msg = "out of memory";
+        report.error_code = OFDIUM_ERR_OUT_OF_MEMORY;
+        report.error_message = msg;
+        error_message = msg;
+        write_report_if_requested(options, callbacks, report);
+        return OFDIUM_ERR_OUT_OF_MEMORY;
+    }
+    catch (const std::exception& e) {
+        const std::string msg = std::string("internal error: ") + e.what();
+        report.error_code = OFDIUM_ERR_INTERNAL;
+        report.error_message = msg;
+        error_message = msg;
+        write_report_if_requested(options, callbacks, report);
+        return OFDIUM_ERR_INTERNAL;
+    }
+}
+
+}  // namespace ofdium::pipeline
