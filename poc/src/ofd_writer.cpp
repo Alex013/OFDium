@@ -281,11 +281,14 @@ std::string box_string(const BoxMm& b)
     return fmt_num(b.x) + " " + fmt_num(b.y) + " " + fmt_num(b.w) + " " + fmt_num(b.h);
 }
 
-std::string abbreviated_data(const PathItem& p, const float bound[4])
+// 规范 8.1.4：路径数据属于对象空间，以外接矩形 Boundary 的左上角为原点（单位毫米），
+// 不是页面坐标。这里先换算到页面毫米，再减去 Boundary 的 x/y 得到对象空间局部坐标。
+std::string abbreviated_data(const PathItem& p, const float bound[4], const BoxMm& box)
 {
     std::string out;
     auto to_mm = [&](double v, bool is_y) {
-        return (is_y ? (v - bound[1]) : (v - bound[0])) * kMmPerPt;
+        double page_mm = (is_y ? (v - bound[1]) : (v - bound[0])) * kMmPerPt;
+        return page_mm - (is_y ? box.y : box.x);
     };
     for (const PathCmd& c : p.cmds) {
         if (!out.empty()) out += ' ';
@@ -530,7 +533,7 @@ void OfdBuilder::add_page(PageOut&& page)
             obj += " Alpha=\"" + alpha_value(p.alpha) + "\">";
             if (p.stroke) obj += "<ofd:StrokeColor Value=\"" + rgb_value(p.color) + "\"/>";
             if (p.fill) obj += "<ofd:FillColor Value=\"" + rgb_value(p.color) + "\"/>";
-            obj += "<ofd:AbbreviatedData>" + abbreviated_data(p, bound) + "</ofd:AbbreviatedData>";
+            obj += "<ofd:AbbreviatedData>" + abbreviated_data(p, bound, box) + "</ofd:AbbreviatedData>";
             obj += "</ofd:PathObject>";
             objects += obj;
         }

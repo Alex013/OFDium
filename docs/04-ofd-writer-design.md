@@ -89,7 +89,8 @@
 
 ### 5.1 路径（PathObject）
 
-- 路径命令：标准表 36 定义 `S`（子路径起点）、`M`、`L`、`Q`（二次贝塞尔）、`B`（三次贝塞尔）、`A`（圆弧）、`C`（闭合）。IR 的 `M/L/B/C/Q` 直接映射；PDF 的圆弧/曲线在捕获阶段可转为三次贝塞尔 `B`（优先，兼容性风险低），或按规范写 `A`（P0 决定）。命令数值使用页面毫米坐标。
+- 路径命令：标准表 36 定义 `S`（子路径起点）、`M`、`L`、`Q`（二次贝塞尔）、`B`（三次贝塞尔）、`A`（圆弧）、`C`（闭合）。IR 的 `M/L/B/C/Q` 直接映射；PDF 的圆弧/曲线在捕获阶段可转为三次贝塞尔 `B`（优先，兼容性风险低），或按规范写 `A`（P0 决定）。
+- **路径坐标属于对象空间**（规范 8.1.4）：`AbbreviatedData` 中的坐标以该对象 `Boundary` 的左上角为原点、单位毫米，不是页面绝对坐标。写出路径时必须把 IR 的页面毫米坐标减去 `Boundary.x / Boundary.y`（`Boundary` 使用页面坐标）。**P0 实测教训**：原型最初把页面绝对坐标直接写进 `AbbreviatedData`，导致路径整体偏移到 `Boundary` 之外被裁剪——文字下划线（6 个细长填充矩形）全部不可见；修正为对象空间局部坐标后恢复正常。裁剪区 `Clips` 数据同样相对于 `Boundary`（见 5.2 节）。
 - 样式属性：`Stroke`（默认 `true`）、`Fill`（默认 `false`）、`FillColor`（默认透明色）、`StrokeColor`（默认黑色）、`Rule`、线宽 `LineWidth`（默认 0.353，按 CTM 缩放后的页面毫米值）、`Cap`（`Butt`/`Round`/`Square`，默认 `Butt`）、`Join`（`Miter`/`Round`/`Bevel`，默认 `Miter`）、`MiterLimit`（默认 4.234）、`DashPattern`、`DashOffset`；可通过图元属性或 `DrawParam` 表达，P1 先直接写在图元属性上，注意显式写出与默认值不同的项（例如只填充不描边时必须写 `Stroke="false"`）。
 - 填充规则：使用 `Rule` 属性，取值为 `NonZero`（非零绕数，默认）或 `Even-Odd`（奇偶）；直接由 PDF 的 even-odd 标志映射，无需几何重算。
 - `Boundary` 必填且会裁剪超出部分，取值规则见第 4 节（描边对象必须计入线宽/端点/斜接的外扩）。
