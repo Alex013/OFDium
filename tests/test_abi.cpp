@@ -10,8 +10,10 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -85,6 +87,7 @@ struct CancelState {
     int progress_calls = 0;
     bool progress_after_cancel = false;
     bool cancelled = false;
+    bool bad_progress = false;
     int log_warnings = 0;
     std::string last_warning;
 };
@@ -92,6 +95,16 @@ struct CancelState {
 int progress_cb(const ofdium_progress* p, void* user)
 {
     auto* state = static_cast<CancelState*>(user);
+    if (p == nullptr) {
+        state->bad_progress = true;
+        return 1;
+    }
+    if (p->stage == OFDIUM_STAGE_CONVERTING) {
+        if (p->page_count == 0 || p->page_index >= p->page_count) state->bad_progress = true;
+    }
+    else if (p->page_index != std::numeric_limits<uint32_t>::max()) {
+        state->bad_progress = true;
+    }
     if (state->cancelled) {
         state->progress_after_cancel = true;
         return 1;
@@ -103,6 +116,17 @@ int progress_cb(const ofdium_progress* p, void* user)
     }
     return 0;
 }
+
+int g_null_progress_calls = 0;
+
+int null_progress_cb(const ofdium_progress* p, void*)
+{
+    if (p == nullptr) return 1;
+    ++g_null_progress_calls;
+    return 0;
+}
+
+void null_log_cb(ofdium_log_level, const char*, void*) {}
 
 void log_cb(ofdium_log_level level, const char* message, void* user)
 {
@@ -128,6 +152,28 @@ int main()
     CHECK(std::strcmp(ofdium_error_string(OFDIUM_OK), "OK") == 0);
     CHECK(std::strcmp(ofdium_error_string(OFDIUM_ERR_UNSUPPORTED_FEATURE), "UNSUPPORTED_FEATURE") == 0);
     CHECK(std::strcmp(ofdium_error_string(static_cast<ofdium_error_code>(999)), "UNKNOWN") == 0);
+    {
+        const struct {
+            ofdium_error_code code;
+            const char* name;
+        } kErrors[] = {
+            {OFDIUM_OK, "OK"},
+            {OFDIUM_ERR_INVALID_ARGUMENT, "INVALID_ARGUMENT"},
+            {OFDIUM_ERR_IO, "IO"},
+            {OFDIUM_ERR_OPEN_PDF, "OPEN_PDF"},
+            {OFDIUM_ERR_PASSWORD_REQUIRED, "PASSWORD_REQUIRED"},
+            {OFDIUM_ERR_WRONG_PASSWORD, "WRONG_PASSWORD"},
+            {OFDIUM_ERR_UNSUPPORTED_INPUT, "UNSUPPORTED_INPUT"},
+            {OFDIUM_ERR_UNSUPPORTED_FEATURE, "UNSUPPORTED_FEATURE"},
+            {OFDIUM_ERR_CANCELLED, "CANCELLED"},
+            {OFDIUM_ERR_BUDGET_EXCEEDED, "BUDGET_EXCEEDED"},
+            {OFDIUM_ERR_OUT_OF_MEMORY, "OUT_OF_MEMORY"},
+            {OFDIUM_ERR_INTERNAL, "INTERNAL"},
+        };
+        for (const auto& item : kErrors) {
+            CHECK(std::strcmp(ofdium_error_string(item.code), item.name) == 0);
+        }
+    }
     CHECK(sizeof(ofdium_options) == 64);
     CHECK(sizeof(ofdium_callbacks) == 32);
     CHECK(sizeof(ofdium_progress) == 12);
@@ -145,6 +191,8 @@ int main()
     ofdium_callbacks cb_init;
     ofdium_callbacks_init(&cb_init);
     CHECK(cb_init.struct_size == sizeof(ofdium_callbacks));
+    CHECK(cb_init.on_progress == nullptr && cb_init.on_log == nullptr && cb_init.user_data == nullptr);
+    ofdium_callbacks_init(nullptr);
 
     const std::filesystem::path simple = data_dir() / "simple.pdf";
     const std::filesystem::path scan_jpeg = data_dir() / "scan_jpeg.pdf";
@@ -172,6 +220,12 @@ int main()
         opt.struct_size = 32;
         CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
         ofdium_options_init(&opt);
+        opt.struct_size = sizeof(ofdium_options) + 4;
+        CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
+        ofdium_options_init(&opt);
+        opt.struct_size = 0;
+        CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
+        ofdium_options_init(&opt);
         opt.mode = static_cast<ofdium_mode>(99);
         CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
         ofdium_options_init(&opt);
@@ -193,6 +247,11 @@ int main()
         ofdium_options_init(&opt);
         opt.password = "\xFF\xFE";
         CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
+        for (const char* bad_utf8 : {"\xC0\xAF", "\xE2\x82", "\xED\xA0\x80", "\xF5\x80\x80\x80"}) {
+            ofdium_options_init(&opt);
+            opt.password = bad_utf8;
+            CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
+        }
         ofdium_options_init(&opt);
         opt.font_policy = OFDIUM_FONT_POLICY_PREFER_TEXT;
         CHECK(convert(simple, work / "x.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
@@ -200,6 +259,55 @@ int main()
         ofdium_callbacks_init(&cb);
         cb.struct_size = 16;
         CHECK(convert(simple, work / "x.ofd", nullptr, &cb, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
+        ofdium_callbacks_init(&cb);
+        cb.struct_size = 0;
+        CHECK(convert(simple, work / "x.ofd", nullptr, &cb, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
+        ofdium_callbacks_init(&cb);
+        cb.struct_size = sizeof(ofdium_callbacks) + 4;
+        CHECK(convert(simple, work / "x.ofd", nullptr, &cb, err, sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
+
+        // error_message 边界：截断必须 NUL 结尾；size=0 不写入；输出/输入冲突拒绝。
+        ofdium_options_init(&opt);
+        opt.mode = static_cast<ofdium_mode>(99);
+        char tiny_err[8];
+        std::memset(tiny_err, 'X', sizeof(tiny_err));
+        CHECK(ofdium_convert_file(in.c_str(), out.c_str(), &opt, nullptr, tiny_err, sizeof(tiny_err)) ==
+              OFDIUM_ERR_INVALID_ARGUMENT);
+        CHECK(tiny_err[7] == '\0');
+        CHECK(std::strlen(tiny_err) == 7);
+        char one_err[1] = {'X'};
+        CHECK(ofdium_convert_file(in.c_str(), out.c_str(), &opt, nullptr, one_err, 1) == OFDIUM_ERR_INVALID_ARGUMENT);
+        CHECK(one_err[0] == '\0');
+        char sentinel = 'X';
+        CHECK(ofdium_convert_file(in.c_str(), out.c_str(), &opt, nullptr, &sentinel, 0) ==
+              OFDIUM_ERR_INVALID_ARGUMENT);
+        CHECK(sentinel == 'X');
+        CHECK(ofdium_convert_file(in.c_str(), out.c_str(), &opt, nullptr, nullptr, 0) == OFDIUM_ERR_INVALID_ARGUMENT);
+
+        ofdium_options_init(&opt);
+        const std::string conflict_out = acp(work / "conflict_path.ofd");
+        opt.report_path = conflict_out.c_str();
+        CHECK(convert(simple, work / "conflict_path.ofd", &opt, nullptr, err, sizeof(err)) ==
+              OFDIUM_ERR_INVALID_ARGUMENT);
+        const std::filesystem::path conflict_in = work / "conflict_input.pdf";
+        std::filesystem::copy_file(simple, conflict_in, std::filesystem::copy_options::overwrite_existing);
+        const std::string conflict_in_acp = acp(conflict_in);
+        ofdium_options_init(&opt);
+        opt.report_path = conflict_in_acp.c_str();
+        CHECK(convert(conflict_in, work / "conflict_path2.ofd", &opt, nullptr, err, sizeof(err)) ==
+              OFDIUM_ERR_INVALID_ARGUMENT);
+
+        // 预算边界：VECTOR_ONLY 超 max_ops_per_page 返回 BUDGET_EXCEEDED，且不提交输出。
+        ofdium_options_init(&opt);
+        opt.mode = OFDIUM_MODE_VECTOR_ONLY;
+        opt.max_ops_per_page = 1;
+        const std::filesystem::path budget_report = work / "budget_report.json";
+        const std::string budget_report_acp = acp(budget_report);
+        opt.report_path = budget_report_acp.c_str();
+        const std::filesystem::path budget_out = work / "budget.ofd";
+        CHECK(convert(simple, budget_out, &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_BUDGET_EXCEEDED);
+        CHECK(!std::filesystem::exists(budget_out));
+        CHECK(read_text(budget_report).find("\"PAGE_BUDGET_EXCEEDED\"") != std::string::npos);
 
         ofdium_options_init(&opt);
         const std::string report = acp(work / "x_report.json");
@@ -460,6 +568,9 @@ int main()
         std::string wrong = "bad";
         opt.password = wrong.c_str();
         CHECK(convert(encrypted, work / "enc.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_WRONG_PASSWORD);
+        const char* utf8_wrong = "\xE5\xAF\x86\xE7\xA0\x81";
+        opt.password = utf8_wrong;
+        CHECK(convert(encrypted, work / "enc.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_ERR_WRONG_PASSWORD);
         std::string good = "test123";
         opt.password = good.c_str();
         const std::filesystem::path ereport = work / "enc_report.json";
@@ -532,20 +643,36 @@ int main()
         char err[512] = {0};
         CHECK(convert(simple, out, &opt, &cb, err, sizeof(err)) == OFDIUM_ERR_CANCELLED);
         CHECK(!state.progress_after_cancel);
+        CHECK(!state.bad_progress);
         CHECK(read_text(out) == "OLD-CONTENT");
         const std::string r = read_text(report);
         CHECK(r.find("\"error\": \"CANCELLED\"") != std::string::npos);
 
-        // 在 OPENING 阶段取消 -> 无输出文件。
-        CancelState opening;
-        opening.cancel_stage = static_cast<int>(OFDIUM_STAGE_OPENING);
-        ofdium_callbacks ocb;
-        ofdium_callbacks_init(&ocb);
-        ocb.on_progress = progress_cb;
-        ocb.user_data = &opening;
-        const std::filesystem::path fresh = work / "never_created.ofd";
-        CHECK(convert(simple, fresh, nullptr, &ocb, err, sizeof(err)) == OFDIUM_ERR_CANCELLED);
-        CHECK(!std::filesystem::exists(fresh));
+        // 每个阶段取消均不得提交输出。
+        for (ofdium_stage stage : {OFDIUM_STAGE_OPENING, OFDIUM_STAGE_ANALYZING, OFDIUM_STAGE_FINALIZING}) {
+            CancelState stage_state;
+            stage_state.cancel_stage = static_cast<int>(stage);
+            ofdium_callbacks scb;
+            ofdium_callbacks_init(&scb);
+            scb.on_progress = progress_cb;
+            scb.user_data = &stage_state;
+            const std::filesystem::path fresh = work / ("cancel_stage_" + std::to_string(static_cast<int>(stage)) + ".ofd");
+            CHECK(convert(simple, fresh, nullptr, &scb, err, sizeof(err)) == OFDIUM_ERR_CANCELLED);
+            CHECK(!std::filesystem::exists(fresh));
+            CHECK(!stage_state.progress_after_cancel);
+            CHECK(!stage_state.bad_progress);
+        }
+
+        // user_data 为 NULL、仅注册部分回调时也必须安全。
+        g_null_progress_calls = 0;
+        ofdium_callbacks null_cb;
+        ofdium_callbacks_init(&null_cb);
+        null_cb.on_progress = null_progress_cb;
+        null_cb.on_log = null_log_cb;
+        null_cb.user_data = nullptr;
+        CHECK(convert(simple, work / "null_user.ofd", nullptr, &null_cb, err, sizeof(err)) == OFDIUM_OK);
+        CHECK(g_null_progress_calls > 0);
+        CHECK(starts_with_pk(work / "null_user.ofd"));
 
         // 目录中不存在 .tmp 残留。
         int tmp_count = 0;

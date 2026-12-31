@@ -37,12 +37,6 @@ std::string json_escape(const std::string& s)
     return out;
 }
 
-void key(std::ostringstream& os, const char* name, int indent)
-{
-    for (int i = 0; i < indent; ++i) os << ' ';
-    os << '"' << name << "\": ";
-}
-
 const char* error_name(ofdium_error_code code)
 {
     switch (code) {

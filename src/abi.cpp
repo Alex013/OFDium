@@ -10,25 +10,32 @@
 #include <string>
 
 // ABI v1 布局冻结断言（Windows x64 MSVC/Clang-cl；枚举按 4 字节）。
+// MSVC 的 offsetof 宏展开含 reinterpret_cast，clang-cl 下需用内建形式。
+#if defined(__clang__)
+#    define OFDIUM_OFFSETOF(type, member) __builtin_offsetof(type, member)
+#else
+#    define OFDIUM_OFFSETOF(type, member) offsetof(type, member)
+#endif
 static_assert(sizeof(ofdium::ofdium_options) == 64, "ofdium_options size must be 64");
 static_assert(sizeof(ofdium::ofdium_callbacks) == 32, "ofdium_callbacks size must be 32");
 static_assert(sizeof(ofdium::ofdium_progress) == 12, "ofdium_progress size must be 12");
 static_assert(sizeof(ofdium::ofdium_mode) == 4, "enum size must be 4");
-static_assert(offsetof(ofdium::ofdium_options, mode) == 4, "options.mode offset");
-static_assert(offsetof(ofdium::ofdium_options, font_policy) == 8, "options.font_policy offset");
-static_assert(offsetof(ofdium::ofdium_options, first_page) == 12, "options.first_page offset");
-static_assert(offsetof(ofdium::ofdium_options, last_page) == 16, "options.last_page offset");
-static_assert(offsetof(ofdium::ofdium_options, fallback_dpi) == 20, "options.fallback_dpi offset");
-static_assert(offsetof(ofdium::ofdium_options, fallback_format) == 24, "options.fallback_format offset");
-static_assert(offsetof(ofdium::ofdium_options, jpeg_quality) == 28, "options.jpeg_quality offset");
-static_assert(offsetof(ofdium::ofdium_options, max_ops_per_page) == 32, "options.max_ops_per_page offset");
-static_assert(offsetof(ofdium::ofdium_options, flags) == 36, "options.flags offset");
-static_assert(offsetof(ofdium::ofdium_options, max_raster_pixels) == 40, "options.max_raster_pixels offset");
-static_assert(offsetof(ofdium::ofdium_options, password) == 48, "options.password offset");
-static_assert(offsetof(ofdium::ofdium_options, report_path) == 56, "options.report_path offset");
-static_assert(offsetof(ofdium::ofdium_callbacks, on_progress) == 8, "callbacks.on_progress offset");
-static_assert(offsetof(ofdium::ofdium_callbacks, on_log) == 16, "callbacks.on_log offset");
-static_assert(offsetof(ofdium::ofdium_callbacks, user_data) == 24, "callbacks.user_data offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, mode) == 4, "options.mode offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, font_policy) == 8, "options.font_policy offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, first_page) == 12, "options.first_page offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, last_page) == 16, "options.last_page offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, fallback_dpi) == 20, "options.fallback_dpi offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, fallback_format) == 24, "options.fallback_format offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, jpeg_quality) == 28, "options.jpeg_quality offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, max_ops_per_page) == 32, "options.max_ops_per_page offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, flags) == 36, "options.flags offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, max_raster_pixels) == 40, "options.max_raster_pixels offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, password) == 48, "options.password offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_options, report_path) == 56, "options.report_path offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_callbacks, on_progress) == 8, "callbacks.on_progress offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_callbacks, on_log) == 16, "callbacks.on_log offset");
+static_assert(OFDIUM_OFFSETOF(ofdium::ofdium_callbacks, user_data) == 24, "callbacks.user_data offset");
+#undef OFDIUM_OFFSETOF
 
 namespace ofdium {
 

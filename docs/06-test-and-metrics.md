@@ -100,7 +100,7 @@ PDF 侧渲染：使用固定版本 MuPDF 的 draw device，按同一页面范围
 
 ### 5.3 结构与过程指标
 
-- **合规**：XSD 校验通过率 100%；重复/缺失 ID、未引用资源、非法包路径数均为 0。
+- **合规**：XSD 校验通过率 100%；重复/缺失 ID、未引用资源、非法包路径数均为 0。`tools/ofd_xsd_validate.py` 直接加载 `references/xsd/` 全部 18 个 XSD 校验 OFD 包内 XML；CTest `ofdium.xsd` 同时覆盖正例与坏 XML 反例，zc310 strict 作为交叉校验。
 - **打开成功率**：参考渲染器与阅读器打开率 100%。
 - **页面结构**：页数一致、页面毫米尺寸一致（容差如 ±0.05 mm，校准后确定）、图元计数分布（text/path/image/shading/clip）。
 - **过程**：`pages_vector` 占比、`pages_raster_fallback` 占比及原因直方图、扫描页数量、告警直方图、`VECTOR_WRITE_FAILED` 重试次数、输出/输入字节比、重编码图片数量。
@@ -176,14 +176,17 @@ PDF 侧渲染：使用固定版本 MuPDF 的 draw device，按同一页面范围
 
 ## 11. 工具规划（开发期，不进入 DLL）
 
-- `tools/cli`：`ofdium-cli` 调试命令行（调用 DLL 或内部库），支持全部选项、报告输出、`VECTOR_ONLY` 诊断。
-- `tools/metrics`：编排脚本/小程序（语言在 P1 选择，Python 或 C++ 均可），职责：
-  1. 读取语料清单，批量调用转换器，收集报告 JSON；
-  2. 用 MuPDF 渲染 PDF、用参考渲染器渲染 OFD（同 DPI）；
-  3. 计算视觉/文本/结构指标，输出 `out/metrics/<run-id>/summary.csv`、`summary.json`、`index.html`；
-  4. 与上一基线比较，输出回归差异与需人工抽检页面列表（含并排对比图）。
+- `tools/ofdium_cli.cpp`：`ofdium-cli` 调试命令行（调用 DLL 或内部库），支持全部选项、报告输出、`VECTOR_ONLY` 诊断。
+- `tools/ofdium_metrics.py`：已实现的自动化度量编排脚本（Python 标准库 + 外部工具），职责：
+  1. 批量调用转换器（默认 `tests/data/` 固定样本，可用 `--input` 指定 PDF），收集报告 JSON；
+  2. 直接执行 18 个 XSD 校验与 zc310 `strict` 校验；
+  3. 用 MuPDF（`p0_probe`）渲染 PDF、用 OFDRW 与 zc310 渲染 OFD（同 DPI），调用 `ImageCompare` 计算视觉指标；
+  4. 输出 `out/metrics/summary.json`、`summary.csv` 及逐页中间产物。文本指标、HTML 报告与基线回归对比留到 P3/P5 扩展。
+- `tools/ofd_xsd_validate.py`：加载 `references/xsd/` 全部 18 个 XSD，按根元素选择主 Schema 校验 XML；也可单独命令行调用或接入 CTest `ofdium.xsd`。
 - 工具输出与临时渲染图放 `out/`（已忽略），不提交大文件。
 
 ## 12. 当前状态
 
-- 尚无基线数据与固定阈值；P0 结束后建立首个小规模技术验证报告（不计入正式验收），P1 结束后产出第一份正式基线（`docs/quality-baseline.md`）。
+- P1 首份基线见 `docs/quality-baseline.md`；P2 矢量主链路（旋转、渐变、裁剪/SMask/ImageMask、颜色转换、TrueType 字体嵌入、报告分级）已完成，P2 增量基线已追加到同一文档。
+- 固定样本 21 份全部通过 18 个 XSD 直接校验与 zc310 strict 校验；`tools/ofdium_metrics.py` 已完整跑通 21/21。
+- P1 遗留项中语料库扩充与商业阅读器抽检矩阵暂缓；其余度量脚本、XSD 直接校验和 ABI/clang-cl 回归已完成。

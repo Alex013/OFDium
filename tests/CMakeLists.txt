@@ -22,3 +22,17 @@ target_compile_definitions(ofdium_test_c_consumer PRIVATE _CRT_SECURE_NO_WARNING
 target_compile_options(ofdium_test_c_consumer PRIVATE /W4 /WX /utf-8)
 target_link_libraries(ofdium_test_c_consumer PRIVATE OFDium)
 add_test(NAME ofdium.c_consumer COMMAND ofdium_test_c_consumer WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+# 仓库内 18 个 XSD 直接校验（Python + lxml；选择 PATH 上具备 lxml 的解释器）。
+find_program(OFDIUM_PYTHON NAMES python python3)
+if(OFDIUM_PYTHON)
+    execute_process(COMMAND "${OFDIUM_PYTHON}" -c "import lxml" RESULT_VARIABLE OFDIUM_LXML_RC OUTPUT_QUIET ERROR_QUIET)
+    if(OFDIUM_LXML_RC EQUAL 0)
+        add_test(NAME ofdium.xsd
+            COMMAND "${OFDIUM_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/test_xsd.py"
+                    "$<TARGET_FILE:ofdium-cli>" "${CMAKE_SOURCE_DIR}"
+                    "${CMAKE_CURRENT_BINARY_DIR}/ofdium_xsd_tmp")
+    else()
+        message(WARNING "Python at ${OFDIUM_PYTHON} cannot import lxml; register ofdium.xsd skipped")
+    endif()
+endif()

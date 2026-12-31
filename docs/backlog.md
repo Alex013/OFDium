@@ -32,13 +32,13 @@
 
 ### 遗留待补
 
-- [ ] 语料库 v0 扩充：当前 `corpus/` 40 份、基线仅 3 份，规划目标 100–200 份（持续补充公开可分发/用户提供样本）
-- [ ] 自动化度量工具：把 OFDRW/zc310/ImageCompare/XSD 校验整合为可重复执行的脚本或 `ofdium` 工具子命令
-- [ ] 仓库内 18 个 XSD 接入自动化校验（当前用 zc310 validator；`references/xsd/` 尚未在测试中直接用 Schema 校验）
-- [ ] 商业阅读器抽检矩阵：数科/福昕/WPS 对 P1 新输出复核并记录差异
-- [ ] ABI v1 细节回归：更多 `struct_size`/截断/回调边界组合；跨编译器（clang-cl）验证
+- [ ] 语料库 v0 扩充：当前 `corpus/` 40 份、基线仅 3 份，规划目标 100–200 份（持续补充公开可分发/用户提供样本；本轮按用户要求暂缓）
+- [x] 自动化度量工具：`tools/ofdium_metrics.py` 整合转换、XSD 校验、zc310 strict、OFDRW/zc310 渲染与 ImageCompare，输出 `summary.json` / `summary.csv`；已跑通 21 份固定夹具
+- [x] 仓库内 18 个 XSD 接入自动化校验：`tools/ofd_xsd_validate.py` 编译全部 18 个 Schema 并按根元素校验包内 XML；CTest `ofdium.xsd` 覆盖正例与坏 XML 反例
+- [ ] 商业阅读器抽检矩阵：数科/福昕/WPS 对 P1/P2 新输出复核并记录差异
+- [x] ABI v1 边界回归与跨编译器验证：补充 `struct_size`/错误缓冲截断/回调取消阶段/非法 UTF-8/路径冲突/预算边界等测试；MSVC Release/Debug 与 clang-cl 辅助构建均 4/4 通过
 
-## P2 矢量主链路（进行中）
+## P2 矢量主链路（已完成）
 
 - [x] 路径填充/描边/虚线/线帽/线接/填充规则（基础已实现）
 - [x] 路径裁剪 + 多 Clip 交集/嵌套裁剪栈（基础已实现）

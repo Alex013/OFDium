@@ -2,7 +2,7 @@
 
 将 PDF 转换为 OFD（GB/T 33190-2016《电子文件存储与交换格式 版式文档》）的 Windows C++ 动态库项目。
 
-> 当前状态：**P1 工程骨架与首份基线完成（2026-12-31）**。OFDium C ABI v1.0 已冻结（[docs/05-dll-api-design.md](docs/05-dll-api-design.md)，D-28）；首份基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
+> 当前状态：**P2 矢量主链路完成（2026-12-31）**，P1 遗留的自动化度量脚本、18 个 XSD 直接校验与 ABI/clang-cl 回归已补齐；语料库扩充与商业阅读器抽检暂缓。OFDium C ABI v1.0 已冻结（[docs/05-dll-api-design.md](docs/05-dll-api-design.md)，D-28）；P1/P2 基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
 
 ## 目标
 
@@ -37,7 +37,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-30） |
+| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-35） |
 | [docs/01-requirements-and-scope.md](docs/01-requirements-and-scope.md) | 背景、目标、范围、非目标、关键需求与验收原则 |
 | [docs/02-architecture.md](docs/02-architecture.md) | 总体架构、模块划分、IR、转换流程、错误模型、目录规划 |
 | [docs/03-mupdf-integration.md](docs/03-mupdf-integration.md) | MuPDF 设备捕获、字体/图像/渐变获取、回退渲染、P0 验证清单 |
@@ -59,8 +59,8 @@ Pdf2Ofd/
 ├─ src/                     扁平实现（不按子模块拆目录）：
 │                            abi.cpp / pipeline.* / engine.* / capture.* /
 │                            model.* / ofd_writer.* / report.cpp / platform.*
-├─ tests/                   单元/ABI 测试与小型固定样本（tests/data/）
-├─ tools/ofdium_cli.cpp     调试命令行（不进入 DLL 运行时）
+├─ tests/                   单元/ABI/XSD 测试与小型固定样本（tests/data/）
+├─ tools/                   调试 CLI（ofdium_cli.cpp）、自动化度量（ofdium_metrics.py）、XSD 直验（ofd_xsd_validate.py）
 ├─ third_party/zlib/        内置 zlib 1.3.2（zlib License，D-29）
 ├─ CMakeLists.txt           构建入口
 └─ CMakePresets.json        构建预设（release / debug）
@@ -76,9 +76,16 @@ cmake --build --preset release
 ctest --preset release
 ```
 
-产物位于 `build/release/bin/Release/`：`OFDium.dll`、`OFDium.lib`、`ofdium-cli.exe` 与测试可执行文件。
+产物位于 `build/release/bin/Release/`：`OFDium.dll`、`OFDium.lib`、`ofdium-cli.exe` 与测试可执行文件。CTest 包含 `ofdium.unit`、`ofdium.abi`、`ofdium.c_consumer` 与 `ofdium.xsd`（需要 PATH 上的 Python 具备 `lxml`）。
 
-## P2 增量（2026-12-31，旋转页面/文字/图片）
+自动化度量（默认 21 份固定样本；外部工具路径可用 `--help` 查看或通过环境变量覆盖）：
+
+```powershell
+python tools\ofdium_metrics.py --out out\metrics
+python tools\ofd_xsd_validate.py out\metrics\cases\01_clip_complex\output.ofd --json out\xsd.json
+```
+
+## P2 增量（2026-12-31 完成）
 
 | 用例 | 模式 | OFDRW 差异 / MAE | 严格校验 | 说明 |
 |---|---|---|---:|---|
@@ -88,9 +95,12 @@ ctest --preset release
 
 其他 P2 起步修复：`CaptureDevice` 中 `std::vector`/`std::map` 原先直接位于 `fz_new_derived_device` 的 `calloc` 内存中（未调用构造函数），Debug STL 在旋转页面触发隐式裁剪时崩溃；已把这些非平凡成员移入独立构造的 `CaptureState`，Release/Debug 测试均通过。
 
+P2 其余能力（轴向/径向渐变、文字裁剪、SMask/ImageMask、颜色转换、TrueType 字体嵌入、偶奇裁剪归一化、AUTO 预检回退、报告 A/B/C/D 分级）及全部固定样本基线见 [docs/quality-baseline.md](docs/quality-baseline.md)。
+
 ## 当前步骤
 
-1. P1 工程骨架、C ABI v1、测试与首份基线已完成（见 [docs/quality-baseline.md](docs/quality-baseline.md)）；P2 已启动，旋转页面/旋转文字/旋转图片已完成并有测试样本。
-2. 下一步继续 **P2 矢量主链路**（见 [docs/backlog.md](docs/backlog.md)）：复杂裁剪、基础渐变、图片掩码/透明度、字体嵌入基础、资源回滚、完整语料基线与自动化度量。
+1. P0 技术验证、P1 工程骨架与首份基线、P2 矢量主链路均已完成。
+2. P1 遗留的自动化度量脚本、18 个 XSD 直接校验、ABI 边界回归与 clang-cl 辅助验证已补齐；语料库扩充与商业阅读器抽检按用户要求暂缓。
+3. 下一步进入 **P3 字体管线**（见 [docs/backlog.md](docs/backlog.md)）：CFF/OTF、子集化、字体策略三选项、Type3/连字/竖排等。
 
 P0 已于 2026-12-31 完成技术验证并通过（见 [docs/poc-report.md](docs/poc-report.md)）。
