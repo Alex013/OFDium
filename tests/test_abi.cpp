@@ -318,6 +318,27 @@ int main()
         CHECK(vr.find("\"SHADING\"") != std::string::npos);
     }
 
+    // 5.1) 旋转页面/旋转文字/旋转图片走矢量（P2）。
+    {
+        char err[512] = {0};
+        for (const char* name : {"rotated_crop", "rotated_text", "rotated_image"}) {
+            const std::filesystem::path in = data_dir() / (std::string(name) + ".pdf");
+            const std::filesystem::path out = work / (std::string(name) + ".ofd");
+            const std::filesystem::path report = work / (std::string(name) + "_report.json");
+            ofdium_options opt;
+            ofdium_options_init(&opt);
+            const std::string rp = acp(report);
+            opt.report_path = rp.c_str();
+            CHECK(convert(in, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+            const std::string r = read_text(report);
+            CHECK(r.find("\"pages_vector\": 1") != std::string::npos);
+            CHECK(r.find("\"pages_raster_fallback\": 0") != std::string::npos);
+            CHECK(r.find("ROTATED_TEXT") == std::string::npos);
+            CHECK(r.find("ROTATED_IMAGE") == std::string::npos);
+            CHECK(starts_with_pk(out));
+        }
+    }
+
     // 6) 页范围、密码、IO/OPEN_PDF。
     {
         char err[512] = {0};

@@ -504,25 +504,59 @@ std::string Builder::page_xml(const PageIR& page)
             const int font_id = intern_font(t);
             const int id = alloc_id();
             const BoxMm box = box_from_bbox(t.bbox, 0.25);
-            const double first_x = t.glyphs[0].ox - box.x;
-            const double first_y = t.glyphs[0].oy - box.y;
+            const bool rotated = !(t.dir_x > 0.9999 && std::fabs(t.dir_y) < 0.0001);
+            double first_x = 0.0;
+            double first_y = 0.0;
+            std::string ctm_attr;
             std::string dx;
             std::string dy;
             bool any_dy = false;
-            for (size_t i = 1; i < t.glyphs.size(); ++i) {
-                const double dxi = t.glyphs[i].ox - t.glyphs[i - 1].ox;
-                const double dyi = t.glyphs[i].oy - t.glyphs[i - 1].oy;
-                if (i > 1) {
-                    dx += ' ';
-                    dy += ' ';
+            const double ux = t.dir_x;
+            const double uy = t.dir_y;
+            const double vx = -uy;
+            const double vy = ux;
+            if (rotated) {
+                const double y0_local = t.size > 0.0 ? t.size : 1.0;
+                const double p0x = t.glyphs[0].ox - box.x;
+                const double p0y = t.glyphs[0].oy - box.y;
+                const double tx = p0x - y0_local * vx;
+                const double ty = p0y - y0_local * vy;
+                ctm_attr = " CTM=\"" + fmt_num(ux) + " " + fmt_num(uy) + " " + fmt_num(vx) + " " + fmt_num(vy) +
+                           " " + fmt_num(tx) + " " + fmt_num(ty) + "\"";
+                first_x = 0.0;
+                first_y = y0_local;
+                for (size_t i = 1; i < t.glyphs.size(); ++i) {
+                    const double rx = t.glyphs[i].ox - t.glyphs[i - 1].ox;
+                    const double ry = t.glyphs[i].oy - t.glyphs[i - 1].oy;
+                    const double dxi = rx * ux + ry * uy;
+                    const double dyi = rx * vx + ry * vy;
+                    if (i > 1) {
+                        dx += ' ';
+                        dy += ' ';
+                    }
+                    dx += fmt_num(dxi);
+                    dy += fmt_num(dyi);
+                    if (std::fabs(dyi) > 0.001) any_dy = true;
                 }
-                dx += fmt_num(dxi);
-                dy += fmt_num(dyi);
-                if (std::fabs(dyi) > 0.001) any_dy = true;
+            }
+            else {
+                first_x = t.glyphs[0].ox - box.x;
+                first_y = t.glyphs[0].oy - box.y;
+                for (size_t i = 1; i < t.glyphs.size(); ++i) {
+                    const double dxi = t.glyphs[i].ox - t.glyphs[i - 1].ox;
+                    const double dyi = t.glyphs[i].oy - t.glyphs[i - 1].oy;
+                    if (i > 1) {
+                        dx += ' ';
+                        dy += ' ';
+                    }
+                    dx += fmt_num(dxi);
+                    dy += fmt_num(dyi);
+                    if (std::fabs(dyi) > 0.001) any_dy = true;
+                }
             }
             std::string obj = "<ofd:TextObject ID=\"" + std::to_string(id) + "\" Boundary=\"" + box_string(box) +
-                              "\" Font=\"" + std::to_string(font_id) + "\" Size=\"" + fmt_num(t.size) +
-                              "\" Stroke=\"" + (t.stroke ? "true" : "false") + "\" Fill=\"" +
+                              "\"" + ctm_attr + " Font=\"" + std::to_string(font_id) + "\" Size=\"" +
+                              fmt_num(t.size) + "\" Stroke=\"" + (t.stroke ? "true" : "false") + "\" Fill=\"" +
                               (t.fill ? "true" : "false") + "\"";
             if (t.stroke) {
                 obj += stroke_style_attrs(t.stroke_style);
@@ -548,7 +582,21 @@ std::string Builder::page_xml(const PageIR& page)
             const double y0 = img.rect[1];
             const double w = std::max(img.rect[2] - img.rect[0], 0.02);
             const double h = std::max(img.rect[3] - img.rect[1], 0.02);
-            const std::string ctm = fmt_num(w) + " 0 0 " + fmt_num(h) + " 0 0";
+            double a = img.matrix[0];
+            double b = img.matrix[1];
+            double c = img.matrix[2];
+            double d = img.matrix[3];
+            double e = img.matrix[4];
+            double f = img.matrix[5];
+            if (a == 0.0 && b == 0.0 && c == 0.0 && d == 0.0 && e == 0.0 && f == 0.0) {
+                // 未显式提供 matrix 的简单图片（例如整页 raster）：等价于轴对齐放置。
+                a = w;
+                d = h;
+                e = x0;
+                f = y0;
+            }
+            const std::string ctm = fmt_num(a) + " " + fmt_num(b) + " " + fmt_num(c) + " " + fmt_num(d) + " " +
+                                    fmt_num(e - x0) + " " + fmt_num(f - y0);
             const BoxMm ibox{x0, y0, w, h};
             const std::string img_clips = clips_xml(page, img.clip_set, ibox);
             std::string obj = "<ofd:ImageObject ID=\"" + std::to_string(id) + "\" Boundary=\"" + fmt_num(x0) +

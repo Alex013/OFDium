@@ -76,6 +76,8 @@ struct TextOp {
     StrokeStyle stroke_style;
     bool vertical = false;
     bool rotated = false;
+    double dir_x = 1.0;  // 基线方向（页面坐标系单位向量）
+    double dir_y = 0.0;
     double bbox[4] = {0, 0, 0, 0};
     std::vector<Glyph> glyphs;
 };
@@ -86,7 +88,8 @@ struct ImageOp {
     std::vector<uint8_t> bytes;
     int width = 0;
     int height = 0;
-    double rect[4] = {0, 0, 0, 0};  // x0 y0 x1 y1，页面毫米
+    double rect[4] = {0, 0, 0, 0};  // x0 y0 x1 y1，页面毫米（旋转图片为轴对齐外接框）
+    double matrix[6] = {0, 0, 0, 0, 0, 0};  // 图片单位正方形到页面毫米的仿射变换 a b c d e f
     double alpha = 1.0;
     int clip_set = -1;
     bool rotated = false;
@@ -239,6 +242,7 @@ namespace ofdium::model::reason {
 inline constexpr const char* kType3Font = "TYPE3_FONT";
 inline constexpr const char* kVerticalText = "VERTICAL_TEXT";
 inline constexpr const char* kRotatedText = "ROTATED_TEXT";
+inline constexpr const char* kMirroredText = "MIRRORED_TEXT";
 inline constexpr const char* kRotatedImage = "ROTATED_IMAGE";
 inline constexpr const char* kStrokeClip = "STROKE_CLIP";
 inline constexpr const char* kTextClip = "TEXT_CLIP";

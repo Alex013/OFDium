@@ -47,6 +47,7 @@
 | [docs/07-roadmap-and-risks.md](docs/07-roadmap-and-risks.md) | 阶段计划（P0 ～ P6）、工作量估计、风险登记、待确认问题 |
 | [docs/poc-report.md](docs/poc-report.md) | P0 技术验证报告：V-01 ～ V-14 结论、实测指标、发现的问题与 P1 优先项 |
 | [docs/quality-baseline.md](docs/quality-baseline.md) | P1 首份质量基线：测试结果、代表语料指标、已知边界 |
+| [docs/backlog.md](docs/backlog.md) | 未完成任务清单（可勾选，按 P1 遗留 / P2～P6 组织） |
 
 ## 仓库结构（P1 实际布局）
 
@@ -77,9 +78,19 @@ ctest --preset release
 
 产物位于 `build/release/bin/Release/`：`OFDium.dll`、`OFDium.lib`、`ofdium-cli.exe` 与测试可执行文件。
 
+## P2 增量（2026-12-31，旋转页面/文字/图片）
+
+| 用例 | 模式 | OFDRW 差异 / MAE | 严格校验 | 说明 |
+|---|---|---|---:|---|
+| `rotated_crop.pdf`（CropBox 偏移 + `/Rotate 90` + 旋转文字） | vector | 1.28% / 2.07 | valid，0/0 | zc310 渲染 2.66% / 2.03；模板与 PDF 页面方向/尺寸一致（334×417 @150DPI） |
+| `rotated_text.pdf`（0°/90°/180°/270° 文字 + 路径） | vector | 2.48% / 3.45 | valid，0/0 | 文本 `CTM` 按基线方向输出 |
+| `rotated_image.pdf`（JPEG 旋转 30° 放置） | vector | 0.0019% / 0.06 | valid，0/0 | `ImageObject Boundary+CTM` 与 zc310 输出一致 |
+
+其他 P2 起步修复：`CaptureDevice` 中 `std::vector`/`std::map` 原先直接位于 `fz_new_derived_device` 的 `calloc` 内存中（未调用构造函数），Debug STL 在旋转页面触发隐式裁剪时崩溃；已把这些非平凡成员移入独立构造的 `CaptureState`，Release/Debug 测试均通过。
+
 ## 当前步骤
 
-1. P1 工程骨架、C ABI v1、测试与首份基线已完成（见 [docs/quality-baseline.md](docs/quality-baseline.md)）；
-2. 下一步进入 **P2 矢量主链路**：在正式结构中完善裁剪/文字/图片/字体嵌入基础能力与语料基线（阈值校准在后续阶段）。
+1. P1 工程骨架、C ABI v1、测试与首份基线已完成（见 [docs/quality-baseline.md](docs/quality-baseline.md)）；P2 已启动，旋转页面/旋转文字/旋转图片已完成并有测试样本。
+2. 下一步继续 **P2 矢量主链路**（见 [docs/backlog.md](docs/backlog.md)）：复杂裁剪、基础渐变、图片掩码/透明度、字体嵌入基础、资源回滚、完整语料基线与自动化度量。
 
 P0 已于 2026-12-31 完成技术验证并通过（见 [docs/poc-report.md](docs/poc-report.md)）。

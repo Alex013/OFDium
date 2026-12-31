@@ -113,7 +113,7 @@
   - 支持规范的 `g N v` 重复压缩（可选优化，先正确后压缩；压缩器需单测）；
   - 多个 `TextCode` 用于同一对象内换行/不连续位置（按需）。
 - 文本转义（规范表 45）：不在 XML 编码字符范围内的字符采用 `\` 加四位十六进制数转义；文本中出现的空格也需要转义；当 `TextCode` 仅作占位符使用（配合 `CGTransform`/`Glyphs`）时一律使用 `¤`（U+00A4）占位；禁止输出非法 XML 控制字符；文本内容统一 UTF-8（IR 内部为 Unicode 码点）。
-- 方向：水平文字默认；竖排使用 `wmode` 与 `ReadDirection/CharDirection`、`DeltaY`；旋转文字用 `CTM`（旋转角来自捕获到的基线方向）。复杂竖排/双向文字样本列入 P0 验证；无法保证正确时走字体/轮廓回退并记录。
+- 方向：水平文字默认；竖排使用 `wmode` 与 `ReadDirection/CharDirection`、`DeltaY`；旋转文字用 `CTM`（旋转角来自捕获到的基线方向）。**P2 实现**：捕获阶段记录基线单位向量 `(dir_x, dir_y)`（来自 `fz_text_span.trm` 与页面 CTM 的乘积的 x 轴方向）；写出时若方向非 `(1,0)`，以 `Boundary` 为轴对齐外接框，`TextCode X=0/Y=字号`、`DeltaX/DeltaY` 取相邻字形原点在基线/垂直方向的投影，并写 `CTM="ux uy vx vy tx ty"`（`v=(-uy,ux)`，`t = p0 - Boundary.origin - 字号*v`），与 zc310/ofd 对旋转文字的输出约定一致；镜像/反射文字（gm 行列式为正）仍标记 `MIRRORED_TEXT` 回退。竖排、复杂双向文字样本继续列为 P3 专项；无法保证正确时走字体/轮廓回退并记录。
 - 字形与字符非一一对应（连字、组合字符）：使用 `CGTransform`（属性 `CodePosition` 必选、`CodeCount` 默认 1、`GlyphCount` 默认 1，子元素 `Glyphs` 给出字形索引序列）表达“多个字符对应同一字形”等关系（GB/T 33190-2016 第 11.4 节）；P0 用 `fi` 连字样本验证“显示、复制、检索”三者一致。
 
 ### 5.4 字体资源（Font）
@@ -142,6 +142,7 @@
 
 - 资源：`DocumentRes.xml` 的 `MultiMedias/MultiMedia` 登记 `ID`、`Type="Image"`、`Format`（如 `PNG`/`JPEG`），并以**子元素** `<ofd:MediaFile>` 给出相对 `BaseLoc="Res"` 的路径（如 `image_0.png`）；`ImageObject` 通过 `ResourceID` 引用（表 43 正文拼写为 `ResouceID`，附录 A 的 XSD 为 `ResourceID`，**以 XSD 为准**），`Boundary` 为放置区域，必要时附带 `CTM`。
 - **图像对象必须写 `CTM`**：按规范 8.1.4，先经 `Boundary` 平移到对象空间，再在对象空间内应用 `CTM`；图像在对象空间中是 `[0,1]×[0,1]` 的单位正方形，因此需写 `CTM="w 0 0 h 0 0"`（`w/h` 与 `Boundary` 的宽高一致）把图像拉伸到 `Boundary`。**P0 实测教训**：原型最初只写 `Boundary` 不写 `CTM`，OFDRW 与 zc310 渲染器能自动按 `Boundary` 拉伸（掩盖了问题），但数科 OFD 阅读器不显示图像——纯图像页（01 扫描件直通、03 整页回退）表现为“打不开/空白页”，文字页中的图标也缺失。补上 `CTM="w 0 0 h 0 0"` 后正常。
+- **旋转/翻转图片（P2 实现）**：捕获阶段由设备回调 CTM 的四个角点得到单位正方形到页面毫米的仿射矩阵 `[a b c d e f]`，`Boundary` 取四角轴对齐外接框（mm），写出的 `CTM="a b c d (e-x0) (f-y0)"` 即相对 `Boundary` 左上角的局部变换；`a=w,b=c=0,d=h,e-f=x0/y0` 时退化为轴对齐 `w 0 0 h 0 0`。该约定与 zc310/ofd 对旋转图片的输出一致（`tests/data/rotated_image.pdf` 与 PDF 渲染差异 0.002%）。`ImageObject` 的 `Boundary` 在旋转后仍为外接框，图像原始像素不重采样。
 - 编码策略：
   - 标准表 19 列出的图片格式为 BMP、JPEG、PNG、TIFF（不支持多页）、AVS；本设计只输出 PNG 与 JPEG（阅读器兼容性最好、工具链简单）；JBIG2/CCITT/JPX 等 PDF 内部编码由 MuPDF 解码后转 PNG；
   - JPEG 压缩流可直通且阅读器兼容：保留原始 JPEG 字节（不重编码）；

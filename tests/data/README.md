@@ -9,5 +9,8 @@
 | `scan_flate.pdf` | 1 页 200×200 pt，单张 64×64 RGB Flate 图像覆盖整页 | 扫描件直通（PNG 解码重编码） |
 | `shading.pdf` | 1 页轴向渐变着色（`/ShadingType 2`） | AUTO 整页回退、`VECTOR_ONLY` 返回 `UNSUPPORTED_FEATURE` |
 | `encrypted_rc4.pdf` | `simple.pdf` 的 RC4-128 加密版本，用户口令 `test123`，owner 口令 `owner456` | 口令缺失/错误/正确与报告 `encrypted` 标志 |
+| `rotated_crop.pdf` | 1 页，MediaBox 300×200 pt、CropBox 偏移、`/Rotate 90`，路径 + 旋转文字 | 页面几何 + 旋转文字 `TextObject CTM` |
+| `rotated_text.pdf` | 1 页，0°/90°/180°/270° 四个文本方向 + 路径 | 任意角度旋转文字 |
+| `rotated_image.pdf` | 1 页，JPEG 图片旋转 30° 放置 | 旋转图片 `ImageObject CTM` |
 
 > 生成方式：`simple.pdf`、`scan_flate.pdf`、`shading.pdf` 与 `scan_jpeg.pdf` 用最小 PDF 对象脚本生成；`encrypted_rc4.pdf` 用 pypdf（RC4-128）生成。样本体积均很小，可随仓库分发。

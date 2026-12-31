@@ -197,6 +197,12 @@ void make_full_page_image(PageIR& page, RenderedImage&& img)
     op.rect[1] = 0.0;
     op.rect[2] = page.width_mm;
     op.rect[3] = page.height_mm;
+    op.matrix[0] = page.width_mm;
+    op.matrix[1] = 0.0;
+    op.matrix[2] = 0.0;
+    op.matrix[3] = page.height_mm;
+    op.matrix[4] = 0.0;
+    op.matrix[5] = 0.0;
     page.images.clear();
     page.paths.clear();
     page.texts.clear();

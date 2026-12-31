@@ -17,6 +17,13 @@ namespace {
 
 using namespace ofdium::model;
 
+// 非平凡 C++ 状态放在独立对象里，不放进由 MuPDF calloc 分配的 CaptureDevice。
+struct CaptureState {
+    std::vector<ClipPath> clip_stack;
+    std::vector<bool> clip_supported;
+    std::map<std::string, std::string> font_families;
+};
+
 struct CaptureDevice {
     fz_device super;
     PageIR* page = nullptr;
@@ -27,10 +34,8 @@ struct CaptureDevice {
     int group_depth = 0;
     int tile_depth = 0;
     int layer_depth = 0;
-    std::vector<ClipPath> clip_stack;
-    std::vector<bool> clip_supported;
     int current_clip_set = -1;
-    const std::map<std::string, std::string>* font_families = nullptr;
+    CaptureState* state = nullptr;
 };
 
 double mm_x(const CaptureDevice* dev, double x)
@@ -45,11 +50,11 @@ double mm_y(const CaptureDevice* dev, double y)
 
 void update_clip_snapshot(CaptureDevice* dev)
 {
-    if (dev->clip_stack.empty()) {
+    if (dev->state->clip_stack.empty()) {
         dev->current_clip_set = -1;
         return;
     }
-    dev->page->clip_sets.push_back(dev->clip_stack);
+    dev->page->clip_sets.push_back(dev->state->clip_stack);
     dev->current_clip_set = static_cast<int>(dev->page->clip_sets.size()) - 1;
 }
 
@@ -226,9 +231,9 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         }
         const char* font_name = fz_font_name(ctx, span->font);
         item.font_name = font_name != nullptr ? font_name : "";
-        if (dev->font_families != nullptr) {
-            const auto it = dev->font_families->find(item.font_name);
-            if (it != dev->font_families->end()) {
+        if (dev->state != nullptr) {
+            const auto it = dev->state->font_families.find(item.font_name);
+            if (it != dev->state->font_families.end()) {
                 item.font_name = it->second;
             }
         }
@@ -252,6 +257,7 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         }
 
         bool have_bbox = false;
+        bool mirrored = false;
         fz_rect union_rect{1e30f, 1e30f, -1e30f, -1e30f};
         float first_size = 0.0f;
 
@@ -264,10 +270,20 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             const float size = fz_matrix_expansion(gm);
             if (i == 0) {
                 first_size = size;
+                const float xlen0 = std::sqrt(gm.a * gm.a + gm.b * gm.b);
+                if (xlen0 > 1e-6f) {
+                    item.dir_x = static_cast<double>(gm.a / xlen0);
+                    item.dir_y = static_cast<double>(gm.b / xlen0);
+                }
             }
             const float xlen = std::sqrt(gm.a * gm.a + gm.b * gm.b);
-            if (gm.a <= 0.0f || std::fabs(gm.b) > 1e-3f * std::max(1.0f, xlen)) {
+            if (item.dir_y != 0.0 || item.dir_x < 0.0 || gm.a <= 0.0f ||
+                std::fabs(gm.b) > 1e-3f * std::max(1.0f, xlen)) {
                 item.rotated = true;
+            }
+            // MuPDF 字形空间 y 向上、页面 y 向下，正常文字 gm 行列式为负；镜像/反射文字反而为正。
+            if (gm.a * gm.d - gm.b * gm.c >= 0.0f) {
+                mirrored = true;
             }
             const fz_point origin = page_point(0.0f, 0.0f, gm);
             item.glyphs.push_back(Glyph{gi.gid, gi.ucs, mm_x(dev, origin.x), mm_y(dev, origin.y)});
@@ -296,7 +312,9 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
 
         if (item.rotated) {
             page.counts.rotated_texts++;
-            page.add_fallback(reason::kRotatedText);
+        }
+        if (mirrored) {
+            page.add_fallback(reason::kMirroredText);
         }
         if (item.glyphs.empty()) {
             continue;
@@ -340,17 +358,35 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
     const fz_point p10 = page_point(1, 0, ctm);
     const fz_point p01 = page_point(0, 1, ctm);
     const fz_point p11 = page_point(1, 1, ctm);
-    const bool axis_aligned = std::fabs(p10.y - p00.y) < 1e-3f && std::fabs(p01.x - p00.x) < 1e-3f &&
-                              (p10.x - p00.x) > 0.0f && (p11.y - p00.y) > 0.0f;
+    const double x00 = mm_x(dev, p00.x);
+    const double y00 = mm_y(dev, p00.y);
+    const double x10 = mm_x(dev, p10.x);
+    const double y10 = mm_y(dev, p10.y);
+    const double x01 = mm_x(dev, p01.x);
+    const double y01 = mm_y(dev, p01.y);
+    const double x11 = mm_x(dev, p11.x);
+    const double y11 = mm_y(dev, p11.y);
+    const double det = (x10 - x00) * (y01 - y00) - (y10 - y00) * (x01 - x00);
+    if (!std::isfinite(det) || std::fabs(det) < 1e-9) {
+        page.add_fallback(reason::kImageDecodeFallback);
+        return;
+    }
+    const bool axis_aligned = std::fabs(y10 - y00) < 1e-4 && std::fabs(x01 - x00) < 1e-4 &&
+                              (x10 - x00) > 0.0 && (y01 - y00) > 0.0;
     if (!axis_aligned) {
         item.rotated = true;
         page.counts.rotated_images++;
-        page.add_fallback(reason::kRotatedImage);
     }
-    item.rect[0] = mm_x(dev, p00.x);
-    item.rect[1] = mm_y(dev, p00.y);
-    item.rect[2] = mm_x(dev, p10.x);
-    item.rect[3] = mm_y(dev, p11.y);
+    item.rect[0] = std::min({x00, x10, x01, x11});
+    item.rect[1] = std::min({y00, y10, y01, y11});
+    item.rect[2] = std::max({x00, x10, x01, x11});
+    item.rect[3] = std::max({y00, y10, y01, y11});
+    item.matrix[0] = x10 - x00;
+    item.matrix[1] = y10 - y00;
+    item.matrix[2] = x01 - x00;
+    item.matrix[3] = y01 - y00;
+    item.matrix[4] = x00;
+    item.matrix[5] = y00;
     item.width = img->w;
     item.height = img->h;
 
@@ -441,13 +477,13 @@ void cb_clip_path(fz_context* ctx, fz_device* dev_, const fz_path* path, int eve
         cp.cmds = std::move(cmds);
         cp.even_odd = even_odd != 0;
         rect_to_mm(dev, r, cp.bbox);
-        dev->clip_stack.push_back(std::move(cp));
-        dev->clip_supported.push_back(true);
+        dev->state->clip_stack.push_back(std::move(cp));
+        dev->state->clip_supported.push_back(true);
         dev->page->counts.clips++;
         update_clip_snapshot(dev);
     }
     else {
-        dev->clip_supported.push_back(false);
+        dev->state->clip_supported.push_back(false);
     }
 }
 
@@ -457,7 +493,7 @@ void cb_clip_stroke_path(fz_context* ctx, fz_device* dev_, const fz_path*, const
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     dev->clip_depth++;
-    dev->clip_supported.push_back(false);
+    dev->state->clip_supported.push_back(false);
     dev->page->counts.clips++;
     dev->page->counts.stroke_clips++;
     dev->page->add_fallback(reason::kStrokeClip);
@@ -482,7 +518,7 @@ void cb_clip_text(fz_context* ctx, fz_device* dev_, const fz_text*, fz_matrix, f
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     dev->clip_depth++;
-    dev->clip_supported.push_back(false);
+    dev->state->clip_supported.push_back(false);
     dev->page->counts.clips++;
     dev->page->counts.text_clips++;
     dev->page->add_fallback(reason::kTextClip);
@@ -494,7 +530,7 @@ void cb_clip_stroke_text(fz_context* ctx, fz_device* dev_, const fz_text*, const
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     dev->clip_depth++;
-    dev->clip_supported.push_back(false);
+    dev->state->clip_supported.push_back(false);
     dev->page->counts.clips++;
     dev->page->counts.text_clips++;
     dev->page->add_fallback(reason::kTextClip);
@@ -535,7 +571,7 @@ void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image*, fz_matrix, 
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     dev->clip_depth++;
-    dev->clip_supported.push_back(false);
+    dev->state->clip_supported.push_back(false);
     dev->page->counts.clips++;
     dev->page->counts.image_clips++;
     dev->page->add_fallback(reason::kImageClip);
@@ -546,11 +582,11 @@ void cb_pop_clip(fz_context* ctx, fz_device* dev_)
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     (void)ctx;
     if (dev->clip_depth > 0) dev->clip_depth--;
-    if (!dev->clip_supported.empty()) {
-        const bool supported = dev->clip_supported.back();
-        dev->clip_supported.pop_back();
-        if (supported && !dev->clip_stack.empty()) {
-            dev->clip_stack.pop_back();
+    if (!dev->state->clip_supported.empty()) {
+        const bool supported = dev->state->clip_supported.back();
+        dev->state->clip_supported.pop_back();
+        if (supported && !dev->state->clip_stack.empty()) {
+            dev->state->clip_stack.pop_back();
             update_clip_snapshot(dev);
         }
     }
@@ -810,10 +846,9 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
     dev->tile_depth = 0;
     dev->layer_depth = 0;
     dev->current_clip_set = -1;
-    dev->clip_stack.clear();
-    dev->clip_supported.clear();
-    std::map<std::string, std::string> font_families = build_font_family_map(ctx, page);
-    dev->font_families = &font_families;
+    CaptureState capture_state;
+    capture_state.font_families = build_font_family_map(ctx, page);
+    dev->state = &capture_state;
 
     dev->super.fill_path = cb_fill_path;
     dev->super.stroke_path = cb_stroke_path;
@@ -858,10 +893,9 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
     if (out.paths.empty() && out.texts.empty() && out.images.size() == 1) {
         const ImageOp& img = out.images.front();
         const double page_area = out.width_mm * out.height_mm;
-        const double w = img.rect[2] - img.rect[0];
-        const double h = img.rect[3] - img.rect[1];
-        if (!img.rotated && page_area > 0.0 && w > 0.0 && h > 0.0) {
-            const double coverage = (w * h) / page_area;
+        const double image_area = std::fabs(img.matrix[0] * img.matrix[3] - img.matrix[1] * img.matrix[2]);
+        if (page_area > 0.0 && image_area > 0.0) {
+            const double coverage = image_area / page_area;
             if (coverage >= 0.97) {
                 out.scan_page = true;
             }
