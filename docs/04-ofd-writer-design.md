@@ -226,10 +226,11 @@
 | 类别 | 代码 | 含义 | AUTO 行为 |
 |---|---|---|---|
 | 图形状态 | `BLEND_MODE` | 非 Normal 混合模式 | 回退 |
-| 图形状态 | `GROUP_TRANSPARENCY` | 透明组/隔离组/挖空组/组 alpha≠1 | 回退 |
+| 图形状态 | `GROUP_TRANSPARENCY` | 透明组/挖空组/组 alpha≠1（normal 混合且 alpha=1、非挖空的隔离组/声明色彩空间组可等价展平，见 D-40） | 回退（仅不可等价展平） |
 | 图形状态 | `SOFT_MASK` | 亮度或 alpha 软蒙版 | 回退 |
 | 图形状态 | `PATTERN` | 平铺图案 | 回退 |
 | 图形状态 | `MESH_SHADING` | 网格/函数着色无法映射 | 回退 |
+| 图形状态 | `SHADING` | 渐变着色无法可靠映射（如径向非相似变换/退化参数） | 回退 |
 | 裁剪 | `STROKE_CLIP` / `TEXT_CLIP` / `IMAGE_CLIP` / `COMPLEX_CLIP` | 复杂裁剪 | 回退 |
 | 预算 | `PAGE_BUDGET_EXCEEDED` | 图元数/复杂度超限 | 回退 |
 | 预算 | `RASTER_DPI_CLAMPED` | 回退 DPI 因像素预算被降低 | 告警（非回退） |
@@ -239,6 +240,7 @@
 | 字体 | `FONT_PROGRAM_UNUSABLE` | 源嵌入字体程序无法取出/不可用，转系统引用或轮廓化 | 告警（非回退） |
 | 字体 | `FONT_SUBSTITUTED` | 字体被替换为随库开源字体（`PREFER_TEXT` 或兜底） | 告警（非回退） |
 | 字体 | `FONT_OUTLINED` | 字体被轮廓化 | 告警（非回退，文本层丢失） |
+| 字体 | `TYPE3_FONT` | Type3 字体无法轮廓化 | 回退 |
 | 字体 | `UNICODE_UNMAPPED` | 字形无法可靠映射 Unicode | 告警（配合轮廓化） |
 | 图像 | `IMAGE_REENCODED` | 图像被重编码（非直通） | 信息/告警（非回退） |
 | 图像 | `IMAGE_DECODE_FALLBACK` | 图像无法直通/解码，改由整页回退或其他路径 | 告警或回退 |

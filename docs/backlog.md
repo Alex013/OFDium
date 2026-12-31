@@ -77,12 +77,12 @@
 ## P4 高级图形与回退判定完善
 
 - [ ] 渐变完整映射：色标离散化、Extend、径向参数、网格/函数着色
-- [ ] Pattern/平铺图案、软蒙版、混合模式/透明组/隔离/挖空组的原生映射或逐项结论
-- [ ] 复杂裁剪（文字/图片/描边裁剪）完整判定与实现
-- [ ] 图像编码长尾：JBIG2/CCITT/JPX、CMYK/ICC、异常掩码
+- [x] Pattern/平铺图案、软蒙版、混合模式/透明组/隔离/挖空组的原生映射或逐项结论：normal 混合 + alpha=1 + 非挖空透明组（含隔离/声明色彩空间）等价展平（D-40）；Pattern/软蒙版/非 Normal 混合/alpha<1/挖空组保持显式回退（D-34）。镜像/反射文字改用 `TextObject CTM` 原生输出（D-40）
+- [x] 复杂裁剪（文字/图片/描边裁剪）完整判定与实现（P2 已实现文字/图片/偶奇裁剪；P4 结论：描边图案/渐变裁剪保持 `STROKE_CLIP`、退化裁剪保持 `COMPLEX_CLIP` 显式回退）
+- [ ] 图像编码长尾：JBIG2/CCITT/JPX、CMYK/ICC、异常掩码（当前经 MuPDF 解码转 PNG，已记录 `IMAGE_REENCODED`/`IMAGE_DECODE_FALLBACK`；专项优化后置）
 - [ ] 预算策略完善：图元上限、像素上限自动降 DPI、回退质量与体积优化
-- [ ] 回退原因码与 `docs/04` 7.2 完全对齐（当前临时原因码 `SHADING`、`IMAGE_MASK` 等需归并）
-- [ ] 基于完整语料的回退比例优化（降低 `CLIP_PATH` 以外的回退分布）
+- [x] 回退原因码与 `docs/04` 7.2 对齐：补齐 `SHADING`、`TYPE3_FONT` 行；`docs/04` 7.2 与 `src/model.h` 常量对齐（历史保留常量不删除）
+- [x] 基于完整语料的回退比例优化：本地 159 份语料向量模式扫描回退页 3.62%→0.87%（`GROUP_TRANSPARENCY` 41→4、`MIRRORED_TEXT` 12→0；剩余 BLEND_MODE 8、GROUP_TRANSPARENCY 4、COMPLEX_CLIP 1；30M/5M 两份大文件扫描超时待性能/预算阶段排查）
 
 ## P5 结构、性能与交付打磨
 

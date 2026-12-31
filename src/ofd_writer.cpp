@@ -621,6 +621,7 @@ std::string Builder::page_xml(const PageIR& page)
             const int id = alloc_id();
             const BoxMm box = box_from_bbox(t.bbox, 0.25);
             const bool rotated = !(t.dir_x > 0.9999 && std::fabs(t.dir_y) < 0.0001);
+            const bool use_ctm = rotated || t.mirrored;
             double first_x = 0.0;
             double first_y = 0.0;
             std::string ctm_attr;
@@ -631,23 +632,26 @@ std::string Builder::page_xml(const PageIR& page)
             const double uy = t.dir_y;
             const double vx = -uy;
             const double vy = ux;
+            // 镜像/反射文字：字形垂直方向（局部 y 轴）与正常相反，用 CTM 表达反射。
+            const double ycol_x = t.mirrored ? -vx : vx;
+            const double ycol_y = t.mirrored ? -vy : vy;
             const double g0x = draws[0].glyph->ox;
             const double g0y = draws[0].glyph->oy;
-            if (rotated) {
+            if (use_ctm) {
                 const double y0_local = t.size > 0.0 ? t.size : 1.0;
                 const double p0x = g0x - box.x;
                 const double p0y = g0y - box.y;
-                const double tx = p0x - y0_local * vx;
-                const double ty = p0y - y0_local * vy;
-                ctm_attr = " CTM=\"" + fmt_num(ux) + " " + fmt_num(uy) + " " + fmt_num(vx) + " " + fmt_num(vy) +
-                           " " + fmt_num(tx) + " " + fmt_num(ty) + "\"";
+                const double tx = p0x - y0_local * ycol_x;
+                const double ty = p0y - y0_local * ycol_y;
+                ctm_attr = " CTM=\"" + fmt_num(ux) + " " + fmt_num(uy) + " " + fmt_num(ycol_x) + " " +
+                           fmt_num(ycol_y) + " " + fmt_num(tx) + " " + fmt_num(ty) + "\"";
                 first_x = 0.0;
                 first_y = y0_local;
                 for (size_t i = 1; i < draws.size(); ++i) {
                     const double rx = draws[i].glyph->ox - draws[i - 1].glyph->ox;
                     const double ry = draws[i].glyph->oy - draws[i - 1].glyph->oy;
                     const double dxi = rx * ux + ry * uy;
-                    const double dyi = rx * vx + ry * vy;
+                    const double dyi = rx * ycol_x + ry * ycol_y;
                     if (i > 1) {
                         dx += ' ';
                         dy += ' ';

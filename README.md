@@ -2,7 +2,7 @@
 
 将 PDF 转换为 OFD（GB/T 33190-2016《电子文件存储与交换格式 版式文档》）的 Windows C++ 动态库项目。
 
-> 当前状态：**P3 字体管线完成（2026-12-31，含收尾 D-39）**（TrueType/OpenType-CFF 嵌入、保留 GID 的字体子集化、CGTransform 连字、PREFER_TEXT/PREFER_VISUAL、内置开源替换字体、Type3/无 ToUnicode 显式处理、竖排、字体告警；文本抽取/位置误差指标与 CID CFF local subrs 裁剪后置）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。P1/P2/P3 基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
+> 当前状态：**P3 字体管线完成（2026-12-31，含收尾 D-39）；P4 进行中（D-40）**（TrueType/OpenType-CFF 嵌入、保留 GID 的字体子集化、CGTransform 连字、PREFER_TEXT/PREFER_VISUAL、内置开源替换字体、Type3/无 ToUnicode 显式处理、竖排、字体告警；P4 已完成正常透明组展平与镜像文字 CTM，本地语料回退页 3.62%→0.87%；文本抽取/位置误差指标与 CID CFF local subrs 裁剪后置）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。P1/P2/P3/P4 基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；P0 验证结论见 [docs/poc-report.md](docs/poc-report.md)。
 
 ## 目标
 

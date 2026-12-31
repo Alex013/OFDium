@@ -96,6 +96,7 @@ struct TextOp {
     StrokeStyle stroke_style;
     bool vertical = false;
     bool rotated = false;
+    bool mirrored = false;  // 反射/镜像文字：字形垂直方向与正常相反，用 CTM 表达
     double dir_x = 1.0;  // 基线方向（页面坐标系单位向量）
     double dir_y = 0.0;
     double bbox[4] = {0, 0, 0, 0};

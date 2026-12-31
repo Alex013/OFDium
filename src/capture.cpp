@@ -932,6 +932,7 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             }
         }
 
+        item.mirrored = mirrored;
         if (item.rotated) {
             page.counts.rotated_texts++;
         }
@@ -974,7 +975,7 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         }
         enum class FontAction { Embed, System, Substitute, Outline };
         FontAction action = FontAction::System;
-        if (unmapped || is_type3 || mirrored) {
+        if (unmapped || is_type3) {
             action = FontAction::Outline;
         }
         else if (has_ligature_cluster && item.embedded == nullptr &&
@@ -999,9 +1000,6 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             }
             if (is_type3) {
                 page.add_fallback(reason::kType3Font);
-            }
-            else if (mirrored) {
-                page.add_fallback(reason::kMirroredText);
             }
             else if (unmapped) {
                 page.add_fallback(reason::kUnmappedUnicode);
@@ -1696,13 +1694,19 @@ void cb_begin_group(fz_context* ctx, fz_device* dev_, fz_rect, fz_colorspace* cs
     (void)ctx;
     dev->group_depth++;
     dev->page->counts.groups++;
-    const bool nondefault = (blendmode != FZ_BLEND_NORMAL) || alpha < 0.999f || knockout != 0 || cs != nullptr;
-    if (nondefault) {
+    // 结论（D-40）：normal 混合、组 alpha=1、非挖空的透明组（含隔离组/只声明混合色彩空间的组）
+    // 直接展平与 PDF 组语义等价：source-over 合成满足结合律（(A over B) over C = A over (B over C)），
+    // 隔离组在透明底上合成后再以 alpha=1 覆盖父级与逐个直接绘制结果一致；无混合时组色彩空间
+    // 不参与运算。只有非 Normal 混合、组 alpha<1 或挖空组需要显式回退。
+    // cs/isolated 参数仅为兼容设备回调签名，不触发回退。
+    (void)cs;
+    const bool blend_alpha_knockout = (blendmode != FZ_BLEND_NORMAL) || alpha < 0.999f || knockout != 0;
+    if (blend_alpha_knockout) {
         dev->page->counts.nondefault_groups++;
         if (blendmode != FZ_BLEND_NORMAL) {
             dev->page->add_fallback(reason::kBlendMode);
         }
-        else if (alpha < 0.999f || knockout != 0 || cs != nullptr) {
+        else {
             dev->page->add_fallback(reason::kGroupTransparency);
         }
     }

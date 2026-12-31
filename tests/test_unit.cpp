@@ -338,6 +338,30 @@ int main()
         CHECK(xml.find("CGTransform") == std::string::npos);
         CHECK(xml.find("DeltaX=\"5 5\"") != std::string::npos);
     }
+    {
+        // 镜像/反射文字：通过 TextObject CTM 的负 y 方向表达，不整页回退。
+        model::PageIR page;
+        page.width_mm = 100.0;
+        page.height_mm = 100.0;
+        model::TextOp t;
+        t.size = 5.0;
+        t.fill = true;
+        t.mirrored = true;
+        t.color = model::Rgb{0, 0, 0};
+        t.glyphs = {model::Glyph{1, 'a', 10.0, 20.0}, model::Glyph{2, 'b', 15.0, 20.0}};
+        t.clusters = {model::TextCluster{1, 0, 1}, model::TextCluster{2, 1, 1}};
+        t.bbox[0] = 10.0;
+        t.bbox[1] = 15.0;
+        t.bbox[2] = 20.0;
+        t.bbox[3] = 25.0;
+        page.push_text(std::move(t));
+        const ofd::WriteResult r = ofd::build_ofd({page}, "0123456789abcdef0123456789abcdef");
+        CHECK(r.ok);
+        std::string xml;
+        CHECK(zip_entry(r.bytes, "Doc_0/Pages/Page_0/Content.xml", xml));
+        CHECK(xml.find("CTM=\"1 0 0 -1 ") != std::string::npos);
+        CHECK(xml.find("DeltaX=\"5\"") != std::string::npos);
+    }
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d unit check(s) failed\n", g_failures);

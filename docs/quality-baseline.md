@@ -138,3 +138,11 @@ build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
   - `PREFER_TEXT`（`cjk_substitute.pdf`，Source Han Serif SC CID-keyed CFF）：OFD 由 18.23 MB 降至 **约 6.67 MB**（报告 `subset:true`，保留的 Private/local subrs 约 8 MB 未裁剪），OFDRW 1.05%、zc310 1.24%（解压后字体 9.05 MB）。
 - `CGTransform` 连字：单元测试覆盖多字符→单字形 `CGTransform`/`Glyphs` 与按绘制字形序列的 `DeltaX`；非内嵌字体连字强制轮廓化、不写 GID。
 - 仍后置：文本抽取/位置误差指标、CID-keyed CFF local subrs 进一步裁剪。
+
+### P4 增量基线（2026-12-31，D-40：透明组展平 + 镜像文字 CTM）
+
+- 本地 `corpus/` 159 份 PDF、约 1400+ 页，`--mode vector-only --dpi 150` 扫描：
+  - 改造前：回退页 3.62%（45 页），`GROUP_TRANSPARENCY` 41、`MIRRORED_TEXT` 12、`BLEND_MODE` 8、`COMPLEX_CLIP` 1（另 30M.pdf/5M.pdf 扫描超时）。
+  - 改造后：回退页 **0.87%**（13 页），`BLEND_MODE` 8、`GROUP_TRANSPARENCY`（alpha<1/挖空）4、`COMPLEX_CLIP` 1；`MIRRORED_TEXT` 已清零（12→0）。
+- 镜像文字样本 `corpus/11.pdf`（6 页，SimSun 系统引用）：OFD 全矢量输出，OFDRW 平均/最大 1.99%/2.69%、MAE 1.13；zc310 5.15%/6.20%、MAE 4.80（单一样本，环境字体与渲染器差异未进一步归类）。
+- 仍保留显式回退：非 Normal 混合模式、组 alpha<1/挖空组、退化/描边裁剪；待后续处理：大文件超时（性能/预算）、Pattern/软蒙版、图像编码长尾。
