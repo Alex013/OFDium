@@ -139,6 +139,7 @@
 ### 5.5 图片（ImageObject / MultiMedia）
 
 - 资源：`DocumentRes.xml` 的 `MultiMedias/MultiMedia` 登记 `ID`、`Type="Image"`、`Format`（如 `PNG`/`JPEG`），并以**子元素** `<ofd:MediaFile>` 给出相对 `BaseLoc="Res"` 的路径（如 `image_0.png`）；`ImageObject` 通过 `ResourceID` 引用（表 43 正文拼写为 `ResouceID`，附录 A 的 XSD 为 `ResourceID`，**以 XSD 为准**），`Boundary` 为放置区域，必要时附带 `CTM`。
+- **图像对象必须写 `CTM`**：按规范 8.1.4，先经 `Boundary` 平移到对象空间，再在对象空间内应用 `CTM`；图像在对象空间中是 `[0,1]×[0,1]` 的单位正方形，因此需写 `CTM="w 0 0 h 0 0"`（`w/h` 与 `Boundary` 的宽高一致）把图像拉伸到 `Boundary`。**P0 实测教训**：原型最初只写 `Boundary` 不写 `CTM`，OFDRW 与 zc310 渲染器能自动按 `Boundary` 拉伸（掩盖了问题），但数科 OFD 阅读器不显示图像——纯图像页（01 扫描件直通、03 整页回退）表现为“打不开/空白页”，文字页中的图标也缺失。补上 `CTM="w 0 0 h 0 0"` 后正常。
 - 编码策略：
   - 标准表 19 列出的图片格式为 BMP、JPEG、PNG、TIFF（不支持多页）、AVS；本设计只输出 PNG 与 JPEG（阅读器兼容性最好、工具链简单）；JBIG2/CCITT/JPX 等 PDF 内部编码由 MuPDF 解码后转 PNG；
   - JPEG 压缩流可直通且阅读器兼容：保留原始 JPEG 字节（不重编码）；

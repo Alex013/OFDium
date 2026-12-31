@@ -500,9 +500,12 @@ void OfdBuilder::add_page(PageOut&& page)
 
     if (page.raster) {
         int img_id = intern_image("png", page.raster_image.png);
+        // 图像在对象空间按单位正方形描述，需要 CTM 把 [0,1]x[0,1] 映射到 Boundary 宽高；
+        // 只写 Boundary 不写 CTM 时 OFDRW/zc310 能显示，但数科 OFD 阅读器不显示图像（空白页）。
+        std::string ctm = fmt_num(pw) + " 0 0 " + fmt_num(ph) + " 0 0";
         objects += "<ofd:ImageObject ID=\"" + std::to_string(alloc_id()) + "\" Boundary=\"0 0 " +
-                   fmt_num(pw) + " " + fmt_num(ph) + "\" ResourceID=\"" + std::to_string(img_id) +
-                   "\" Alpha=\"255\"/>";
+                   fmt_num(pw) + " " + fmt_num(ph) + "\" CTM=\"" + ctm + "\" ResourceID=\"" +
+                   std::to_string(img_id) + "\" Alpha=\"255\"/>";
     }
     else {
         for (const PathItem& p : cap.paths) {
@@ -583,9 +586,11 @@ void OfdBuilder::add_page(PageOut&& page)
             double y0 = (img.rect[1] - bound[1]) * kMmPerPt;
             double w = std::max((img.rect[2] - img.rect[0]) * kMmPerPt, 0.02);
             double h = std::max((img.rect[3] - img.rect[1]) * kMmPerPt, 0.02);
+            std::string ctm = fmt_num(w) + " 0 0 " + fmt_num(h) + " 0 0";
             std::string obj = "<ofd:ImageObject ID=\"" + std::to_string(id) + "\" Boundary=\"" + fmt_num(x0) + " " +
-                              fmt_num(y0) + " " + fmt_num(w) + " " + fmt_num(h) + "\" ResourceID=\"" +
-                              std::to_string(img_id) + "\" Alpha=\"" + alpha_value(img.alpha) + "\"/>";
+                              fmt_num(y0) + " " + fmt_num(w) + " " + fmt_num(h) + "\" CTM=\"" + ctm +
+                              "\" ResourceID=\"" + std::to_string(img_id) + "\" Alpha=\"" +
+                              alpha_value(img.alpha) + "\"/>";
             objects += obj;
         }
     }

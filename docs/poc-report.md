@@ -36,9 +36,9 @@
 | V-03 | 文字 | **通过（水平、填充文字）** | CMP 第 2 页输出 73 个 `TextObject` / 204 字形，`X/Y/DeltaX` 由逐字原点计算；字体名规范化后文字位置与 PDF 对齐（像素差异见第 4 节）。竖排、旋转文字、描边文字按策略标记回退；`ignore_text`（不可见文字）计数正常 |
 | V-04 | 字体信息与程序字节 | **部分通过** | 设备事件可直接得到 `gid` 与大部分 `ucs`（`fz_text_item`）。公开 `fz_font` 接口不暴露原始字体字节；但通过 PDF 层 API（`pdf_page_resources` + `pdf_load_stream`）已成功取出嵌入字体流：Sifter 第 1 页 4 个 Type0 TrueType（`FontFile2`，540–864 KB，带 ToUnicode）；Furei 第 1 页 2 个 Type1 裸 CFF（`FontFile3`，约 500 KB，头 `01 00 04 03`，无 ToUnicode 但设备事件仍有 Unicode）。CMP 第 2 页为未嵌入的 Calibri/Arial。**尚未实现写入 `<ofd:FontFile>` 子元素与 CFF→OTF 包装/子集化**（P1/P3） |
 | V-05 | 字体轮廓化 | **未验证** | POC 仅检测到 Type3 并标记回退；本轮语料探测中未触发 Type3。轮廓化路径列为 P1/P3 |
-| V-06 | 图片 | **通过（基本）** | 扫描页 2480×3508 JPEG 原始字节直通（920,786 字节），OFD 内资源与源 JPEG 相同；CMP 第 2 页 18 个图片放置去重为 7 个资源（JPEG 直通 + PNG 重编码）；PNG 重编码回退图正常。SMask/ImageMask 已实现检测并标记回退，但未做专项样本验证 |
+| V-06 | 图片 | **通过（基本），含重要修正** | 扫描页 2480×3508 JPEG 原始字节直通（920,786 字节），OFD 内资源与源 JPEG 相同；CMP 第 2 页 18 个图片放置去重为 7 个资源（JPEG 直通 + PNG 重编码）；PNG 重编码回退图正常。**用户用数科 OFD 阅读器实测发现 01/03 打开空白**：`ImageObject` 缺 `CTM="w 0 0 h 0 0"`，OFDRW/zc310 会自动按 `Boundary` 拉伸而数科不显示；已补齐并重新生成样例（待用户复核）。SMask/ImageMask 已实现检测并标记回退，但未做专项样本验证 |
 | V-07 | 特性识别与回退标记 | **通过** | 裁剪（路径/描边/文字/图片分别计数）、渐变、Pattern、组（区分普通/非默认）、软蒙版、图层、描边文字、忽略文字、Type3、旋转文字/图片、未映射 Unicode 均有计数并生成原因码；未出现“漏标后静默错误”的样本 |
-| V-08 | OFD 合规与打开 | **部分通过** | 3 份生成 OFD（扫描矢量页、回退页、CMP 矢量页）经 `ofd-validator --mode strict` 校验全部为 **errors=0, warnings=0, infos=0**（校验 ZIP、XML、XSD、ID、路径）；OFDRW 与 zc310/ofd-converter 均可打开渲染。**商业阅读器（数科/福昕/WPS）尚未安装做抽检**；本地 XSD 来源需与标准附录 A 逐文件核对 |
+| V-08 | OFD 合规与打开 | **部分通过** | 4 份生成 OFD（扫描矢量页、CMP 矢量页、回退页、加密回退页）经 zc310 `ofd-validator --mode strict` 校验全部为 **valid、errors=0, warnings=0**（校验 ZIP、XML、XSD、ID、路径）；OFDRW 与 zc310/ofd-converter 均可打开渲染。**商业阅读器实测**：用户在数科 OFD 阅读器中打开样例，发现 02 下划线缺失（路径坐标 bug，已修）、01/03 空白（ImageObject 缺 CTM，已修，v3 待复核）；02 在数科可正常打开。福昕 OFD、WPS 尚未抽检；本地 XSD 来源需与标准附录 A 逐文件核对 |
 | V-09 | 整页回退渲染 | **通过** | Sifter 第 1 页整页回退图与 PDF 渲染对比：OFDRW 差异像素 0.37%、MAE 0.20；zc310 渲染器 1.23%、MAE 1.48（渲染器差异，内容一致） |
 | V-10 | 构建链接 | **通过** | `release/libmupdf.lib` + `libthirdparty.lib` + `advapi32.lib`，MSVC `/MD` 成功构建运行；**`/MT` 链接失败**（库以 `/MD` 编译，缺少 `__imp__fullpath` 等 CRT 导入），正式工程必须统一 `/MD` |
 | V-11 | 参考渲染器接入 | **通过（有重要发现）** | OFDRW `ImageExporter` 可无头渲染；参数是 **PPM（像素/毫米）** 而非 DPI。OFDRW 对逻辑字体只认常见字体族名：`ArialMT`/`Arial-BoldMT` 被当成未知字体退回衬线体，改为 `Arial` 并规范化后 CMP 第 2 页差异从 1.14%/MAE 1.30 降到 0.78%/MAE 0.58。`FontLoader.Preload()`/`enableSimilarFontReplace()` 对该场景无改善。按 D-22，OFDRW 结果仅作参考，不要求与其完全一致 |
@@ -82,10 +82,11 @@
 6. **健壮性需系统化**：加密 PDF 的三种口令路径已验证；截断损坏 PDF 会让原型异常退出，正式实现必须把全部 MuPDF 调用（包括页数统计、打开、修复）包进 `fz_try/fz_catch` 并映射为明确状态码。
 7. **XSD 校验已可用**：zc310 `ofd-validator --mode strict` 对 3 份输出全部通过（errors/warnings/infos 均为 0）；其内置 Schema 与标准附录 A 的电子化 XSD 仍需逐项核对（本地 `references/xsd/` 已准备 18 个 XSD 供核对）。
 8. **`PathObject` 的 `AbbreviatedData` 是对象空间坐标，不是页面坐标**（规范 8.1.4：路径数据以 `Boundary` 左上角为原点、单位毫米）。P0 原型最初把页面绝对毫米坐标直接写进 `AbbreviatedData`，路径被平移到 `Boundary` 之外又被 `Boundary` 裁剪，表现为 CMP 第 2 页 6 条链接文字的下划线（6 个细长蓝色填充矩形）全部消失；改为“页面毫米 − Boundary.x/y”的局部坐标后下划线恢复正常，同时 OFDRW 指标从 0.78%/0.58 降到 0.67%/0.44、zc310 从 0.73%/0.52 降到 0.62%/0.37。这是用户人工对比样例时发现的问题，说明“XSD 通过 + 两个渲染器指标看似正常”仍可能漏掉整类对象错误，后续验收必须保留人工抽检与对象级断言。
+9. **`ImageObject` 必须写 `CTM` 才能兼容数科 OFD 阅读器**：按规范 8.1.4，先由 `Boundary` 平移到对象空间，再在对象空间内应用 `CTM`；图像在对象空间是 `[0,1]×[0,1]` 单位正方形，需要 `CTM="w 0 0 h 0 0"`（与 `Boundary` 宽高一致）拉伸到放置区域。原型最初只写 `Boundary` 不写 `CTM`：OFDRW 与 zc310/ofd-converter 会自动按 `Boundary` 拉伸（因而度量正常），但数科 OFD 阅读器不显示图像——纯图像页（01 扫描件直通、03 整页回退）整页空白，02 中的小图标也缺失。v3 已为所有 `ImageObject` 补上 `CTM`（待用户在数科复核）。这说明**只靠 OFDRW/zc310 两个渲染器做回归不够，必须加入商业阅读器（数科、福昕、WPS）抽检**，并把它作为 P1 固定验收环节。
 
 ## 6. 未完成项与 P1/P2 建议优先级
 
-**P0 未完成/待补**：商业阅读器抽检（本机未安装）；Type3/CFF 轮廓化验证（V-05）；旋转页面/CropBox 偏移坐标验证；文字/图片裁剪分类样本；SMask/ImageMask 专项；完整语料（40 份中仅探测 8 份前 10 页、3 页端到端）；XSD 与标准附录 A 对照。
+**P0 未完成/待补**：商业阅读器抽检（数科已实测并发现两处兼容问题，v3 待复核；福昕、WPS 未测）；Type3/CFF 轮廓化验证（V-05）；旋转页面/CropBox 偏移坐标验证；文字/图片裁剪分类样本；SMask/ImageMask 专项；完整语料（40 份中仅探测 8 份前 10 页、3 页端到端）；XSD 与标准附录 A 对照。
 
 **建议优先级**：
 
