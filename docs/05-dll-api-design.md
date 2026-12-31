@@ -325,4 +325,5 @@ PDF2OFD_API void pdf2ofd_free_buffer(void* buffer); /* 只能释放 convert_memo
 2. 扫描件“按原图固有分辨率整页回退”是否需要独立选项（当前仅通过 DPI + 像素预算表达）；
 3. 是否需要在 `flags` 中暴露“固定时间戳/写入当前时间”等可复现性开关；
 4. 报告是否需要 `pages[].fallback_reason_counts` 的逐页明细以支持按原因统计（当前全局汇总已有）；
-5. 是否需要 `pdf2ofd_convert_stream`（自定义读/写回调）以支持大文件零落地（v1 不做）。
+5. 是否需要 `pdf2ofd_convert_stream`（自定义读/写回调）以支持大文件零落地（v1 不做）；
+6. `font_policy` 是否新增 `PDF2OFD_FONT_POLICY_SYSTEM_REFERENCE`（逻辑字体，不嵌入，由阅读器使用本机字体），以及默认 `AUTO` 是否优先尝试系统字体引用（见 04 文档 5.4 与 07 文档 Q-02，待确认）。
