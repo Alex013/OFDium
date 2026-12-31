@@ -161,25 +161,6 @@ OFDIUM_API ofdium_status OFDIUM_CALL ofdium_convert_file(
     char* error_message,
     size_t error_message_size);
 
-/*
- * 内存转内存：
- *   pdf_data[0..pdf_size) 为输入；成功时 *out_ofd_data / *out_ofd_size 返回库分配的缓冲，
- *   调用方必须用 ofdium_free_buffer 释放。失败或取消时 *out_ofd_data=NULL, *out_ofd_size=0。
- *   report_path 非空时仍写报告文件。
- */
-OFDIUM_API ofdium_status OFDIUM_CALL ofdium_convert_memory(
-    const uint8_t* pdf_data,
-    size_t pdf_size,
-    uint8_t** out_ofd_data,
-    size_t* out_ofd_size,
-    const ofdium_options* options,
-    const ofdium_callbacks* callbacks,
-    char* error_message,
-    size_t error_message_size);
-
-/* 释放 convert_memory 返回的缓冲；NULL 安全；不得用于其他来源的指针。 */
-OFDIUM_API void OFDIUM_CALL ofdium_free_buffer(void* buffer);
-
 #ifdef __cplusplus
 }
 #endif
@@ -190,7 +171,8 @@ OFDIUM_API void OFDIUM_CALL ofdium_free_buffer(void* buffer);
 ### 2.1 导出符号与 DLL 信息
 
 - DLL 文件名 `OFDium.dll`，导入库 `OFDium.lib`；x64 下只有一种调用约定，`OFDIUM_CALL` 仍显式标注为 `__cdecl`。
-- 仅导出上表 8 个函数；不导出 C++ 符号、STL 类型、异常或内部工具函数。建议同时提供 `.def` 或链接器导出列表，保证 Release/Debug 导出集合一致。
+- 仅导出上表 6 个函数；不导出 C++ 符号、STL 类型、异常或内部工具函数。建议同时提供 `.def` 或链接器导出列表，保证 Release/Debug 导出集合一致。
+- v1 仅提供文件转文件接口，不提供内存缓冲接口（`ofdium_convert_memory` / `ofdium_free_buffer` 已按 D-25 移除）；后续如需内存或流式能力，通过追加新函数实现，不破坏现有 ABI。
 - 公开头文件不包含 `<windows.h>`、`<stdbool.h>` 之外的平台头或任何 C++ 头；`<stddef.h>`、`<stdint.h>` 为唯一依赖。
 - 版本策略：`OFDIUM_ABI_VERSION` 只在破坏性变更时递增；新增函数、追加枚举值、在结构体末尾追加字段不递增 ABI。`OFDIUM_VERSION_STRING` 与 CMake 工程版本、报告 `tool.version` 保持一致（当前 `0.1.0`）。
 
@@ -259,7 +241,7 @@ OFDIUM_API void OFDIUM_CALL ofdium_free_buffer(void* buffer);
 
 ### 3.3 状态码、状态字符串与错误信息
 
-- 返回值为总状态；`OFDIUM_OK` 表示输出已成功提交（文件原子替换完成/内存缓冲已返回）。报告写失败不改变状态。
+- 返回值为总状态；`OFDIUM_OK` 表示输出已成功提交（文件原子替换完成）。报告写失败不改变状态。
 - `ofdium_status_string(status)` 返回静态字符串，非法枚举值返回 `"UNKNOWN"`。
 
 | 数值 | 枚举 | `status_string` / 报告 `status` | 触发条件 |
@@ -281,7 +263,7 @@ OFDIUM_API void OFDIUM_CALL ofdium_free_buffer(void* buffer);
   - 当 `error_message == NULL` 时，`error_message_size` 必须为 0；否则返回 `INVALID_ARGUMENT`。
   - 当 `error_message != NULL` 且 `error_message_size > 0` 时：成功写入空串；失败/取消写入以 `\0` 结尾的 UTF-8 英文可读信息（超长截断，保证 NUL 结尾）；`error_message_size == 0` 时不写入。
   - 错误信息不作为稳定契约；稳定判断依据为状态码与报告原因码。错误信息开头建议包含状态名（如 `[OPEN_PDF] cannot open ...`），便于日志定位。
-- 校验顺序（同时存在多个问题时返回第一个命中）：`error_message` 参数一致性 → `options` 结构/枚举/范围 → `callbacks` 结构 → 调用的输入/输出指针与路径约束 → UTF-8 校验 → 打开 PDF。同一 `INVALID_ARGUMENT` 下具体信息可能随实现调整，但状态码一致。
+- 校验顺序（同时存在多个问题时返回第一个命中）：`error_message` 参数一致性 → `options` 结构/枚举/范围 → `callbacks` 结构 → 调用的输入/输出路径与指针约束 → UTF-8 校验 → 打开 PDF。同一 `INVALID_ARGUMENT` 下具体信息可能随实现调整，但状态码一致。
 
 ### 3.4 模式、字体策略与回退
 
@@ -372,7 +354,7 @@ OFDIUM_API void OFDIUM_CALL ofdium_free_buffer(void* buffer);
 | `result.status` / `status_code` / `message` | 与 C API 返回值及错误信息一致；成功时 `message` 为空串；失败/取消时尽量保留已生成的摘要信息 |
 | `input.page_count` / `selected_pages` / `first_page` / `last_page` | 源 PDF 总页数、选中页数、解析后的 1 起始首尾页；打开失败时页数字段为 0 |
 | `input.encrypted` | 源 PDF 带加密字典（即使无口令或 owner 口令无密码打开）为 true |
-| `output.pages_written` / `byte_size` | 成功时为已提交页数与最终 OFD 字节数（文件/内存均相同）；失败/取消时为已写出页数（0）与 0 |
+| `output.pages_written` / `byte_size` | 成功时为已提交页数与最终 OFD 字节数；失败/取消时为已写出页数（0）与 0 |
 | `options.*` | 解析默认值后的有效请求值（如 `fallback_dpi` 写 300 而非 0）；字符串小写：`mode` = `auto`/`vector_only`/`raster`，`font_policy` = `auto`/`prefer_text`/`prefer_visual`，`fallback_format` = `png`/`jpeg` |
 | `summary.pages_total` | 实际记录在 `pages` 中的页数；成功时等于 `selected_pages` |
 | `summary.pages_vector` / `pages_raster_fallback` / `pages_raster_forced` | 按 `pages[].mode` 统计各自页数 |
@@ -393,18 +375,15 @@ OFDIUM_API void OFDIUM_CALL ofdium_free_buffer(void* buffer);
 - 报告 JSON 输出必须做合法 JSON 字符串转义（控制字符、引号、反斜杠、非 ASCII UTF-8 原样输出或 `\u` 转义均可，但必须合法且 UTF-8）。
 - 稳定性：`code`、枚举字符串、字段名、字段语义稳定；`message` 不稳定。原因码完整表见 04 文档 7.2 节。
 
-### 3.8 内存所有权与释放
+### 3.8 内存所有权
 
 | 对象 | 所有者 | 释放方式 |
 |---|---|---|
-| `pdf_data`（内存输入） | 调用方 | 调用期间库只读，不保留 |
 | `options`/`callbacks` 内的指针（`password`、`report_path`、`user_data`） | 调用方 | 调用期间有效，库不保留（`user_data` 仅原样透传给回调） |
 | `error_message` 缓冲 | 调用方 | 库写入，调用方分配/释放 |
-| `out_ofd_data`（内存输出） | 库分配，转交调用方 | 仅用 `ofdium_free_buffer` 释放；即使调用方与 DLL 使用不同 CRT 也必须正确释放 |
-| `ofdium_free_buffer(NULL)` | — | 安全空操作；传入非本库分配指针为未定义行为 |
 
-- `ofdium_convert_memory` 校验输出指针非空后，**立即**写入 `*out_ofd_data = NULL; *out_ofd_size = 0;`；之后任何失败/取消/内部错误都保持该状态；成功时赋值为库分配的缓冲与字节数。
-- 内存输出缓冲由库内部一次性分配并拷贝完整 OFD ZIP 字节；调用方可用 `ofdium_free_buffer` 释放后不再访问。
+- 库不向调用方分配或返回任何需要释放的内存；所有输出通过文件路径提交（v1 仅文件接口，见 D-25）。
+- 库内部使用 `RAII` 管理所有临时缓冲；任何失败/取消路径不得泄漏或留下临时文件。
 
 ### 3.9 文件原子性、路径与临时文件
 
@@ -415,11 +394,10 @@ OFDIUM_API void OFDIUM_CALL ofdium_free_buffer(void* buffer);
   - 输出目录不存在不自动创建，返回 `IO`。
   - 输入路径与输出路径指向同一文件 → `INVALID_ARGUMENT`；`report_path` 指向输出路径 → `INVALID_ARGUMENT`（避免报告覆盖 OFD）；`report_path` 指向输入路径 → `INVALID_ARGUMENT`（避免覆盖只读输入）。
 - 路径编码：`utf8_pdf_path`/`utf8_ofd_path`/`report_path` 按 UTF-8 解码为 UTF-16（非法 UTF-8 → `INVALID_ARGUMENT`）；按 Windows 宽字符 API 打开，不依赖 ACP。库不修改当前工作目录、不写除输出/报告/同目录临时文件外的文件。
-- 内存模式不创建文件（除非指定 `report_path` 写报告）。
 
 ### 3.10 线程、并发与可重入
 
-- 库内无可变全局状态（仅只读版本常量及 MuPDF 一次性只读初始化）；不同线程可用不同参数并发调用 `ofdium_convert_file` / `ofdium_convert_memory`。
+- 库内无可变全局状态（仅只读版本常量及 MuPDF 一次性只读初始化）；不同线程可用不同参数并发调用 `ofdium_convert_file`。
 - 同一次转换不可重入：不要在回调中递归调用转换函数（未定义行为）；回调为同步调用。
 - 同一输出路径的并发写由调用方互斥；即使并发，临时文件+原子替换也保证目标文件不会是半截内容（最后成功提交者生效；临时文件名不得碰撞）。
 - 全局只读初始化不得在 `DllMain` 中执行重活；首次调用时通过 C++ `std::once_flag` 或等价机制完成。
@@ -440,7 +418,6 @@ OFDIUM_API void OFDIUM_CALL ofdium_free_buffer(void* buffer);
   │ <── on_progress { FINALIZING } ─────────── │ 收尾写资源/文档 XML，提交原子输出
   │ <── on_progress { WRITING_REPORT } ─────── │ 写报告（失败不影响状态）
   │ <── 返回值 + error_message ─────────────── │
-  │ convert_memory: ofdium_free_buffer(...)    │
 ```
 
 ## 4. 错误处理与取消的补充规则
@@ -462,11 +439,11 @@ OFDIUM_API void OFDIUM_CALL ofdium_free_buffer(void* buffer);
 1. **纯 C 编译测试**：以 C99 编译器仅包含 `include/ofdium/ofdium.h` 编译并链接测试（MSVC `/TC` 或独立 C 工程），确认无 C++ 依赖、无 Windows 头依赖。
 2. **默认值与结构体大小测试**：`*_init` 后所有字段等于默认值，`struct_size` 正确；C++ 实现内 `static_assert(sizeof(...))` 与偏移断言；`struct_size` 不符/非法枚举/`flags!=0`/范围越界返回 `INVALID_ARGUMENT` 并正确写 `error_message`。
 3. **错误信息缓冲**：NULL 缓冲+size=0 合法；NULL 缓冲+size>0 非法；小缓冲截断且 NUL 结尾；成功写空串。
-4. **文件原子性**：成功替换已有文件；失败/取消时目标原有内容不变且无临时残留；输出目录不存在返回 `IO`；输入=输出、report=输出/输入返回 `INVALID_ARGUMENT`。
-5. **内存接口**：成功返回的缓冲可被 `ofdium_free_buffer` 释放；失败/取消后输出指针为 NULL/0；与文件输出字节一致。
-6. **回调与取消**：阶段顺序单调；CONVERTING 的 `page_index/page_count` 正确；在 OPENING/ANALYZING/CONVERTING/FINALIZING 不同阶段取消均返回 `CANCELLED` 且不提交；取消后不再有进度回调。
-7. **报告契约**：成功/失败/取消/报告路径不可写场景；JSON 合法性、字段一致性、`summary` 与 `pages` 一致、原因码/告警稳定；`ofdium.report/1` 样例 golden 测试；相同输入+选项两次运行报告与 OFD 字节一致（确定性，D-10）。
-8. **线程并发**：多线程同时转换不同输入/输出无数据竞争、无崩溃、结果正确；同一输入可并发内存转换。
+4. **文件原子性**：成功替换已有文件；失败/取消时目标原有内容不变且无临时残留；输出目录不存在返回 `IO`；输入=输出、report=输出/输入返回 `INVALID_ARGUMENT`；输入/输出路径非 UTF-8 返回 `INVALID_ARGUMENT`。
+5. **回调与取消**：阶段顺序单调；CONVERTING 的 `page_index/page_count` 正确；在 OPENING/ANALYZING/CONVERTING/FINALIZING 不同阶段取消均返回 `CANCELLED` 且不提交；取消后不再有进度回调。
+6. **报告契约**：成功/失败/取消/报告路径不可写场景；JSON 合法性、字段一致性、`summary` 与 `pages` 一致、原因码/告警稳定；`ofdium.report/1` 样例 golden 测试；相同输入+选项两次运行报告与 OFD 字节一致（确定性，D-10）。
+7. **线程并发**：多线程同时转换不同输入/输出无数据竞争、无崩溃、结果正确；同一输入可并发转换为不同输出。
+8. **导出符号与 ABI**：DLL 仅导出 6 个规定函数；导入库可被纯 C 工程链接；Release 与 Debug 行为一致；无 C++ 名称修饰泄漏。
 9. **多阅读器/校验**：生成 OFD 通过严格 XSD/校验器，OFDRW 与 zc310 渲染可打开；商业阅读器抽检纳入 P1 基线样本。
 
 ## 6. 待审核确认项（请逐项确认或提出修改）
@@ -476,10 +453,11 @@ OFDIUM_API void OFDIUM_CALL ofdium_free_buffer(void* buffer);
 3. **`struct_size` 策略**：v1 精确等于 `sizeof`；未来新版接受旧的小结构并按默认值补齐、拒绝大于库已知的结构。
 4. **`PREFER_TEXT` / `PREFER_VISUAL`**：ABI 立即冻结枚举值，但 P1 实现仅 `AUTO`；在 P3 完成前传入这两种策略返回 `UNSUPPORTED_FEATURE`（而不是 `INVALID_ARGUMENT`）。
 5. **`RASTER` 模式 DPI**：只使用 `fallback_dpi`，不套用 D-23 扫描件自动提高 DPI；`AUTO` 的回退页才按 D-23 自动取 `max(源图有效 DPI, fallback_dpi)`。
-6. **无 `temp_dir` 选项**：文件输出临时文件放目标同目录；内存输出不落盘；不设独立临时目录字段。
+6. **无 `temp_dir` 选项**：文件输出临时文件放目标同目录，不设独立临时目录字段。
 7. **每调用错误缓冲**：不增加线程局部 `ofdium_last_error`；错误信息通过每次调用的 `error_message` 返回，日志通过 `on_log` 回调。
 8. **报告失败不改变状态**：报告写失败只告警；报告路径与输入/输出冲突返回 `INVALID_ARGUMENT`。
 9. **版本**：首个 P1 版本号 `0.1.0`、ABI v1；`OFDIUM_VERSION_STRING` 与报告一致。
 10. **`max_raster_pixels` 下限**：显式设置时最小 `1,000,000`（便于测试小预算），`0` 默认 64,000,000；`fallback_dpi` 自动钳制下限 72。
+11. **仅文件接口**：按用户要求（D-25）不提供 `ofdium_convert_memory` 与 `ofdium_free_buffer`；v1 导出 6 个函数。
 
 > 确认以上各项后，本文件转为 v1.0 冻结版，随后创建公开头文件并进入 P1 工程骨架实现（CMake/Presets、DLL、pipeline、OFD writer、报告、测试）。
