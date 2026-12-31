@@ -1,0 +1,30 @@
+# 构建产物
+/build/
+/build-*/
+/out/
+/install/
+/CMakeUserPresets.json
+
+# IDE
+/.vs/
+/.vscode/
+*.user
+*.suo
+*.sdf
+*.ipch
+
+# 依赖缓存
+/vcpkg_installed/
+/vcpkg_cache/
+/packages/
+/downloads/
+/buildtrees/
+
+# 本地语料与大文件（不纳入版本库）
+/corpus/
+/local/
+
+# 临时文件
+*.tmp
+*.log
+__pycache__/

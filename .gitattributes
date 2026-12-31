@@ -1,0 +1,14 @@
+* text=auto eol=lf
+
+*.pdf binary
+*.ofd binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ttf binary
+*.otf binary
+*.ttc binary
+*.zip binary
+*.dll binary
+*.lib binary
+*.exe binary
