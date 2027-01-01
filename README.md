@@ -82,11 +82,10 @@ ctest --preset release
 
 产物位于 `build/release/bin/Release/`：`OFDium.dll`（含 Windows 版本资源）、`OFDium.lib`、`ofdium-cli.exe` 与测试可执行文件。每次转换同时自动写出侧车报告 `<ofd_path>.report.json`；`options.password` 按 CP_ACP 普通窄字符解释。CTest 包含 `ofdium.unit`、`ofdium.abi`、`ofdium.robustness`、`ofdium.c_consumer` 与 `ofdium.xsd`（需要 PATH 上的 Python 具备 `lxml`）。
 
-交付打包（DLL/导入库/CLI/头文件/许可与文档，输出 `out/deliverables/`）：
+安装交付产物（DLL/导入库/CLI/头文件/许可与文档，安装到 `install/`）：
 
 ```powershell
-cmake --install build/release --config Release --prefix out/install
-powershell -ExecutionPolicy Bypass -File tools/package_deliverable.ps1
+cmake --install build/release --config Release --prefix install
 ```
 
 自动化度量（默认 21 份固定样本；外部工具路径可用 `--help` 查看或通过环境变量覆盖）：

@@ -187,7 +187,7 @@ build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
 - 固定样本 31 份（30 非加密 + 1 加密）：`python tools/ofdium_metrics.py --out out/metrics_final` **30/30 通过**；全部 18 XSD valid、zc310 strict valid；结构等级合计 **A=21、B=6、C=5、D=0**（D 级清零）。
 - 新增结构夹具 `structure.pdf`（2 页，中文元数据、2 级书签、URI 链接 + 内部 Goto 链接）：OFD 输出通过 18 XSD 与 zc310 strict；OFDRW 1.19%/最大 1.22%/MAE 1.73、zc310 1.13%/最大 1.24%/MAE 1.29；`OFD.xml` 含 Title/Author/Subject/Keywords/CreationDate/ModDate，`Document.xml` 含嵌套 `Outlines` 与 `Annotations` 入口，`Annotations/Page_0.xml`/`Page_1.xml` 含 URI/Goto 动作；页范围裁剪时内部跳转正确过滤。
 - 测试：Release 与 Debug `ctest` 均为 **5/5 通过**（unit / abi / robustness / c_consumer / xsd）；`ofdium.robustness` 覆盖空文件、截断、随机损坏与超大长度声明。
-- 交付检查：`OFDium.dll` 版本资源 0.1.0.0；`dumpbin /exports` 仅 6 个 `ofdium_*` 符号；`tools/package_deliverable.ps1` 生成 `out/deliverables/OFDium-0.1.0-win-x64/` 与 zip（bin/lib/include/share/doc）。
+- 交付检查：`OFDium.dll` 版本资源 0.1.0.0；`dumpbin /exports` 仅 6 个 `ofdium_*` 符号；阶段 B 最终产物通过 `cmake --install build/release --config Release --prefix install` 安装到 `install/`（bin/lib/include/share/doc）。
 - 性能基线（本机 Release，`--mode auto`）：
   - `simple.pdf`（2 页）/`structure.pdf`（2 页）：< 0.1 s；
   - `corpus/5M.pdf`（943 页，全矢量）：约 3 分 40 秒，输出约 7.41 MB，报告 A=943、无回退；

@@ -4,20 +4,25 @@
 
 ## 1. 交付物与目录
 
-发布包（由 `tools/package_deliverable.ps1` 生成）包含：
+阶段 B 最终产物通过 CMake 安装到仓库根目录 `install/`（无需打 zip 包）：
 
 ```
-OFDium-0.1.0-win-x64/
-├─ bin/OFDium.dll                 动态库（导出 6 个 C ABI 函数）
+install/
+├─ bin/OFDium.dll                 动态库（导出 6 个 C ABI 函数，含版本资源 0.1.0.0）
 ├─ bin/ofdium-cli.exe             调试/批量转换命令行
 ├─ lib/OFDium.lib                 导入库
 ├─ include/ofdium/ofdium.h        唯一公开头文件（C99 / C++ 兼容，C++ 下 namespace ofdium）
 └─ share/doc/ofdium/
    ├─ README.md
+   ├─ 04-ofd-writer-design.md
+   ├─ 05-dll-api-design.md
    ├─ 08-integration-guide.md
+   ├─ 09-limitations-and-known-issues.md
+   ├─ 10-performance-comparison-report.md
+   ├─ quality-baseline.md
+   ├─ decisions.md
    ├─ third-party-notices.md
-   ├─ zlib-LICENSE.txt
-   └─ CHANGELOG.md（可选）
+   └─ zlib-LICENSE.txt
 ```
 
 运行时依赖：Windows x64、`OFDium.dll` 同目录无需额外 DLL（静态链接 MuPDF 1.28.7 与内置 zlib 1.3.2）。MuPDF 为商业授权组件，不再分发其源码；最终对外分发须遵守与 Artifex 的许可合同。
@@ -95,8 +100,7 @@ cmake --preset debug
 cmake --build --preset debug
 ctest --preset debug --output-on-failure
 
-cmake --install build/release --config Release --prefix out/install
-powershell -ExecutionPolicy Bypass -File tools/package_deliverable.ps1
+cmake --install build/release --config Release --prefix install
 ```
 
 自动化度量（29 份非加密固定样本，外部工具 OFDRW 2.5.5 / zc310 0.3.2 / Python lxml）：

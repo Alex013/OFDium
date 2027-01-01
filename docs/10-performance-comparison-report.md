@@ -55,7 +55,8 @@
 ## 4. 产物与复现
 
 - 基线二进制：`out/baseline_p5/bin/ofdium-cli.exe`（Git 标签 `p5-baseline`）
-- 阶段 A 发布包：`out/deliverables/OFDium-0.1.0-phaseA-win-x64.zip`
-- 阶段 B 发布包：`out/deliverables/OFDium-0.1.0-phaseB-win-x64.zip`
+- 阶段 A 二进制：`out/phaseA/bin/ofdium-cli.exe`
+- 阶段 B 安装产物：`install/`（`bin/OFDium.dll`、`bin/ofdium-cli.exe`、`lib/OFDium.lib`、`include/ofdium/ofdium.h`、`share/doc/ofdium/`）
 - 基准 PDF 与结果：`out/bench/`、`out/phaseB/comparison_results.json`、`out/phaseB/comparison_report.md`
+- 最终度量摘要：`out/metrics_phaseB/summary.json`、`out/metrics_phaseB/summary.csv`
 - 复现脚本：`out/bench_compare.py`（重新运行同机对比；基线/阶段 A 5M 耗时较长）
