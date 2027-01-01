@@ -16,6 +16,7 @@
 #include "model.h"
 #include "p0_fault.h"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -510,6 +511,61 @@ bool context_renders_after_throw(fz_context* ctx)
     return result;
 }
 
+// ---------- 大纲截断夹具 ----------
+
+// 生成单页 PDF，带线性嵌套大纲链：levels 层，每层一个子节点；
+// 每层均带 /Dest 指向第 1 页，确保深度截断后祖先节点仍被保留。
+std::vector<uint8_t> build_outline_chain_pdf(int levels)
+{
+    std::vector<std::vector<uint8_t>> objects;
+    auto bytes_of = [](const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); };
+    objects.push_back(bytes_of("<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>"));
+    objects.push_back(bytes_of("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"));
+    objects.push_back(bytes_of("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>"));
+    objects.push_back(stream_obj("0 0 100 100 re f"));
+    const int first_obj = 6;
+    objects.push_back(bytes_of("<< /Type /Outlines /First " + std::to_string(first_obj) + " 0 R /Last " +
+                               std::to_string(first_obj) + " 0 R /Count " + std::to_string(levels) + " >>"));
+    for (int i = 0; i < levels; ++i) {
+        const int obj = first_obj + i;
+        const int parent = (i == 0) ? 5 : obj - 1;
+        std::string d = "<< /Title (Level " + std::to_string(i) + ") /Parent " + std::to_string(parent) + " 0 R";
+        if (i + 1 < levels) {
+            d += " /First " + std::to_string(obj + 1) + " 0 R /Last " + std::to_string(obj + 1) + " 0 R /Count " +
+                 std::to_string(levels - 1 - i);
+        }
+        // 每层均带目标页，便于在深度截断后仍保留已纳入上限的祖先节点与层数断言。
+        d += " /Dest [3 0 R /Fit] >>";
+        objects.push_back(bytes_of(d));
+    }
+    return build_pdf(objects);
+}
+
+// 生成单页 PDF，带 count 个同级大纲节点（每个节点 /Dest 指向第 1 页）。
+std::vector<uint8_t> build_outline_wide_pdf(size_t count)
+{
+    std::vector<std::vector<uint8_t>> objects;
+    auto bytes_of = [](const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); };
+    objects.reserve(count + 5);
+    objects.push_back(bytes_of("<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>"));
+    objects.push_back(bytes_of("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"));
+    objects.push_back(bytes_of("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>"));
+    objects.push_back(stream_obj("0 0 100 100 re f"));
+    const size_t first_obj = 6;
+    objects.push_back(bytes_of("<< /Type /Outlines /First " + std::to_string(first_obj) + " 0 R /Last " +
+                               std::to_string(first_obj + count - 1) + " 0 R /Count " + std::to_string(count) +
+                               " >>"));
+    for (size_t i = 0; i < count; ++i) {
+        const size_t obj = first_obj + i;
+        std::string d = "<< /Title (Node " + std::to_string(i) + ") /Parent 5 0 R";
+        if (i > 0) d += " /Prev " + std::to_string(obj - 1) + " 0 R";
+        if (i + 1 < count) d += " /Next " + std::to_string(obj + 1) + " 0 R";
+        d += " /Dest [3 0 R /Fit] >>";
+        objects.push_back(bytes_of(d));
+    }
+    return build_pdf(objects);
+}
+
 // ---------- 测试用例 ----------
 
 void test_fz_owner()
@@ -803,6 +859,11 @@ void test_engine_real_mupdf_throw_same_context()
     const bool bad_ok = doc->render_page(0, 72, OFDIUM_RASTER_PNG, 90, bad_img, bad_err);
     CHECK(!bad_ok);
     CHECK(!bad_err.message.empty());
+    // 引擎回退渲染失败必须携带页号/DPI/格式与 MuPDF 错误类别，错误码按 MuPDF 异常归类。
+    CHECK(bad_err.code == OFDIUM_ERR_BUDGET_EXCEEDED);
+    CHECK(bad_err.message.find("page=0") != std::string::npos);
+    CHECK(bad_err.message.find("dpi=72") != std::string::npos);
+    CHECK(bad_err.message.find("format=png") != std::string::npos);
     CHECK(bad_img.bytes.empty());
     CHECK(bad_img.width == 0 && bad_img.height == 0);
 
@@ -1020,6 +1081,255 @@ void test_cff_subset_validation()
     }
 }
 
+void test_mupdf_error_mapping()
+{
+    using detail::map_mupdf_error;
+    const ofdium::ofdium_error_code fallback = OFDIUM_ERR_INTERNAL;
+
+    // 结构化错误码/errno 优先：
+    // OOM：SYSTEM+ENOMEM 最明确；SYSTEM 无 errno 时才允许用受限前缀提示区分 OOM。
+    CHECK(map_mupdf_error(FZ_ERROR_SYSTEM, ENOMEM, "permission denied", fallback) == OFDIUM_ERR_OUT_OF_MEMORY);
+    CHECK(map_mupdf_error(FZ_ERROR_SYSTEM, 0, "Out of memory", fallback) == OFDIUM_ERR_OUT_OF_MEMORY);
+    CHECK(map_mupdf_error(FZ_ERROR_SYSTEM, 0, "  cannot allocate 1024 bytes", fallback) == OFDIUM_ERR_OUT_OF_MEMORY);
+
+    // I/O：SYSTEM + 非 ENOMEM errno 或 syscall 消息。
+    CHECK(map_mupdf_error(FZ_ERROR_SYSTEM, EIO, "read error", fallback) == OFDIUM_ERR_IO);
+    CHECK(map_mupdf_error(FZ_ERROR_SYSTEM, EACCES, "access denied", fallback) == OFDIUM_ERR_IO);
+    CHECK(map_mupdf_error(FZ_ERROR_SYSTEM, 0, "cannot read stream", fallback) == OFDIUM_ERR_IO);
+
+    // 反例：路径/正文含 "out of memory" 不能覆盖明确的 errno 或结构化错误类型。
+    CHECK(map_mupdf_error(FZ_ERROR_SYSTEM, EACCES, "out of memory.pdf: permission denied", fallback) == OFDIUM_ERR_IO);
+    CHECK(map_mupdf_error(FZ_ERROR_SYSTEM, ENOENT, "cannot allocate /out of memory/file", fallback) == OFDIUM_ERR_IO);
+    CHECK(map_mupdf_error(FZ_ERROR_SYSTEM, 0, "cannot open /tmp/out of memory.pdf", fallback) == OFDIUM_ERR_IO);
+    CHECK(map_mupdf_error(FZ_ERROR_FORMAT, 0, "out of memory", fallback) == OFDIUM_ERR_OPEN_PDF);
+    CHECK(map_mupdf_error(FZ_ERROR_SYNTAX, 0, "cannot allocate glyph", fallback) == OFDIUM_ERR_OPEN_PDF);
+    CHECK(map_mupdf_error(FZ_ERROR_LIMIT, 0, "out of memory", fallback) == OFDIUM_ERR_BUDGET_EXCEEDED);
+    CHECK(map_mupdf_error(FZ_ERROR_GENERIC, 0, "out of memory", fallback) == fallback);
+
+    // 解析/格式错误与资源上限（结构化类型优先于消息）。
+    CHECK(map_mupdf_error(FZ_ERROR_FORMAT, 0, "cannot find startxref", fallback) == OFDIUM_ERR_OPEN_PDF);
+    CHECK(map_mupdf_error(FZ_ERROR_SYNTAX, 0, "syntax error", fallback) == OFDIUM_ERR_OPEN_PDF);
+    CHECK(map_mupdf_error(FZ_ERROR_LIMIT, 0, "Overly large image", fallback) == OFDIUM_ERR_BUDGET_EXCEEDED);
+
+    // NONE（捕获层仅回传文本）时只接受受限前缀提示的 OOM。
+    CHECK(map_mupdf_error(FZ_ERROR_NONE, 0, "out of memory", fallback) == OFDIUM_ERR_OUT_OF_MEMORY);
+    CHECK(map_mupdf_error(FZ_ERROR_NONE, 0, "failed to allocate mask buffer", fallback) == OFDIUM_ERR_OUT_OF_MEMORY);
+    CHECK(map_mupdf_error(FZ_ERROR_NONE, 0, "cannot open /tmp/out of memory.pdf", fallback) == fallback);
+    CHECK(map_mupdf_error(FZ_ERROR_NONE, 0, "prefix out of memory", fallback) == fallback);
+    CHECK(map_mupdf_error(FZ_ERROR_NONE, 0, "", fallback) == fallback);
+
+    // 未明确归类（GENERIC/ARGUMENT/LIBRARY/NOERROR）保持调用方默认值。
+    CHECK(map_mupdf_error(FZ_ERROR_GENERIC, 0, "generic failure", OFDIUM_ERR_OPEN_PDF) == OFDIUM_ERR_OPEN_PDF);
+    CHECK(map_mupdf_error(FZ_ERROR_ARGUMENT, 0, "bad argument", fallback) == fallback);
+    CHECK(map_mupdf_error(FZ_ERROR_LIBRARY, 0, "library failure", fallback) == fallback);
+    CHECK(map_mupdf_error(FZ_ERROR_NONE, 0, "", fallback) == fallback);
+
+    // 对接引擎真实入口：不存在路径 → IO；空/非 PDF → OPEN_PDF；加密错误码保持。
+    EngineError err;
+    CHECK(Document::open((work_dir() / "missing_input.pdf").wstring(), "", false, err) == nullptr);
+    CHECK(err.code == OFDIUM_ERR_IO);
+    CHECK(!err.message.empty());
+
+    const fs::path empty_path = work_dir() / "empty_input.pdf";
+    CHECK(write_bytes(empty_path, {}));
+    EngineError empty_err;
+    CHECK(Document::open(empty_path.wstring(), "", false, empty_err) == nullptr);
+    CHECK(empty_err.code == OFDIUM_ERR_OPEN_PDF);
+    CHECK(!empty_err.message.empty());
+
+    const fs::path text_path = work_dir() / "not_pdf.pdf";
+    CHECK(write_bytes(text_path, std::vector<uint8_t>{'h', 'e', 'l', 'l', 'o', '\n'}));
+    EngineError text_err;
+    CHECK(Document::open(text_path.wstring(), "", false, text_err) == nullptr);
+    CHECK(text_err.code == OFDIUM_ERR_OPEN_PDF);
+    CHECK(!text_err.message.empty());
+
+    EngineError pwd_req;
+    CHECK(Document::open(data_file("encrypted_rc4.pdf").wstring(), "", false, pwd_req) == nullptr);
+    CHECK(pwd_req.code == OFDIUM_ERR_PASSWORD_REQUIRED);
+    EngineError pwd_bad;
+    CHECK(Document::open(data_file("encrypted_rc4.pdf").wstring(), "wrong-password", true, pwd_bad) == nullptr);
+    CHECK(pwd_bad.code == OFDIUM_ERR_WRONG_PASSWORD);
+}
+
+void test_engine_invalid_page_diagnostics()
+{
+    EngineError err;
+    std::unique_ptr<Document> doc = Document::open(data_file("simple.pdf").wstring(), "", false, err);
+    CHECK(doc != nullptr);
+    if (doc == nullptr) return;
+
+    // 越界页：四个入口都显式返回 OPEN_PDF，诊断包含页序号且不产生部分输出。
+    model::RenderedImage img;
+    EngineError rerr;
+    CHECK(!doc->render_page(7, 72, OFDIUM_RASTER_PNG, 90, img, rerr));
+    CHECK(rerr.code == OFDIUM_ERR_OPEN_PDF);
+    CHECK(rerr.message.find("page=7") != std::string::npos);
+    CHECK(img.bytes.empty());
+
+    model::PageIR cap;
+    EngineError cerr;
+    CHECK(!doc->capture_page(7, cap, cerr));
+    CHECK(cerr.code == OFDIUM_ERR_OPEN_PDF);
+    CHECK(cerr.message.find("page=7") != std::string::npos);
+    CHECK(cap.texts.empty() && cap.paths.empty());
+
+    model::PageIR link_page;
+    link_page.width_mm = 100.0;
+    link_page.height_mm = 100.0;
+    EngineError lerr;
+    CHECK(!doc->capture_links(7, link_page, lerr));
+    CHECK(lerr.code == OFDIUM_ERR_OPEN_PDF);
+    CHECK(!lerr.message.empty());
+    CHECK(link_page.links.empty());
+
+    double box[4] = {0, 0, 0, 0};
+    EngineError berr;
+    CHECK(!doc->page_box_pt(7, box, berr));
+    CHECK(berr.code == OFDIUM_ERR_OPEN_PDF);
+    CHECK(!berr.message.empty());
+}
+
+void test_engine_capture_links()
+{
+    EngineError err;
+    std::unique_ptr<Document> doc = Document::open(data_file("structure.pdf").wstring(), "", false, err);
+    CHECK(doc != nullptr);
+    if (doc != nullptr) {
+        bool saw_uri = false;
+        bool saw_goto = false;
+        for (int page_index = 0; page_index < doc->info().page_count; ++page_index) {
+            double box[4] = {0, 0, 0, 0};
+            EngineError gerr;
+            CHECK(doc->page_box_pt(page_index, box, gerr));
+            model::PageIR page;
+            page.box_pt[0] = box[0];
+            page.box_pt[1] = box[1];
+            page.box_pt[2] = box[2];
+            page.box_pt[3] = box[3];
+            page.width_mm = (box[2] - box[0]) * 25.4 / 72.0;
+            page.height_mm = (box[3] - box[1]) * 25.4 / 72.0;
+            EngineError lerr;
+            CHECK(doc->capture_links(page_index, page, lerr));
+            CHECK(lerr.message.empty());
+            // capture_links 只提取链接，不执行矢量捕获，不破坏预填页面几何。
+            CHECK(page.texts.empty() && page.paths.empty() && page.images.empty());
+            CHECK(page.box_pt[2] == box[2] && page.box_pt[3] == box[3]);
+            CHECK(page.width_mm == (box[2] - box[0]) * 25.4 / 72.0);
+            CHECK(page.height_mm == (box[3] - box[1]) * 25.4 / 72.0);
+            for (const model::LinkAnnot& link : page.links) {
+                CHECK(link.rect[2] > link.rect[0] && link.rect[3] > link.rect[1]);
+                CHECK(link.rect[0] >= 0.0 && link.rect[1] >= 0.0);
+                CHECK(link.rect[2] <= page.width_mm + 1e-6 && link.rect[3] <= page.height_mm + 1e-6);
+                if (link.has_uri) {
+                    CHECK(!link.uri.empty());
+                    saw_uri = true;
+                }
+                if (link.has_goto) {
+                    CHECK(link.target_page >= 0 && link.target_page < doc->info().page_count);
+                    saw_goto = true;
+                }
+            }
+            CHECK(page.warnings.empty());
+        }
+        CHECK(saw_uri);
+        CHECK(saw_goto);
+    }
+
+    // 无链接页：成功返回空列表与空告警。
+    EngineError serr;
+    std::unique_ptr<Document> simple = Document::open(data_file("simple.pdf").wstring(), "", false, serr);
+    CHECK(simple != nullptr);
+    if (simple != nullptr) {
+        model::PageIR page;
+        page.width_mm = 300.0 * 25.4 / 72.0;
+        page.height_mm = 200.0 * 25.4 / 72.0;
+        EngineError lerr;
+        CHECK(simple->capture_links(0, page, lerr));
+        CHECK(page.links.empty());
+        CHECK(page.warnings.empty());
+    }
+}
+
+void test_outline_truncation_diagnostics()
+{
+    // 1) 深度上限：构造深链，保留到 kMaxOutlineDepth 层并输出截断诊断。
+    {
+        const int levels = detail::kMaxOutlineDepth + 8;
+        const fs::path path = work_dir() / "outline_deep.pdf";
+        CHECK(write_bytes(path, build_outline_chain_pdf(levels)));
+        EngineError err;
+        std::unique_ptr<Document> doc = Document::open(path.wstring(), "", false, err);
+        CHECK(doc != nullptr);
+        if (doc != nullptr) {
+            std::vector<std::string> warnings;
+            const std::vector<model::OutlineNode> nodes = doc->outline(&warnings);
+            CHECK(nodes.size() == 1);
+            int depth = 0;
+            const model::OutlineNode* cur = nodes.empty() ? nullptr : &nodes.front();
+            while (cur != nullptr) {
+                ++depth;
+                cur = cur->children.empty() ? nullptr : &cur->children.front();
+            }
+            CHECK(depth == detail::kMaxOutlineDepth + 1);
+            bool has_truncated = false;
+            bool has_depth = false;
+            bool has_limit = false;
+            for (const std::string& w : warnings) {
+                if (w.find("outline truncated") != std::string::npos) has_truncated = true;
+                if (w.find("depth") != std::string::npos) has_depth = true;
+                if (w.find(std::to_string(detail::kMaxOutlineDepth)) != std::string::npos) has_limit = true;
+            }
+            CHECK(has_truncated);
+            CHECK(has_depth);
+            CHECK(has_limit);
+            // warnings 为空指针时不崩溃，返回同样受上限约束的结果。
+            (void)doc->outline(nullptr);
+            const std::vector<model::OutlineNode> again = doc->outline();
+            CHECK(again.size() == nodes.size());
+        }
+    }
+
+    // 2) 节点总数上限：超出上限的兄弟节点被省略，并输出可诊断的告警。
+    {
+        const size_t total = detail::kMaxOutlineNodes + 1;
+        const fs::path path = work_dir() / "outline_wide.pdf";
+        CHECK(write_bytes(path, build_outline_wide_pdf(total)));
+        EngineError err;
+        std::unique_ptr<Document> doc = Document::open(path.wstring(), "", false, err);
+        CHECK(doc != nullptr);
+        if (doc != nullptr) {
+            std::vector<std::string> warnings;
+            const std::vector<model::OutlineNode> nodes = doc->outline(&warnings);
+            CHECK(nodes.size() == detail::kMaxOutlineNodes);
+            bool has_truncated = false;
+            bool has_node_limit = false;
+            bool has_limit_value = false;
+            for (const std::string& w : warnings) {
+                if (w.find("outline truncated") != std::string::npos) has_truncated = true;
+                if (w.find("node limit") != std::string::npos) has_node_limit = true;
+                if (w.find(std::to_string(detail::kMaxOutlineNodes)) != std::string::npos) has_limit_value = true;
+            }
+            CHECK(has_truncated);
+            CHECK(has_node_limit);
+            CHECK(has_limit_value);
+        }
+    }
+
+    // 3) 正常大纲：structure.pdf 的诊断列表为空（无截断/解析失败）。
+    {
+        EngineError err;
+        std::unique_ptr<Document> doc = Document::open(data_file("structure.pdf").wstring(), "", false, err);
+        CHECK(doc != nullptr);
+        if (doc != nullptr) {
+            std::vector<std::string> warnings;
+            const std::vector<model::OutlineNode> nodes = doc->outline(&warnings);
+            CHECK(!nodes.empty());
+            CHECK(warnings.empty());
+        }
+    }
+}
+
 #if defined(OFDIUM_ENABLE_FAULT_INJECTION) && OFDIUM_ENABLE_FAULT_INJECTION
 void test_engine_fault_injection()
 {
@@ -1091,6 +1401,10 @@ int main()
     test_real_mupdf_throw_and_context_reuse();
     test_log_callback_truncation();
     test_engine_normal_output();
+    test_mupdf_error_mapping();
+    test_engine_invalid_page_diagnostics();
+    test_engine_capture_links();
+    test_outline_truncation_diagnostics();
     test_engine_real_mupdf_throw_same_context();
     test_cff_subset_validation();
 #if defined(OFDIUM_ENABLE_FAULT_INJECTION) && OFDIUM_ENABLE_FAULT_INJECTION

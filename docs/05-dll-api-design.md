@@ -255,7 +255,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 | 4 | `OFDIUM_ERR_PASSWORD_REQUIRED` | `PASSWORD_REQUIRED` | 加密 PDF 需要口令而未提供（`password == NULL`） |
 | 5 | `OFDIUM_ERR_WRONG_PASSWORD` | `WRONG_PASSWORD` | 提供了口令但认证失败 |
 | 6 | `OFDIUM_ERR_UNSUPPORTED_INPUT` | `UNSUPPORTED_INPUT` | 可打开但不支持的输入形态（如 XFA-only；P1 实测后固化边界） |
-| 7 | `OFDIUM_ERR_UNSUPPORTED_FEATURE` | `UNSUPPORTED_FEATURE` | `VECTOR_ONLY` 命中需回退的特性；错误信息含页号与原因码 |
+| 7 | `OFDIUM_ERR_UNSUPPORTED_FEATURE` | `UNSUPPORTED_FEATURE` | `VECTOR_ONLY` 命中需回退的特性时含页号与原因码；ZIP32 格式容量超限时指出超限字段（D-49） |
 | 8 | `OFDIUM_ERR_CANCELLED` | `CANCELLED` | 进度回调返回非 0；输出不提交 |
 | 9 | `OFDIUM_ERR_BUDGET_EXCEEDED` | `BUDGET_EXCEEDED` | 像素/图元预算无法满足（例如回退 DPI 降到 72 仍超 `max_raster_pixels`，或 `VECTOR_ONLY` 超 `max_ops_per_page`） |
 | 10 | `OFDIUM_ERR_OUT_OF_MEMORY` | `OUT_OF_MEMORY` | 内存分配失败 |
@@ -362,7 +362,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 | `output.pages_written` / `byte_size` | 成功时为已提交页数与最终 OFD 字节数；失败/取消时为已写出页数（0）与 0 |
 | `options.*` | 解析默认值后的有效请求值（如 `fallback_dpi` 写 300 而非 0）；字符串小写：`mode` = `auto`/`vector_only`/`raster`，`font_policy` = `auto`/`prefer_text`/`prefer_visual`，`fallback_format` = `png`/`jpeg` |
 | `summary.pages_total` | 实际记录在 `pages` 中的页数；成功时等于 `selected_pages` |
-| `summary.pages_vector` / `pages_raster_fallback` / `pages_raster_forced` | 按 `pages[].mode` 统计各自页数 |
+| `summary.pages_vector` / `pages_raster_fallback` / `pages_raster_forced` | 按 `pages[].mode` 统计已完成页，排除 D 级触发页（D-52） |
 | `summary.scan_pages` | 判定为扫描件的页数（源页特征统计；`RASTER` 模式不做捕获时可用低成本判定或恒为 0，P1 基线时固化；同一判定在报告中保持一致） |
 | `summary.warning_count` | 顶层 `warnings[]` 条目数 |
 | `summary.fallback_reason_counts` | 原因码 → 含该原因码的页数；每页同一原因只计 1 次；键按字母升序输出 |
@@ -375,9 +375,10 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 | `pages[].raster_dpi` | 整页光栅化（含 AUTO 回退与 RASTER 模式）实际使用的整数 DPI；矢量页为 0 |
 | `pages[].objects` | 矢量页为实际写出对象计数（`text`/`paths`/`images`/`shadings`/`clips`）；光栅页固定 `{ "text": 0, "paths": 0, "images": 1, "shadings": 0, "clips": 0 }` |
 | `pages[].fonts[]` | 实际使用字体：`name` 为写入 OFD 的逻辑/嵌入字体名；`strategy` 为 `embedded` / `system_reference` / `substituted` / `outlined`；`subset` 布尔（`system_reference` 恒 false）；按首次使用顺序去重 |
+| `pages[].fonts[].subset` | 按实际写出资源判定，合并条目仅在关联的字体资源全部子集化时为 true。子集失败后保留整字体应产生全局 `FONT_SUBSET_FAILED` 告警；单纯未缩小不算失败（D-51）。 |
 | `pages[].warnings[]` | 该页告警事件（含 `code`/`message`；页内对象的 `page` 字段可省略） |
 | `warnings[]` | 全局告警列表，每事件一条：`code`（稳定）、`page`（源 PDF 1 起始页号；文档级为 null）、`message`（英文可读，不稳定） |
-| 失败/取消时 | `result` 反映真实状态；`pages` 只包含已完成的页；`summary` 与 `pages` 一致；`output` 为 0/0（或已提交文件字节数仅在成功时） |
+| 失败/取消时 | `result` 反映真实状态；`pages` 包含已完成页及 `VECTOR_ONLY` 的 D 级触发页；后者保留原因并计入总记录和等级分布，不计入成功模式页数（D-52）；`output` 为 0/0（或已提交文件字节数仅在成功时） |
 
 - 报告 JSON 输出必须做合法 JSON 字符串转义（控制字符、引号、反斜杠、非 ASCII UTF-8 原样输出或 `\u` 转义均可，但必须合法且 UTF-8）。
 - 稳定性：`code`、枚举字符串、字段名、字段语义稳定；`message` 不稳定。原因码完整表见 04 文档 7.2 节。

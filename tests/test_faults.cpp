@@ -146,6 +146,84 @@ bool report_exists_and_nonempty(const fs::path& ofd_path)
     return read_bytes(report_path, b) && b.size() > 2 && b.front() == '{';
 }
 
+bool read_report_text(const fs::path& ofd_path, std::string& out)
+{
+    fs::path report_path = ofd_path;
+    report_path += ".report.json";
+    std::vector<unsigned char> b;
+    if (!read_bytes(report_path, b) || b.empty()) return false;
+    out.assign(reinterpret_cast<const char*>(b.data()), b.size());
+    return true;
+}
+
+// 在 ZIP 中央目录中按名称查找条目，返回压缩方法与未压缩字节数。
+// 用于断言子集失败时写出的字体资源确实是完整字体程序，而不是部分或空数据。
+bool find_zip_entry(const fs::path& path, const char* wanted, uint16_t& method, uint32_t& uncompressed_size)
+{
+    if (wanted == nullptr) return false;
+    std::vector<unsigned char> b;
+    if (!read_bytes(path, b) || b.size() < 22) return false;
+    if (b[0] != 'P' || b[1] != 'K' || b[2] != 3 || b[3] != 4) return false;
+    const size_t no_pos = static_cast<size_t>(-1);
+    size_t eocd = no_pos;
+    const size_t scan_min = b.size() > 22 + 65535 ? b.size() - 22 - 65535 : 0;
+    for (size_t i = b.size() - 21; i-- > scan_min;) {
+        if (b[i] == 0x50 && b[i + 1] == 0x4b && b[i + 2] == 0x05 && b[i + 3] == 0x06) {
+            eocd = i;
+            break;
+        }
+    }
+    if (eocd == no_pos) return false;
+    const uint16_t count = rd16(&b[eocd + 10]);
+    const uint32_t cd_size = rd32_le(&b[eocd + 12]);
+    const uint32_t cd_offset = rd32_le(&b[eocd + 16]);
+    if (count == 0) return false;
+    if (static_cast<uint64_t>(cd_offset) + static_cast<uint64_t>(cd_size) > b.size()) return false;
+    const size_t wanted_len = std::strlen(wanted);
+    size_t pos = cd_offset;
+    for (uint16_t i = 0; i < count; ++i) {
+        if (pos + 46 > b.size()) return false;
+        if (rd32_le(&b[pos]) != 0x02014b50u) return false;
+        const uint16_t name_len = rd16(&b[pos + 28]);
+        const uint16_t extra_len = rd16(&b[pos + 30]);
+        const uint16_t comment_len = rd16(&b[pos + 32]);
+        if (pos + 46 + name_len + extra_len + comment_len > b.size()) return false;
+        const char* name = reinterpret_cast<const char*>(&b[pos + 46]);
+        if (name_len == wanted_len && std::memcmp(name, wanted, wanted_len) == 0) {
+            method = rd16(&b[pos + 10]);
+            uncompressed_size = rd32_le(&b[pos + 24]);
+            return true;
+        }
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    return false;
+}
+
+// 从夹具 PDF 的字体流字典读取 /Length1（嵌入字体程序原始字节数）。
+// 真实嵌入字体夹具 embedded_font.pdf 的 FontFile2 解码后长度由该字段给出。
+bool read_pdf_font_length1(const fs::path& pdf, uint64_t& out)
+{
+    std::vector<unsigned char> bytes;
+    if (!read_bytes(pdf, bytes) || bytes.empty()) return false;
+    const std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    size_t pos = text.find("/Length1");
+    if (pos == std::string::npos) return false;
+    pos += 8;  // strlen("/Length1")
+    while (pos < text.size() &&
+           (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+        ++pos;
+    }
+    if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') return false;
+    uint64_t value = 0;
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        value = value * 10 + static_cast<uint64_t>(text[pos] - '0');
+        ++pos;
+    }
+    if (value == 0) return false;
+    out = value;
+    return true;
+}
+
 // 统计输出目录中残留的原子写临时文件（命名规则由 platform.cpp join_temp_path 决定）。
 int count_temp_leftovers(const fs::path& dir)
 {
@@ -375,6 +453,52 @@ void test_probe_semantics()
     CHECK(consume_fault_hit());
     CHECK(!fault_hit());
 
+    // force_failure 与 fault_point 共用同一单次布防状态：命中返回 true 且不抛异常，仅触发一次。
+    reset_fault();
+    CHECK(!force_failure("unit.force"));
+    arm_fault("unit.force");
+    CHECK(!force_failure("unit.other"));
+    CHECK(fault_armed());
+    CHECK(!fault_hit());
+    CHECK(force_failure("unit.force"));
+    CHECK(fault_hit());
+    CHECK(!fault_armed());
+    CHECK(!force_failure("unit.force"));  // 一次性，不重复触发
+    reset_fault();
+
+    // 两种命中方式互斥：任一方先命中都会解除布防，另一方不再触发。
+    arm_fault("unit.mix.force");
+    bool mix_threw = false;
+    try {
+        CHECK(force_failure("unit.mix.force"));
+    }
+    catch (...) {
+        mix_threw = true;
+    }
+    CHECK(!mix_threw);
+    CHECK(fault_hit());
+    mix_threw = false;
+    try {
+        fault_point("unit.mix.force");
+    }
+    catch (const std::bad_alloc&) {
+        mix_threw = true;
+    }
+    CHECK(!mix_threw);
+    reset_fault();
+
+    arm_fault("unit.mix.throw");
+    mix_threw = false;
+    try {
+        fault_point("unit.mix.throw");
+    }
+    catch (const std::bad_alloc&) {
+        mix_threw = true;
+    }
+    CHECK(mix_threw);
+    CHECK(!force_failure("unit.mix.throw"));
+    reset_fault();
+
     {
         ScopedFault guard("unit.scope");
         CHECK(fault_armed());
@@ -406,10 +530,12 @@ void test_probe_semantics()
     CHECK(main_threw);
     reset_fault();
 
-    // 过长名称直接拒绝布防，避免截断误命中。
+    // 过长名称直接拒绝布防，避免截断误命中；force_failure 同样不得命中。
     const std::string long_name(200, 'x');
     arm_fault(long_name.c_str());
     CHECK(!fault_armed());
+    CHECK(!force_failure(long_name.c_str()));
+    CHECK(!fault_hit());
     reset_fault();
 }
 
@@ -563,6 +689,159 @@ void test_report_fault()
     CHECK(!ec);
 }
 
+// 非异常故障：force_failure("pipeline.subset_failed") 模拟子集算法返回失败。
+struct ForcedSubsetOutcome {
+    bool prepared = false;
+    bool hit = false;
+    bool logged_warning = false;
+    ofdium_error_code code = OFDIUM_ERR_INTERNAL;
+};
+
+// 每次迭代先把目标改写为哨兵，强制子集失败成功提交后必须替换为有效 OFD。
+ForcedSubsetOutcome run_forced_subset_failure(const fs::path& pdf, const fs::path& target, bool with_log)
+{
+    ForcedSubsetOutcome outcome;
+    outcome.prepared = write_text(target, "OFDIUM-SENTINEL-SUBSET-FAIL");
+    if (!outcome.prepared) return outcome;
+    std::string warning_log;
+    ofdium::testing::reset_fault();
+    ofdium::testing::arm_fault("pipeline.subset_failed");
+    const ConvertResult r = convert_file(pdf, target, OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO,
+                                         with_log ? &warning_log : nullptr);
+    outcome.hit = ofdium::testing::fault_hit();
+    outcome.code = r.code;
+    // D-51：WARNING 日志必须带稳定原因码 FONT_SUBSET_FAILED，而非仅有自由文本描述。
+    outcome.logged_warning = with_log && warning_log.find("FONT_SUBSET_FAILED") != std::string::npos;
+    ofdium::testing::reset_fault();
+    return outcome;
+}
+
+// 断言强制子集失败后的输出：合法 OFD、字体资源为完整字体程序、报告 subset:false 且含全局告警。
+void check_forced_subset_output(const fs::path& target, uint64_t full_font_size)
+{
+    CHECK(is_valid_ofd_zip(target));
+    uint16_t method = 0;
+    uint32_t uncompressed_size = 0;
+    const bool found = find_zip_entry(target, "Doc_0/Res/font_0.ttf", method, uncompressed_size);
+    CHECK(found);
+    CHECK(found && static_cast<uint64_t>(uncompressed_size) == full_font_size);
+
+    std::string report;
+    const bool have_report = read_report_text(target, report);
+    CHECK(have_report);
+    if (!have_report) return;
+    CHECK(report.find("\"result\": { \"error\": \"OK\", \"error_code\": 0") != std::string::npos);
+    CHECK(report.find("\"strategy\": \"embedded\", \"subset\": false") != std::string::npos);
+    CHECK(report.find("\"strategy\": \"embedded\", \"subset\": true") == std::string::npos);
+    CHECK(report.find("\"code\": \"FONT_SUBSET_FAILED\", \"page\": null") != std::string::npos);
+    CHECK(report.find("\"warning_count\": 1,") != std::string::npos);
+}
+
+void test_subset_failure_fallback()
+{
+    const fs::path dir = g_temp_root / "pipeline_subset_failed";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    CHECK(!ec);
+    const fs::path pdf = data_dir() / "embedded_font.pdf";
+    const fs::path normal = dir / "normal.ofd";
+    const fs::path forced_log = dir / "forced_log.ofd";
+    const fs::path forced_nolog = dir / "forced_nolog.ofd";
+
+    // 完整字体原始长度来自夹具 FontFile2 的 /Length1；用于区分整字体与子集资源。
+    uint64_t full_font_size = 0;
+    CHECK(read_pdf_font_length1(pdf, full_font_size));
+    CHECK(full_font_size > 0);
+
+    // 正常基线：子集确实缩小资源，报告 subset:true，且无 FONT_SUBSET_FAILED。
+    const ConvertResult base = convert_file(pdf, normal, OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    CHECK(base.code == OFDIUM_OK);
+    CHECK(is_valid_ofd_zip(normal));
+    uint16_t base_method = 0;
+    uint32_t base_subset_size = 0;
+    const bool base_found = find_zip_entry(normal, "Doc_0/Res/font_0.ttf", base_method, base_subset_size);
+    CHECK(base_found);
+    CHECK(base_found && base_subset_size > 0 && static_cast<uint64_t>(base_subset_size) < full_font_size);
+    {
+        std::string report;
+        const bool have_report = read_report_text(normal, report);
+        CHECK(have_report);
+        if (have_report) {
+            CHECK(report.find("\"strategy\": \"embedded\", \"subset\": true") != std::string::npos);
+            CHECK(report.find("FONT_SUBSET_FAILED") == std::string::npos);
+        }
+    }
+
+    // 预热有/无日志回调两条路径：转换成功、整字体实际保留；日志 WARNING 必须含 FONT_SUBSET_FAILED 字面码，
+    // 报告（含无日志回调路径）仍写全局 FONT_SUBSET_FAILED 告警。
+    const ForcedSubsetOutcome warm_log = run_forced_subset_failure(pdf, forced_log, true);
+    CHECK(warm_log.prepared);
+    CHECK(warm_log.hit);
+    CHECK(warm_log.code == OFDIUM_OK);
+    CHECK(warm_log.logged_warning);
+    check_forced_subset_output(forced_log, full_font_size);
+
+    const ForcedSubsetOutcome warm_nolog = run_forced_subset_failure(pdf, forced_nolog, false);
+    CHECK(warm_nolog.prepared);
+    CHECK(warm_nolog.hit);
+    CHECK(warm_nolog.code == OFDIUM_OK);
+    CHECK(!warm_nolog.logged_warning);
+    check_forced_subset_output(forced_nolog, full_font_size);
+    CHECK(count_temp_leftovers(dir) == 0);
+
+    // 稳态重复：交替有/无日志回调，报告仍须写入全局告警，且无句柄/CRT 持续泄漏。
+    const ResourceSnapshot before = take_resource_snapshot();
+    constexpr int kRepeat = 4;
+    ForcedSubsetOutcome outcomes[kRepeat];
+    for (int i = 0; i < kRepeat; ++i) {
+        const bool with_log = (i % 2) == 0;
+        outcomes[i] = run_forced_subset_failure(pdf, with_log ? forced_log : forced_nolog, with_log);
+    }
+    const ResourceSnapshot after = take_resource_snapshot();
+
+    std::fprintf(stderr, "[CASE] %-22s fixture=%-18s warm_rc=%-2d warm_hit=%d repeat=%d\n",
+                 "pipeline.subset_failed", "embedded_font.pdf", static_cast<int>(warm_log.code),
+                 warm_log.hit ? 1 : 0, kRepeat);
+    for (int i = 0; i < kRepeat; ++i) {
+        const bool with_log = (i % 2) == 0;
+        CHECK(outcomes[i].prepared);
+        CHECK(outcomes[i].hit);
+        CHECK(outcomes[i].code == OFDIUM_OK);
+        CHECK(outcomes[i].logged_warning == with_log);
+    }
+    check_resource_stability("pipeline.subset_failed", before, after);
+    check_forced_subset_output(forced_log, full_font_size);
+    check_forced_subset_output(forced_nolog, full_font_size);
+    CHECK(count_temp_leftovers(dir) == 0);
+
+    // 解除布防后恢复：同进程再次正常子集化，字体资源回到子集大小且不再告警。
+    {
+        ofdium::testing::reset_fault();
+        const fs::path recovered = dir / "recovered.ofd";
+        std::string recovery_log;
+        const ConvertResult r =
+            convert_file(pdf, recovered, OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO, &recovery_log);
+        CHECK(r.code == OFDIUM_OK);
+        CHECK(recovery_log.empty());
+        CHECK(is_valid_ofd_zip(recovered));
+        uint16_t method = 0;
+        uint32_t uncompressed_size = 0;
+        const bool found = find_zip_entry(recovered, "Doc_0/Res/font_0.ttf", method, uncompressed_size);
+        CHECK(found);
+        CHECK(found && uncompressed_size == base_subset_size);
+        std::string report;
+        const bool have_report = read_report_text(recovered, report);
+        CHECK(have_report);
+        if (have_report) {
+            CHECK(report.find("\"strategy\": \"embedded\", \"subset\": true") != std::string::npos);
+            CHECK(report.find("FONT_SUBSET_FAILED") == std::string::npos);
+        }
+    }
+
+    fs::remove_all(dir, ec);
+    CHECK(!ec);
+}
+
 }  // namespace
 
 int main()
@@ -603,6 +882,10 @@ int main()
     test_precommit_fault("platform.write", "simple.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
     test_precommit_fault("writer.write", "simple.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
     test_report_fault();
+
+    // R03～05 增补：子集化 OOM 精确失败（旧目标保护与恢复）及非异常子集失败回退整字体（D-51）。
+    test_precommit_fault("pipeline.subset", "embedded_font.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_subset_failure_fallback();
 
     // 清理全局临时根目录，残留句柄会导致删除失败。
     std::error_code ec;

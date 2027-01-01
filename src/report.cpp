@@ -91,11 +91,15 @@ std::string to_json(const model::Report& r)
     uint32_t grade_c = 0;
     uint32_t grade_d = 0;
     for (const model::ReportPage& p : r.pages) {
-        if (p.mode == "vector") pages_vector++;
-        else if (p.mode == "raster_fallback") pages_fallback++;
-        else if (p.mode == "raster_forced") pages_forced++;
-        if (p.scan_page) scan_pages++;
         const std::string grade = page_grade(p);
+        // D-52：D 级（失败/未产出页，如 VECTOR_ONLY 触发页）只计入 pages_total、
+        // grade_counts 与 fallback_reason_counts，不计入三种产出模式计数。
+        if (grade != "D") {
+            if (p.mode == "vector") pages_vector++;
+            else if (p.mode == "raster_fallback") pages_fallback++;
+            else if (p.mode == "raster_forced") pages_forced++;
+        }
+        if (p.scan_page) scan_pages++;
         if (grade == "A") grade_a++;
         else if (grade == "B") grade_b++;
         else if (grade == "C") grade_c++;

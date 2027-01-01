@@ -34,6 +34,10 @@ struct SoftMask {
     int w = 0;
     int h = 0;
     std::vector<uint8_t> alpha;
+    // 蒙版图像单位正方形 -> 页面毫米（与 ImageOp::matrix 同一约定）；跨不同 CTM/旋转/偏移正确映射。
+    double matrix[6] = {0, 0, 0, 0, 0, 0};
+    bool has_scissor = false;
+    double scissor[4] = {0, 0, 0, 0};  // 页面毫米裁剪框（clip_image_mask 的 scissor）
 };
 
 enum class FailureKind { None, MuPdf, BadAlloc, StdException, Unknown };
@@ -87,6 +91,29 @@ void set_failure(CaptureDevice* dev, const char* msg) noexcept
     set_failure_kind(dev, FailureKind::MuPdf, msg);
 }
 
+// 顶层路径（不在 MuPDF 回调/fz_try 内）遇到真实 MuPDF OOM 时统一抛 std::bad_alloc，
+// 由 engine 映射为 OFDIUM_ERR_OUT_OF_MEMORY；普通错误保持原有返回/降级语义。
+inline bool failed_or_oom(SafeCall r)
+{
+    if (r.oom) throw std::bad_alloc{};
+    return !r.ok;
+}
+
+// 回调用包装：失败时记录结构化失败原因；OOM 记为 BadAlloc，由捕获入口在安全退出
+// fz_run_page 后统一抛 bad_alloc，绝不在 MuPDF C 栈帧内抛 C++ 异常。
+inline void record_safe_failure(CaptureDevice* dev, SafeCall r, const char* err, const char* fallback) noexcept
+{
+    const char* msg = (err != nullptr && err[0] != '\0') ? err : fallback;
+    set_failure_kind(dev, r.oom ? FailureKind::BadAlloc : FailureKind::MuPdf, msg);
+}
+
+// 仅为真实 MuPDF OOM 记录 BadAlloc；普通错误保留调用方原有的显式回退逻辑。
+inline void note_safe_oom(CaptureDevice* dev, SafeCall r, const char* fallback) noexcept
+{
+    if (!r.oom) return;
+    set_failure_kind(dev, FailureKind::BadAlloc, fallback);
+}
+
 // 设备回调统一隔离 C++ 异常：异常不得跨越 MuPDF C 栈帧；失败记录后由捕获入口传播。
 template <typename Fn>
 void run_device_callback(CaptureDevice* dev, const char* op, Fn&& fn) noexcept
@@ -135,213 +162,7 @@ void update_clip_snapshot(CaptureDevice* dev)
     dev->current_clip_set = static_cast<int>(dev->page->clip_sets.size()) - 1;
 }
 
-// ---------- 偶奇裁剪路径归一化 ----------
-// 参考渲染器对 Clip/Area/Path 的 Rule="Even-Odd" 支持不一致（常按 NonZero 处理）。
-// 对偶奇裁剪路径按轮廓包含深度重定向：偶数层正向、奇数层反向，再用 NonZero 写出，
-// 对嵌套/分离的简单轮廓与 Even-Odd 等价，且与 zc310/OFDRW 均兼容。
-
-struct FlatPoint {
-    double x = 0.0;
-    double y = 0.0;
-};
-
-struct ClipContour {
-    std::vector<PathCmd> cmds;
-    std::vector<FlatPoint> poly;
-    double area2 = 0.0;
-    bool closed = false;
-};
-
-void append_bezier_samples(std::vector<FlatPoint>& poly, double x0, double y0, double x1, double y1, double x2,
-                           double y2, double x3, double y3)
-{
-    constexpr int kSamples = 8;
-    for (int i = 1; i <= kSamples; ++i) {
-        const double t = static_cast<double>(i) / static_cast<double>(kSamples);
-        const double u = 1.0 - t;
-        const double b0 = u * u * u;
-        const double b1 = 3.0 * u * u * t;
-        const double b2 = 3.0 * u * t * t;
-        const double b3 = t * t * t;
-        poly.push_back(FlatPoint{b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3,
-                                 b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3});
-    }
-}
-
-bool parse_contours(const std::vector<PathCmd>& cmds, std::vector<ClipContour>& out)
-{
-    out.clear();
-    for (const PathCmd& c : cmds) {
-        if (c.op == 'M') {
-            ClipContour contour;
-            contour.cmds.push_back(c);
-            contour.poly.push_back(FlatPoint{c.p[0], c.p[1]});
-            out.push_back(std::move(contour));
-        }
-        else if (c.op == 'L' || c.op == 'B') {
-            if (out.empty()) continue;
-            ClipContour& cur = out.back();
-            const FlatPoint prev = cur.poly.empty() ? FlatPoint{c.p[0], c.p[1]} : cur.poly.back();
-            cur.cmds.push_back(c);
-            if (c.op == 'L') {
-                cur.poly.push_back(FlatPoint{c.p[0], c.p[1]});
-            }
-            else {
-                append_bezier_samples(cur.poly, prev.x, prev.y, c.p[0], c.p[1], c.p[2], c.p[3], c.p[4], c.p[5]);
-            }
-        }
-        else if (c.op == 'C') {
-            if (!out.empty()) {
-                out.back().closed = true;
-                out.back().cmds.push_back(c);
-            }
-        }
-    }
-    for (ClipContour& cnt : out) {
-        // 去掉重复的闭合点，避免零长度边影响面积与反向。
-        while (cnt.poly.size() > 1 && std::fabs(cnt.poly.front().x - cnt.poly.back().x) < 1e-9 &&
-               std::fabs(cnt.poly.front().y - cnt.poly.back().y) < 1e-9) {
-            cnt.poly.pop_back();
-        }
-        double area2 = 0.0;
-        const size_t n = cnt.poly.size();
-        for (size_t i = 0; i < n; ++i) {
-            const FlatPoint& a = cnt.poly[i];
-            const FlatPoint& b = cnt.poly[(i + 1) % n];
-            area2 += a.x * b.y - b.x * a.y;
-        }
-        cnt.area2 = area2;
-    }
-    return !out.empty();
-}
-
-bool point_in_contour(const FlatPoint& p, const ClipContour& c)
-{
-    bool inside = false;
-    const size_t n = c.poly.size();
-    for (size_t i = 0, j = n - 1; i < n; j = i++) {
-        const FlatPoint& a = c.poly[i];
-        const FlatPoint& b = c.poly[j];
-        if (((a.y > p.y) != (b.y > p.y)) &&
-            (p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)) {
-            inside = !inside;
-        }
-    }
-    return inside;
-}
-
-std::vector<PathCmd> reverse_contour(const ClipContour& c)
-{
-    struct Seg {
-        char op = 'L';
-        double start[2] = {0, 0};
-        double end[2] = {0, 0};
-        double c1[2] = {0, 0};
-        double c2[2] = {0, 0};
-    };
-    std::vector<Seg> segs;
-    if (c.cmds.empty()) return {};
-    double cur[2] = {c.cmds.front().p[0], c.cmds.front().p[1]};
-    for (size_t i = 1; i < c.cmds.size(); ++i) {
-        const PathCmd& cmd = c.cmds[i];
-        if (cmd.op == 'C') continue;
-        Seg s;
-        s.op = cmd.op;
-        s.start[0] = cur[0];
-        s.start[1] = cur[1];
-        if (cmd.op == 'L') {
-            s.end[0] = cmd.p[0];
-            s.end[1] = cmd.p[1];
-        }
-        else if (cmd.op == 'B') {
-            s.c1[0] = cmd.p[0];
-            s.c1[1] = cmd.p[1];
-            s.c2[0] = cmd.p[2];
-            s.c2[1] = cmd.p[3];
-            s.end[0] = cmd.p[4];
-            s.end[1] = cmd.p[5];
-        }
-        else {
-            continue;
-        }
-        cur[0] = s.end[0];
-        cur[1] = s.end[1];
-        segs.push_back(s);
-    }
-    if (segs.empty()) return {};
-    std::vector<PathCmd> rev;
-    PathCmd mv;
-    mv.op = 'M';
-    mv.n = 2;
-    mv.p[0] = segs.back().end[0];
-    mv.p[1] = segs.back().end[1];
-    rev.push_back(mv);
-    for (auto it = segs.rbegin(); it != segs.rend(); ++it) {
-        PathCmd cmd;
-        cmd.op = it->op;
-        if (it->op == 'L') {
-            cmd.n = 2;
-            cmd.p[0] = it->start[0];
-            cmd.p[1] = it->start[1];
-        }
-        else {
-            cmd.op = 'B';
-            cmd.n = 6;
-            cmd.p[0] = it->c2[0];
-            cmd.p[1] = it->c2[1];
-            cmd.p[2] = it->c1[0];
-            cmd.p[3] = it->c1[1];
-            cmd.p[4] = it->start[0];
-            cmd.p[5] = it->start[1];
-        }
-        rev.push_back(cmd);
-    }
-    if (c.closed) {
-        PathCmd close;
-        close.op = 'C';
-        close.n = 0;
-        rev.push_back(close);
-    }
-    return rev;
-}
-
-// 返回 false 表示轮廓退化或无法安全归一化，调用方应回退 COMPLEX_CLIP。
-bool normalize_even_odd_clip(std::vector<PathCmd>& cmds)
-{
-    std::vector<ClipContour> contours;
-    if (!parse_contours(cmds, contours)) return false;
-    std::vector<size_t> active;
-    for (size_t i = 0; i < contours.size(); ++i) {
-        if (contours[i].poly.size() >= 3 && std::fabs(contours[i].area2) > 1e-12) {
-            active.push_back(i);
-        }
-    }
-    if (active.empty()) return false;
-    // 只有一个非退化轮廓时，偶奇与非零对简单闭合轮廓等价，直接按偶奇原样保留也可；
-    // 为兼容对 Rule 支持不全的渲染器，这里同样写成正向 NonZero。
-    std::vector<PathCmd> normalized;
-    for (size_t idx : active) {
-        const ClipContour& c = contours[idx];
-        const FlatPoint probe = c.poly.front();
-        int depth = 0;
-        for (size_t other : active) {
-            if (other == idx) continue;
-            if (point_in_contour(probe, contours[other])) ++depth;
-        }
-        bool need_reverse = false;
-        if (c.area2 > 0.0) {
-            need_reverse = (depth % 2) == 1;
-        }
-        else {
-            need_reverse = (depth % 2) == 0;
-        }
-        const std::vector<PathCmd> piece = need_reverse ? reverse_contour(c) : c.cmds;
-        normalized.insert(normalized.end(), piece.begin(), piece.end());
-    }
-    if (normalized.empty()) return false;
-    cmds = std::move(normalized);
-    return true;
-}
+// 偶奇裁剪归一化实现位于 capture_geometry.h（纯几何、可单元测试）。
 
 void push_supported_clip(CaptureDevice* dev, std::vector<PathCmd>&& cmds, const double bbox[4], bool even_odd)
 {
@@ -379,6 +200,14 @@ std::vector<std::shared_ptr<SoftMask>> active_soft_masks(const CaptureDevice* de
     return out;
 }
 
+bool has_active_soft_mask(const CaptureDevice* dev) noexcept
+{
+    for (const auto& m : dev->state->clip_masks) {
+        if (m != nullptr) return true;
+    }
+    return false;
+}
+
 void union_bbox(double dst[4], bool& have, const double src[4])
 {
     if (!have) {
@@ -406,8 +235,9 @@ bool to_rgb(fz_context* ctx, const CaptureDevice* dev, fz_colorspace* cs, const 
     float rgb[3] = {0, 0, 0};
     if (cs != nullptr && color != nullptr) {
         char err[192] = {};
-        if (!safe_convert_color(ctx, cs, color, dev->rgb, rgb, err, sizeof(err))) {
-            set_failure(const_cast<CaptureDevice*>(dev), err[0] != '\0' ? err : "color conversion failed");
+        const SafeCall call = safe_convert_color(ctx, cs, color, dev->rgb, rgb, err, sizeof(err));
+        if (!call) {
+            record_safe_failure(const_cast<CaptureDevice*>(dev), call, err, "color conversion failed");
             out = Rgb{};
             return false;
         }
@@ -567,7 +397,9 @@ bool walk_path_to_mm(fz_context* ctx, const CaptureDevice* dev, const fz_path* p
     walker.lineto = walk_lineto;
     walker.curveto = walk_curveto;
     walker.closepath = walk_closepath;
-    if (!safe_walk_path(ctx, path, &walker, &wc, error, error_cap)) {
+    const SafeCall call = safe_walk_path(ctx, path, &walker, &wc, error, error_cap);
+    if (!call) {
+        record_safe_failure(const_cast<CaptureDevice*>(wc.dev), call, error, "failed to walk path");
         return false;
     }
     if (wc.failed) {
@@ -583,6 +415,16 @@ void record_path(fz_context* ctx, CaptureDevice* dev, const fz_path* path, bool 
 {
     PageIR& page = *dev->page;
     if (page.budget_exceeded) return;
+    // 描边路径在非相似 CTM（非等比缩放/斜切）下，MuPDF 先在路径空间以圆笔展开再经 CTM 变换，
+    // 页面中呈椭圆笔；OFD PathObject 仅支持单一标量 LineWidth，无法等价表达，必须显式回退，
+    // 禁止用几何平均线宽静默输出变形描边。均匀缩放/旋转/反射（相似变换）保持原生描边。
+    if (stroke && !affine_is_similarity(static_cast<double>(ctm.a), static_cast<double>(ctm.b),
+                                        static_cast<double>(ctm.c), static_cast<double>(ctm.d))) {
+        page.add_fallback(reason::kUnsupportedEvent);
+        page.add_warning(reason::kUnsupportedEvent,
+                         "non-similarity stroke transform cannot be represented by scalar LineWidth");
+        return;
+    }
     if (!active_soft_masks(dev).empty()) {
         page.add_fallback(reason::kImageClip);
     }
@@ -609,8 +451,9 @@ void record_path(fz_context* ctx, CaptureDevice* dev, const fz_path* path, bool 
         return;
     }
     fz_rect r{};
-    if (!safe_bound_path(ctx, path, stroke ? stroke_state : nullptr, ctm, r, err, sizeof(err))) {
-        set_failure(dev, err[0] != '\0' ? err : "failed to bound path");
+    const SafeCall bound_call = safe_bound_path(ctx, path, stroke ? stroke_state : nullptr, ctm, r, err, sizeof(err));
+    if (!bound_call) {
+        record_safe_failure(dev, bound_call, err, "failed to bound path");
         return;
     }
     if (!rect_valid(r)) {
@@ -636,8 +479,11 @@ std::string font_usage_name(const TextOp& item)
     return name;
 }
 
-bool outline_text_span(fz_context* ctx, CaptureDevice* dev, fz_text_span* span, fz_matrix ctm, const Rgb& color,
-                       float alpha, bool fill, bool stroke, const fz_stroke_state* stroke_state)
+enum class OutlineResult { Ok, Empty, Failed };
+
+OutlineResult outline_text_span(fz_context* ctx, CaptureDevice* dev, fz_text_span* span, fz_matrix ctm,
+                               const Rgb& color, float alpha, bool fill, bool stroke,
+                               const fz_stroke_state* stroke_state)
 {
     PageIR& page = *dev->page;
     std::vector<PathCmd> cmds;
@@ -652,16 +498,21 @@ bool outline_text_span(fz_context* ctx, CaptureDevice* dev, fz_text_span* span, 
         const fz_matrix gm = fz_concat(tm, ctm);
         fz_path* glyph_path = nullptr;
         char outline_err[192] = {};
-        if (!safe_outline_glyph(ctx, span->font, gi.gid, gm, &glyph_path, outline_err, sizeof(outline_err))) {
+        const SafeCall outline_call =
+            safe_outline_glyph(ctx, span->font, gi.gid, gm, &glyph_path, outline_err, sizeof(outline_err));
+        if (!outline_call) {
             // MuPDF 取轮廓异常（区别于正常空格等无轮廓）：中止本次轮廓化，由调用方按既有原因码整页回退。
-            return false;
+            record_safe_failure(dev, outline_call, outline_err, "cannot outline glyph");
+            return OutlineResult::Failed;
         }
         if (glyph_path == nullptr) continue;  // 正常无轮廓（无 ft_face/加载失败等）沿用基线跳过
         FzOwner<const fz_path, fz_drop_path> glyph_guard(ctx, glyph_path);
         fz_rect r{};
-        if (!safe_bound_path(ctx, glyph_path, nullptr, fz_identity, r)) {
+        const SafeCall glyph_bound_call = safe_bound_path(ctx, glyph_path, nullptr, fz_identity, r);
+        if (!glyph_bound_call) {
             // 轮廓包围盒异常同样触发整段回退，不能静默缺字。
-            return false;
+            record_safe_failure(dev, glyph_bound_call, nullptr, "cannot bound glyph outline");
+            return OutlineResult::Failed;
         }
         if (!rect_valid(r)) {
             continue;
@@ -673,13 +524,13 @@ bool outline_text_span(fz_context* ctx, CaptureDevice* dev, fz_text_span* span, 
         char walk_err[192] = {};
         if (!walk_path_to_mm(ctx, dev, glyph_path, fz_identity, cmds, walk_err, sizeof(walk_err))) {
             set_failure(dev, walk_err[0] != '\0' ? walk_err : "failed to walk glyph outline");
-            return false;
+            return OutlineResult::Failed;
         }
         if (cmds.size() == before) {
             continue;
         }
     }
-    if (!have_bbox || cmds.empty()) return false;
+    if (!have_bbox || cmds.empty()) return OutlineResult::Empty;
 
     PathOp op;
     op.cmds = std::move(cmds);
@@ -698,7 +549,7 @@ bool outline_text_span(fz_context* ctx, CaptureDevice* dev, fz_text_span* span, 
     }
     for (int i = 0; i < 4; ++i) op.bbox[i] = bbox[i];
     page.push_path(std::move(op));
-    return true;
+    return OutlineResult::Ok;
 }
 
 uint32_t sfnt_checksum(const unsigned char* data, size_t len)
@@ -815,7 +666,8 @@ SubstituteSlot& substitute_slot(CaptureCache& cache, bool cjk)
     return cjk ? cache.substitute_cjk : cache.substitute_latin;
 }
 
-std::shared_ptr<const EmbeddedFont> ensure_substitute_font(fz_context* ctx, CaptureCache& cache, bool cjk)
+std::shared_ptr<const EmbeddedFont> ensure_substitute_font(fz_context* ctx, CaptureDevice* dev,
+                                                           CaptureCache& cache, bool cjk)
 {
     SubstituteSlot& slot = substitute_slot(cache, cjk);
     if (!slot.font) {
@@ -826,8 +678,11 @@ std::shared_ptr<const EmbeddedFont> ensure_substitute_font(fz_context* ctx, Capt
         char look_err[192] = {};
         if (cjk) {
             int subfont = 0;
-            if (!safe_lookup_cjk_font(ctx, FZ_ADOBE_GB, &data, size, subfont, look_err, sizeof(look_err))) {
-                // 替换字库查找失败：维持基线可恢复性，退回系统字体引用。
+            const SafeCall lookup_call =
+                safe_lookup_cjk_font(ctx, FZ_ADOBE_GB, &data, size, subfont, look_err, sizeof(look_err));
+            if (!lookup_call) {
+                // 替换字库查找失败：维持基线可恢复性，退回系统字体引用；真实 OOM 需向上传播。
+                record_safe_failure(dev, lookup_call, look_err, "cannot lookup CJK substitute font");
                 return {};
             }
             if (data != nullptr && size > 0) {
@@ -852,8 +707,11 @@ std::shared_ptr<const EmbeddedFont> ensure_substitute_font(fz_context* ctx, Capt
             }
         }
         else {
-            if (!safe_lookup_builtin_font(ctx, "Noto Serif", &data, size, look_err, sizeof(look_err))) {
-                // 替换字库查找失败：维持基线可恢复性，退回系统字体引用。
+            const SafeCall lookup_call =
+                safe_lookup_builtin_font(ctx, "Noto Serif", &data, size, look_err, sizeof(look_err));
+            if (!lookup_call) {
+                // 替换字库查找失败：维持基线可恢复性，退回系统字体引用；真实 OOM 需向上传播。
+                record_safe_failure(dev, lookup_call, look_err, "cannot lookup Latin substitute font");
                 return {};
             }
             if (data != nullptr && size > 0) {
@@ -883,10 +741,12 @@ std::shared_ptr<const EmbeddedFont> ensure_substitute_font(fz_context* ctx, Capt
         }
         char font_err[192] = {};
         fz_font* created = nullptr;
-        if (!safe_new_font_from_memory(ctx, slot.font->bytes.data(),
-                                       static_cast<int>(slot.font->bytes.size()), &created,
-                                       font_err, sizeof(font_err))) {
+        const SafeCall font_call = safe_new_font_from_memory(ctx, slot.font->bytes.data(),
+                                                             static_cast<int>(slot.font->bytes.size()), &created,
+                                                             font_err, sizeof(font_err));
+        if (!font_call) {
             // 保留基线行为：替换字体未创建时 slot.fz 保持空，调用方按缺字轮廓化回退。
+            record_safe_failure(dev, font_call, font_err, "cannot create substitute font");
             return slot.font;
         }
         FzOwner<fz_font, fz_drop_font> font_guard(ctx, created);
@@ -897,27 +757,31 @@ std::shared_ptr<const EmbeddedFont> ensure_substitute_font(fz_context* ctx, Capt
     return slot.font;
 }
 
-int substitute_gid_for_ucs(fz_context* ctx, fz_font* substitute, int ucs)
+int substitute_gid_for_ucs(fz_context* ctx, CaptureDevice* dev, fz_font* substitute, int ucs)
 {
     if (substitute == nullptr || ucs <= 0 || ucs == 0xFFFD || ucs > 0x10FFFF) return -1;
     int gid = -1;
     char err[192] = {};
-    if (!safe_encode_character(ctx, substitute, ucs, gid, err, sizeof(err))) {
-        // 保留基线行为：编码失败按缺字处理，调用方退回字形轮廓化。
+    const SafeCall call = safe_encode_character(ctx, substitute, ucs, gid, err, sizeof(err));
+    if (!call) {
+        // 保留基线行为：编码失败按缺字处理，调用方退回字形轮廓化；真实 OOM 向上传播。
+        record_safe_failure(dev, call, err, "cannot encode substitute glyph");
         return -1;
     }
     return gid > 0 ? gid : -1;
 }
 
-bool needs_forced_cgtransform(fz_context* ctx, fz_font* font, const TextOp& item)
+bool needs_forced_cgtransform(fz_context* ctx, CaptureDevice* dev, fz_font* font, const TextOp& item)
 {
     if (font == nullptr) return false;
     for (const Glyph& g : item.glyphs) {
         if (g.gid < 0 || g.ucs <= 0 || g.ucs == 0xFFFD || g.ucs > 0x10FFFF) continue;
         int mapped = -1;
         char err[192] = {};
-        if (!safe_encode_character(ctx, font, g.ucs, mapped, err, sizeof(err))) {
-            // 保留基线行为：编码失败按 GID 不一致处理，强制 CGTransform。
+        const SafeCall call = safe_encode_character(ctx, font, g.ucs, mapped, err, sizeof(err));
+        if (!call) {
+            // 保留基线行为：编码失败按 GID 不一致处理，强制 CGTransform；真实 OOM 向上传播。
+            record_safe_failure(dev, call, err, "cannot encode glyph");
             mapped = -1;
         }
         if (mapped != g.gid) return true;
@@ -925,7 +789,8 @@ bool needs_forced_cgtransform(fz_context* ctx, fz_font* font, const TextOp& item
     return false;
 }
 
-bool remap_glyphs_for_substitute(fz_context* ctx, fz_font* substitute, TextOp& item, const char*& reason)
+bool remap_glyphs_for_substitute(fz_context* ctx, CaptureDevice* dev, fz_font* substitute, TextOp& item,
+                                 const char*& reason)
 {
     reason = nullptr;
     if (substitute == nullptr) {
@@ -937,7 +802,7 @@ bool remap_glyphs_for_substitute(fz_context* ctx, fz_font* substitute, TextOp& i
     remapped.reserve(item.glyphs.size());
     for (size_t i = 0; i < item.glyphs.size(); ++i) {
         Glyph& g = item.glyphs[i];
-        const int gid = substitute_gid_for_ucs(ctx, substitute, g.ucs);
+        const int gid = substitute_gid_for_ucs(ctx, dev, substitute, g.ucs);
         if (gid < 0) {
             reason = "glyph missing in replacement font";
             return false;
@@ -1007,8 +872,9 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         }
         const char* fz_name = nullptr;
         char name_err[192] = {};
-        if (!safe_font_name(ctx, span->font, &fz_name, name_err, sizeof(name_err))) {
-            set_failure(dev, name_err[0] != '\0' ? name_err : "cannot read font name");
+        const SafeCall name_call = safe_font_name(ctx, span->font, &fz_name, name_err, sizeof(name_err));
+        if (!name_call) {
+            record_safe_failure(dev, name_call, name_err, "cannot read font name");
             return;
         }
         const std::string raw_name = fz_name != nullptr ? fz_name : "";
@@ -1066,8 +932,9 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         }
         bool is_type3 = false;
         char t3_err[192] = {};
-        if (!safe_font_has_t3_procs(ctx, span->font, is_type3, t3_err, sizeof(t3_err))) {
-            set_failure(dev, t3_err[0] != '\0' ? t3_err : "cannot inspect Type3 font");
+        const SafeCall t3_call = safe_font_has_t3_procs(ctx, span->font, is_type3, t3_err, sizeof(t3_err));
+        if (!t3_call) {
+            record_safe_failure(dev, t3_call, t3_err, "cannot inspect Type3 font");
             return;
         }
         item.type3 = is_type3;
@@ -1078,11 +945,43 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         item.alpha = alpha;
         item.vertical = span->wmode != 0;
 
+        // 文本渲染矩阵的线性部分决定字形是否可被 OFD TextObject 精确表达：
+        // 只有相似变换（正交等长列，允许旋转/均匀缩放/反射）能由“单位方向 + 字号”重建；
+        // 非等比缩放或斜切必须轮廓化，否则会静默变形（V-04）。
+        const fz_matrix span_matrix = fz_concat(span->trm, ctm);
+        const double m_a = static_cast<double>(span_matrix.a);
+        const double m_b = static_cast<double>(span_matrix.b);
+        const double m_c = static_cast<double>(span_matrix.c);
+        const double m_d = static_cast<double>(span_matrix.d);
+        const double x_len = std::hypot(m_a, m_b);
+        const bool similarity = affine_is_similarity(m_a, m_b, m_c, m_d);
+        if (x_len > 1e-9) {
+            item.dir_x = m_a / x_len;
+            item.dir_y = m_b / x_len;
+        }
+        else {
+            item.dir_x = 1.0;
+            item.dir_y = 0.0;
+        }
+        // MuPDF 字形空间 y 向上、页面 y 向下，正常文字行列式为负；正行列式为镜像/反射。
+        item.mirrored = similarity && (m_a * m_d - m_b * m_c) > 0.0;
+        if (item.dir_y != 0.0 || item.dir_x < 0.0 || span_matrix.a <= 0.0f ||
+            std::fabs(span_matrix.b) > 1e-3f * static_cast<float>(std::max(1.0, x_len))) {
+            item.rotated = true;
+        }
+        const double span_size_pt = x_len > 1e-9 ? x_len : 0.0;
+        // 非相似变换下的描边文字同样无法用标量线宽表达椭圆笔（轮廓化也会退化为等宽描边），
+        // 必须显式回退；填充文字仍可精确轮廓化。
+        if (stroke && !similarity) {
+            page.add_fallback(reason::kUnsupportedEvent);
+            page.add_warning(reason::kUnsupportedEvent,
+                             "non-similarity stroke text transform cannot be represented by scalar LineWidth");
+            continue;
+        }
+
         bool have_bbox = false;
-        bool mirrored = false;
         bool unmapped = false;
         fz_rect union_rect{1e30f, 1e30f, -1e30f, -1e30f};
-        float first_size = 0.0f;
 
         for (int i = 0; i < span->len; ++i) {
             const fz_text_item& gi = span->items[i];
@@ -1106,24 +1005,6 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
                 continue;
             }
 
-            const float size = fz_matrix_expansion(gm);
-            if (first_size == 0.0f) {
-                first_size = size;
-                const float xlen0 = std::sqrt(gm.a * gm.a + gm.b * gm.b);
-                if (xlen0 > 1e-6f) {
-                    item.dir_x = static_cast<double>(gm.a / xlen0);
-                    item.dir_y = static_cast<double>(gm.b / xlen0);
-                }
-            }
-            const float xlen = std::sqrt(gm.a * gm.a + gm.b * gm.b);
-            if (item.dir_y != 0.0 || item.dir_x < 0.0 || gm.a <= 0.0f ||
-                std::fabs(gm.b) > 1e-3f * std::max(1.0f, xlen)) {
-                item.rotated = true;
-            }
-            // MuPDF 字形空间 y 向上、页面 y 向下，正常文字 gm 行列式为负；镜像/反射文字反而为正。
-            if (gm.a * gm.d - gm.b * gm.c >= 0.0f) {
-                mirrored = true;
-            }
             item.glyphs.push_back(Glyph{gi.gid, gi.ucs, mm_x(dev, origin.x), mm_y(dev, origin.y)});
             item.clusters.push_back(TextCluster{gi.gid, glyph_index, 1});
 
@@ -1135,8 +1016,10 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             if (gi.gid >= 0) {
                 fz_rect gr{};
                 char bound_err[192] = {};
-                if (!safe_bound_glyph(ctx, span->font, gi.gid, gm, gr, bound_err, sizeof(bound_err))) {
-                    set_failure(dev, bound_err[0] != '\0' ? bound_err : "cannot bound glyph");
+                const SafeCall glyph_bound_call =
+                    safe_bound_glyph(ctx, span->font, gi.gid, gm, gr, bound_err, sizeof(bound_err));
+                if (!glyph_bound_call) {
+                    record_safe_failure(dev, glyph_bound_call, bound_err, "cannot bound glyph");
                     return;
                 }
                 if (rect_valid(gr)) {
@@ -1154,7 +1037,6 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             }
         }
 
-        item.mirrored = mirrored;
         if (item.rotated) {
             page.counts.rotated_texts++;
         }
@@ -1165,7 +1047,7 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         if (item.glyphs.empty()) {
             continue;
         }
-        const double size_mm = static_cast<double>(first_size > 0.0f ? first_size : 1.0f) * kMmPerPt;
+        const double size_mm = (span_size_pt > 0.0 ? span_size_pt : 1.0) * kMmPerPt;
         item.size = size_mm;
 
         if (!have_bbox) {
@@ -1197,7 +1079,11 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         }
         enum class FontAction { Embed, System, Substitute, Outline };
         FontAction action = FontAction::System;
-        if (unmapped || is_type3) {
+        if (!similarity) {
+            // 非等比/斜切文字用 OFD TextObject 重建会变形，优先精确轮廓化（矢量、保真）。
+            action = FontAction::Outline;
+        }
+        else if (unmapped || is_type3) {
             action = FontAction::Outline;
         }
         else if (has_ligature_cluster && item.embedded == nullptr &&
@@ -1216,8 +1102,18 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         }
 
         if (action == FontAction::Outline) {
-            if (outline_text_span(ctx, dev, span, ctm, rgb, alpha, !stroke, stroke, stroke_state)) {
+            const OutlineResult outlined =
+                outline_text_span(ctx, dev, span, ctm, rgb, alpha, !stroke, stroke, stroke_state);
+            if (outlined == OutlineResult::Ok) {
                 page.add_font_usage(font_usage_name(item), "outlined");
+                if (!similarity) {
+                    page.add_warning(reason::kFontOutlined,
+                                     "non-similarity text transform outlined to preserve glyph geometry");
+                }
+                continue;
+            }
+            if (outlined == OutlineResult::Empty && !similarity && !is_type3 && !unmapped) {
+                // 非相似变换下无轮廓字形（例如空格）本就不产生可见像素，直接跳过。
                 continue;
             }
             if (is_type3) {
@@ -1234,11 +1130,11 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
 
         if (action == FontAction::Substitute) {
             const bool needs_cjk = span_needs_cjk(span);
-            auto substitute = ensure_substitute_font(ctx, *dev->cache, needs_cjk);
+            auto substitute = ensure_substitute_font(ctx, dev, *dev->cache, needs_cjk);
             if (substitute != nullptr) {
                 const char* why = nullptr;
                 fz_font* substitute_fz = substitute_slot(*dev->cache, needs_cjk).fz;
-                if (remap_glyphs_for_substitute(ctx, substitute_fz, item, why)) {
+                if (remap_glyphs_for_substitute(ctx, dev, substitute_fz, item, why)) {
                     item.embedded = substitute;
                     item.substituted = true;
                     item.font_name = substitute->family;
@@ -1247,7 +1143,8 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
                     continue;
                 }
                 // 替换字库缺字时保留原字形轮廓，禁止输出错误字符或缺字。
-                if (outline_text_span(ctx, dev, span, ctm, rgb, alpha, !stroke, stroke, stroke_state)) {
+                if (outline_text_span(ctx, dev, span, ctm, rgb, alpha, !stroke, stroke, stroke_state) ==
+                    OutlineResult::Ok) {
                     page.add_font_usage(font_usage_name(item), "outlined");
                     continue;
                 }
@@ -1259,7 +1156,7 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
 
         if (item.embedded != nullptr) {
             if (!item.substituted) {
-                item.force_cgtransform = needs_forced_cgtransform(ctx, span->font, item);
+                item.force_cgtransform = needs_forced_cgtransform(ctx, dev, span->font, item);
             }
             page.add_font_usage(embedded_font_name(*item.embedded), "embedded");
         }
@@ -1319,8 +1216,10 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
 
     const auto soft_masks = active_soft_masks(dev);
     for (const auto& mask : soft_masks) {
-        // 防御损坏蒙版：尺寸必须为正且 alpha 缓冲区覆盖全部采样。
-        if (mask == nullptr || !mask_buffer_valid(mask->w, mask->h, mask->alpha.size())) {
+        // 防御损坏蒙版：尺寸必须为正且 alpha 缓冲区覆盖全部采样；CTM 矩阵必须可逆。
+        double inv[6];
+        if (mask == nullptr || !mask_buffer_valid(mask->w, mask->h, mask->alpha.size()) ||
+            !affine_invert(mask->matrix, inv)) {
             set_failure(dev, "invalid soft mask buffer");
             return;
         }
@@ -1329,8 +1228,9 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
     bool passthrough = false;
     char err[256] = {};
     fz_compressed_buffer* cb = nullptr;
-    if (!safe_compressed_image_buffer(ctx, img, &cb, err, sizeof(err))) {
-        set_failure(dev, err[0] != '\0' ? err : "cannot query compressed image buffer");
+    const SafeCall cb_call = safe_compressed_image_buffer(ctx, img, &cb, err, sizeof(err));
+    if (!cb_call) {
+        record_safe_failure(dev, cb_call, err, "cannot query compressed image buffer");
         return;
     }
     if (soft_masks.empty() && cb != nullptr && cb->params.type == FZ_IMAGE_JPEG && img->mask == nullptr &&
@@ -1338,8 +1238,9 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
         (img->colorspace == dev->rgb || img->colorspace == dev->gray)) {
         unsigned char* data = nullptr;
         size_t len = 0;
-        if (!safe_buffer_storage(ctx, cb->buffer, &data, len, err, sizeof(err))) {
-            set_failure(dev, err[0] != '\0' ? err : "cannot read compressed image buffer");
+        const SafeCall storage_call = safe_buffer_storage(ctx, cb->buffer, &data, len, err, sizeof(err));
+        if (!storage_call) {
+            record_safe_failure(dev, storage_call, err, "cannot read compressed image buffer");
             return;
         }
         if (data != nullptr && len > 16) {
@@ -1356,7 +1257,9 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
         int w = 0;
         int h = 0;
         fz_pixmap* pix_raw = nullptr;
-        if (!safe_get_pixmap_from_image(ctx, img, &w, &h, &pix_raw, err, sizeof(err))) {
+        const SafeCall pix_call = safe_get_pixmap_from_image(ctx, img, &w, &h, &pix_raw, err, sizeof(err));
+        if (!pix_call) {
+            note_safe_oom(dev, pix_call, "out of memory decoding image");
             pix_raw = nullptr;
         }
         FzOwner<fz_pixmap, fz_drop_pixmap> pix_guard(ctx, pix_raw);
@@ -1374,7 +1277,9 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
 
             if (!soft_masks.empty()) {
                 fz_pixmap* rgb_raw = nullptr;
-                if (!safe_convert_pixmap(ctx, pix, dev->rgb, 0, &rgb_raw, err, sizeof(err)) || rgb_raw == nullptr) {
+                const SafeCall rgb_convert = safe_convert_pixmap(ctx, pix, dev->rgb, 0, &rgb_raw, err, sizeof(err));
+                note_safe_oom(dev, rgb_convert, "out of memory converting image for soft mask");
+                if (!rgb_convert || rgb_raw == nullptr) {
                     ok = false;
                 }
                 else {
@@ -1388,8 +1293,11 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
                         ok = false;
                     }
                     fz_pixmap* alpha_raw = nullptr;
-                    if (ok && (!safe_new_pixmap(ctx, dev->rgb, rw, rh, 1, &alpha_raw, err, sizeof(err)) ||
-                               alpha_raw == nullptr)) {
+                    const SafeCall alpha_alloc =
+                        ok ? safe_new_pixmap(ctx, dev->rgb, rw, rh, 1, &alpha_raw, err, sizeof(err))
+                           : SafeCall{true, false};
+                    note_safe_oom(dev, alpha_alloc, "out of memory allocating soft mask alpha pixmap");
+                    if (ok && (!alpha_alloc || alpha_raw == nullptr)) {
                         ok = false;
                     }
                     if (ok) {
@@ -1404,9 +1312,13 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
                         fz_pixmap* alpha_pix = alpha_guard.get();
                         unsigned char* rp = nullptr;
                         unsigned char* ap = nullptr;
-                        if (!safe_pixmap_samples(ctx, rgb, &rp, err, sizeof(err)) ||
-                            !safe_pixmap_samples(ctx, alpha_pix, &ap, err, sizeof(err)) ||
-                            rp == nullptr || ap == nullptr) {
+                        const SafeCall rp_call = safe_pixmap_samples(ctx, rgb, &rp, err, sizeof(err));
+                        const SafeCall ap_call =
+                            rp_call ? safe_pixmap_samples(ctx, alpha_pix, &ap, err, sizeof(err))
+                                    : SafeCall{true, false};
+                        note_safe_oom(dev, rp_call, "out of memory accessing soft mask pixmap samples");
+                        note_safe_oom(dev, ap_call, "out of memory accessing soft mask alpha samples");
+                        if (!rp_call || !ap_call || rp == nullptr || ap == nullptr) {
                             ok = false;
                         }
                         else {
@@ -1418,10 +1330,19 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
                                 for (int x = 0; x < rw; ++x) {
                                     const unsigned char* sp = rrow + static_cast<size_t>(x) * static_cast<size_t>(rn);
                                     uint32_t opacity = 255;
+                                    // 图片像素中心 -> 页面毫米 -> 各蒙版逆变换，正确支持蒙版与图片 CTM 不同
+                                    // 以及旋转/非等比/裁剪区域外的透明处理。
+                                    const double u = (static_cast<double>(x) + 0.5) / static_cast<double>(rw);
+                                    const double v = (static_cast<double>(y) + 0.5) / static_cast<double>(rh);
+                                    double px = 0.0;
+                                    double py = 0.0;
+                                    affine_apply(item.matrix, u, v, px, py);
                                     for (const auto& mask : soft_masks) {
-                                        // 生产坐标换算与边界校验函数：64 位乘法防溢出，越界/缓冲不匹配返回 false。
                                         uint8_t mv = 0;
-                                        if (!mask_sample_at(x, y, rw, rh, mask->w, mask->h, mask->alpha, mv)) {
+                                        const double* scissor =
+                                            mask->has_scissor ? mask->scissor : nullptr;
+                                        if (!mask_sample_transformed(px, py, mask->matrix, scissor,
+                                                                     mask->w, mask->h, mask->alpha, mv)) {
                                             ok = false;
                                             break;
                                         }
@@ -1446,8 +1367,10 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
                     }
                     if (ok) {
                         fz_buffer* png_raw = nullptr;
-                        if (!safe_pixmap_as_png(ctx, alpha_guard.get(), &png_raw, err, sizeof(err)) ||
-                            png_raw == nullptr) {
+                        const SafeCall png_call =
+                            safe_pixmap_as_png(ctx, alpha_guard.get(), &png_raw, err, sizeof(err));
+                        note_safe_oom(dev, png_call, "out of memory encoding soft mask PNG");
+                        if (!png_call || png_raw == nullptr) {
                             ok = false;
                         }
                         else {
@@ -1464,8 +1387,10 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
                 fz_pixmap* encode_pix = pix;
                 if (pix->colorspace != dev->rgb && pix->colorspace != dev->gray) {
                     fz_pixmap* rgb_raw = nullptr;
-                    if (!safe_convert_pixmap(ctx, pix, dev->rgb, pix->alpha ? 1 : 0, &rgb_raw, err, sizeof(err)) ||
-                        rgb_raw == nullptr) {
+                    const SafeCall rgb_convert =
+                        safe_convert_pixmap(ctx, pix, dev->rgb, pix->alpha ? 1 : 0, &rgb_raw, err, sizeof(err));
+                    note_safe_oom(dev, rgb_convert, "out of memory converting image color space");
+                    if (!rgb_convert || rgb_raw == nullptr) {
                         ok = false;
                     }
                     else {
@@ -1494,9 +1419,12 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
                         ok = false;
                     }
                     fz_pixmap* scaled_raw = nullptr;
-                    if (ok && (!safe_new_pixmap(ctx, encode_pix->colorspace, pw * factor, ph * factor,
-                                                encode_pix->alpha, &scaled_raw, err, sizeof(err)) ||
-                               scaled_raw == nullptr)) {
+                    const SafeCall scaled_call =
+                        ok ? safe_new_pixmap(ctx, encode_pix->colorspace, pw * factor, ph * factor,
+                                             encode_pix->alpha, &scaled_raw, err, sizeof(err))
+                           : SafeCall{true, false};
+                    note_safe_oom(dev, scaled_call, "out of memory scaling small image");
+                    if (ok && (!scaled_call || scaled_raw == nullptr)) {
                         ok = false;
                     }
                     if (ok) {
@@ -1508,9 +1436,15 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
                         }
                         unsigned char* ps = nullptr;
                         unsigned char* ds = nullptr;
-                        if (ok && (!safe_pixmap_samples(ctx, encode_pix, &ps, err, sizeof(err)) ||
-                                   !safe_pixmap_samples(ctx, scaled, &ds, err, sizeof(err)) || ps == nullptr ||
-                                   ds == nullptr)) {
+                        const SafeCall ps_call =
+                            ok ? safe_pixmap_samples(ctx, encode_pix, &ps, err, sizeof(err))
+                               : SafeCall{true, false};
+                        const SafeCall ds_call =
+                            ok && ps_call ? safe_pixmap_samples(ctx, scaled, &ds, err, sizeof(err))
+                                          : SafeCall{true, false};
+                        note_safe_oom(dev, ps_call, "out of memory accessing scaled image samples");
+                        note_safe_oom(dev, ds_call, "out of memory accessing scaled output samples");
+                        if (ok && (!ps_call || !ds_call || ps == nullptr || ds == nullptr)) {
                             ok = false;
                         }
                         if (ok) {
@@ -1539,7 +1473,9 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
                 }
                 if (ok) {
                     fz_buffer* png_raw = nullptr;
-                    if (!safe_pixmap_as_png(ctx, encode_pix, &png_raw, err, sizeof(err)) || png_raw == nullptr) {
+                    const SafeCall png_call = safe_pixmap_as_png(ctx, encode_pix, &png_raw, err, sizeof(err));
+                    note_safe_oom(dev, png_call, "out of memory encoding image PNG");
+                    if (!png_call || png_raw == nullptr) {
                         ok = false;
                     }
                     else {
@@ -1553,8 +1489,10 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
             if (ok && png_guard.get() != nullptr) {
                 unsigned char* data = nullptr;
                 size_t len = 0;
-                if (safe_buffer_storage(ctx, png_guard.get(), &data, len, err, sizeof(err)) && data != nullptr &&
-                    len > 16) {
+                const SafeCall storage_call =
+                    safe_buffer_storage(ctx, png_guard.get(), &data, len, err, sizeof(err));
+                note_safe_oom(dev, storage_call, "out of memory reading encoded image buffer");
+                if (storage_call && data != nullptr && len > 16) {
                     item.width = out_w > 0 ? out_w : img->w;
                     item.height = out_h > 0 ? out_h : img->h;
                     item.format = "png";
@@ -1612,8 +1550,9 @@ void cb_clip_path(fz_context* ctx, fz_device* dev_, const fz_path* path, int eve
             return;
         }
         fz_rect r{};
-        if (!safe_bound_path(ctx, path, nullptr, ctm, r, err, sizeof(err))) {
-            set_failure(dev, err[0] != '\0' ? err : "failed to bound clip path");
+        const SafeCall bound_call = safe_bound_path(ctx, path, nullptr, ctm, r, err, sizeof(err));
+        if (!bound_call) {
+            record_safe_failure(dev, bound_call, err, "failed to bound clip path");
             push_unsupported_clip(dev, reason::kComplexClip, false, false, false);
             return;
         }
@@ -1679,8 +1618,11 @@ void clip_text_to_path(fz_context* ctx, CaptureDevice* dev, const fz_text* text,
             const fz_matrix gm = fz_concat(tm, ctm);
             fz_path* glyph_path = nullptr;
             char outline_err[192] = {};
-            if (!safe_outline_glyph(ctx, span->font, gi.gid, gm, &glyph_path, outline_err, sizeof(outline_err))) {
+            const SafeCall outline_call =
+                safe_outline_glyph(ctx, span->font, gi.gid, gm, &glyph_path, outline_err, sizeof(outline_err));
+            if (!outline_call) {
                 // MuPDF 取轮廓异常：中止并显式回退整段文字裁剪，不能静默留下错误裁剪区。
+                record_safe_failure(dev, outline_call, outline_err, "cannot outline glyph for clip");
                 outline_error = true;
                 break;
             }
@@ -1688,7 +1630,9 @@ void clip_text_to_path(fz_context* ctx, CaptureDevice* dev, const fz_text* text,
             if (glyph_path == nullptr) continue;
             FzOwner<const fz_path, fz_drop_path> glyph_guard(ctx, glyph_path);
             fz_rect r{};
-            if (!safe_bound_path(ctx, glyph_path, nullptr, fz_identity, r)) {
+            const SafeCall bound_call = safe_bound_path(ctx, glyph_path, nullptr, fz_identity, r);
+            if (!bound_call) {
+                record_safe_failure(dev, bound_call, nullptr, "cannot bound glyph outline for clip");
                 outline_error = true;
                 break;
             }
@@ -1761,6 +1705,11 @@ void cb_fill_shade(fz_context* ctx, fz_device* dev_, fz_shade* shade, fz_matrix 
     run_device_callback(dev, "fill_shade", [&]() {
         if (dev->page->budget_exceeded) return;
         dev->page->counts.shadings++;
+        if (has_active_soft_mask(dev)) {
+            // 图片/模板蒙版裁剪下的渐变填充无法用 OFD Clips 表达透明度（渐变蒙版），显式整页回退。
+            dev->page->add_fallback(reason::kImageClip);
+            return;
+        }
         if (shade == nullptr || (shade->type != FZ_LINEAR && shade->type != FZ_RADIAL)) {
             dev->page->add_fallback(reason::kMeshShading);
             return;
@@ -1773,8 +1722,9 @@ void cb_fill_shade(fz_context* ctx, fz_device* dev_, fz_shade* shade, fz_matrix 
         fz_colorspace* cs = shade->colorspace != nullptr ? shade->colorspace : dev->rgb;
         char err[192] = {};
         int ncomp = 0;
-        if (!safe_colorspace_n(ctx, cs, ncomp, err, sizeof(err))) {
-            set_failure(dev, err[0] != '\0' ? err : "cannot inspect shading color space");
+        const SafeCall cs_call = safe_colorspace_n(ctx, cs, ncomp, err, sizeof(err));
+        if (!cs_call) {
+            record_safe_failure(dev, cs_call, err, "cannot inspect shading color space");
             return;
         }
         if (ncomp <= 0 || ncomp > FZ_MAX_COLORS || shade->function_stride < ncomp + 1) {
@@ -1788,6 +1738,36 @@ void cb_fill_shade(fz_context* ctx, fz_device* dev_, fz_shade* shade, fz_matrix 
         if (!(scale > 0.0) || !std::isfinite(scale)) {
             dev->page->add_fallback(reason::kShading);
             return;
+        }
+        if (!grad.radial) {
+            // 轴向渐变的等色线在 PDF 中垂直于渐变轴；经过 CTM 后，OFD AxialShd 的等色线仍垂直于
+            // 变换后的端点连线。只有页面法向量 (A^{-T} v) 与变换后轴 (A v) 平行（例如相似变换，
+            // 或非等比缩放但轴沿奇异方向）时两者几何等价；一般斜切/非等比斜轴必须显式回退 SHADING。
+            const double vx = static_cast<double>(shade->u.l_or_r.coords[1][0]) -
+                              static_cast<double>(shade->u.l_or_r.coords[0][0]);
+            const double vy = static_cast<double>(shade->u.l_or_r.coords[1][1]) -
+                              static_cast<double>(shade->u.l_or_r.coords[0][1]);
+            const double vlen = std::hypot(vx, vy);
+            const double a = static_cast<double>(ctm.a);
+            const double b = static_cast<double>(ctm.b);
+            const double c = static_cast<double>(ctm.c);
+            const double d = static_cast<double>(ctm.d);
+            const double wx = a * vx + c * vy;
+            const double wy = b * vx + d * vy;
+            const double nx = d * vx - b * vy;
+            const double ny = -c * vx + a * vy;
+            const double wlen = std::hypot(wx, wy);
+            const double nlen = std::hypot(nx, ny);
+            if (!(vlen > 1e-12) || !(wlen > 1e-15) || !(nlen > 1e-15) ||
+                !std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(nx) || !std::isfinite(ny)) {
+                dev->page->add_fallback(reason::kShading);
+                return;
+            }
+            const double cross = std::fabs(wx * ny - wy * nx);
+            if (cross > 1e-6 * wlen * nlen) {
+                dev->page->add_fallback(reason::kShading);
+                return;
+            }
         }
         double radial_major_scale = scale;
         if (grad.radial) {
@@ -1870,8 +1850,9 @@ void cb_fill_shade(fz_context* ctx, fz_device* dev_, fz_shade* shade, fz_matrix 
                 shade->function + static_cast<size_t>(sample) * static_cast<size_t>(shade->function_stride);
             float rgb[3] = {0, 0, 0};
             char cerr[192] = {};
-            if (!safe_convert_color(ctx, cs, src, rgb_cs, rgb, cerr, sizeof(cerr))) {
-                set_failure(dev, cerr[0] != '\0' ? cerr : "shading color conversion failed");
+            const SafeCall color_call = safe_convert_color(ctx, cs, src, rgb_cs, rgb, cerr, sizeof(cerr));
+            if (!color_call) {
+                record_safe_failure(dev, color_call, cerr, "shading color conversion failed");
                 return;
             }
             const auto to_byte = [](float v) -> uint8_t {
@@ -1904,6 +1885,11 @@ void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
     run_device_callback(dev, "fill_image_mask", [&]() {
         PageIR& page = *dev->page;
         page.counts.image_masks++;
+        if (has_active_soft_mask(dev)) {
+            // 模板图自身作为颜色蒙版叠加在软图片蒙版之上，无法烘焙为单一 PNG，显式回退。
+            page.add_fallback(reason::kImageClip);
+            return;
+        }
         if (img == nullptr) {
             page.add_fallback(reason::kSoftMask);
             return;
@@ -1916,7 +1902,9 @@ void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
 
         char err[256] = {};
         fz_pixmap* mask_raw = nullptr;
-        if (!safe_get_pixmap_from_image(ctx, img, nullptr, nullptr, &mask_raw, err, sizeof(err))) {
+        const SafeCall mask_call = safe_get_pixmap_from_image(ctx, img, nullptr, nullptr, &mask_raw, err, sizeof(err));
+        if (!mask_call) {
+            note_safe_oom(dev, mask_call, "out of memory decoding stencil mask");
             mask_raw = nullptr;
         }
         FzOwner<fz_pixmap, fz_drop_pixmap> mask_guard(ctx, mask_raw);
@@ -1955,7 +1943,9 @@ void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
         }
 
         fz_pixmap* out_raw = nullptr;
-        if (!safe_new_pixmap(ctx, dev->rgb, out_w, out_h, 1, &out_raw, err, sizeof(err)) || out_raw == nullptr) {
+        const SafeCall out_call = safe_new_pixmap(ctx, dev->rgb, out_w, out_h, 1, &out_raw, err, sizeof(err));
+        note_safe_oom(dev, out_call, "out of memory allocating stencil image pixmap");
+        if (!out_call || out_raw == nullptr) {
             page.add_fallback(reason::kSoftMask);
             return;
         }
@@ -1967,8 +1957,11 @@ void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
         }
         unsigned char* src = nullptr;
         unsigned char* dst = nullptr;
-        if (!safe_pixmap_samples(ctx, mask, &src, err, sizeof(err)) ||
-            !safe_pixmap_samples(ctx, out, &dst, err, sizeof(err)) || src == nullptr || dst == nullptr) {
+        const SafeCall src_call = safe_pixmap_samples(ctx, mask, &src, err, sizeof(err));
+        const SafeCall dst_call = safe_pixmap_samples(ctx, out, &dst, err, sizeof(err));
+        note_safe_oom(dev, src_call, "out of memory accessing stencil mask samples");
+        note_safe_oom(dev, dst_call, "out of memory accessing stencil output samples");
+        if (!src_call || !dst_call || src == nullptr || dst == nullptr) {
             page.add_fallback(reason::kSoftMask);
             return;
         }
@@ -2001,7 +1994,9 @@ void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
             }
         }
         fz_buffer* png_raw = nullptr;
-        if (!safe_pixmap_as_png(ctx, out, &png_raw, err, sizeof(err))) {
+        const SafeCall png_call = safe_pixmap_as_png(ctx, out, &png_raw, err, sizeof(err));
+        if (!png_call) {
+            note_safe_oom(dev, png_call, "out of memory encoding stencil PNG");
             png_raw = nullptr;
         }
         FzOwner<fz_buffer, fz_drop_buffer> png_guard(ctx, png_raw);
@@ -2012,8 +2007,10 @@ void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
         if (png_guard.get() != nullptr) {
             unsigned char* data = nullptr;
             size_t len = 0;
-            if (safe_buffer_storage(ctx, png_guard.get(), &data, len, err, sizeof(err)) && data != nullptr &&
-                len > 16) {
+            const SafeCall storage_call =
+                safe_buffer_storage(ctx, png_guard.get(), &data, len, err, sizeof(err));
+            note_safe_oom(dev, storage_call, "out of memory reading stencil PNG buffer");
+            if (storage_call && data != nullptr && len > 16) {
                 const fz_point p00 = page_point(0, 0, ctm);
                 const fz_point p10 = page_point(1, 0, ctm);
                 const fz_point p01 = page_point(0, 1, ctm);
@@ -2058,7 +2055,7 @@ void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
     });
 }
 
-void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matrix, fz_rect)
+void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matrix ctm, fz_rect scissor)
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     run_device_callback(dev, "clip_image_mask", [&]() {
@@ -2069,9 +2066,27 @@ void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
             push_unsupported_clip(dev, reason::kImageClip, false, false, true);
             return;
         }
+        // 记录蒙版自身 CTM（单位正方形 -> 页面毫米）与 scissor；后续图片按页面坐标逆映射采样，
+        // 不再假设蒙版与目标图像共享同一像素网格/CTM。
+        const fz_point m00 = page_point(0.0f, 0.0f, ctm);
+        const fz_point m10 = page_point(1.0f, 0.0f, ctm);
+        const fz_point m01 = page_point(0.0f, 1.0f, ctm);
+        const double mx00 = mm_x(dev, m00.x);
+        const double my00 = mm_y(dev, m00.y);
+        const double mask_matrix[6] = {
+            mm_x(dev, m10.x) - mx00, mm_y(dev, m10.y) - my00,
+            mm_x(dev, m01.x) - mx00, mm_y(dev, m01.y) - my00,
+            mx00, my00};
+        double mask_inv[6] = {};
+        if (!affine_invert(mask_matrix, mask_inv)) {
+            push_unsupported_clip(dev, reason::kImageClip, false, false, true);
+            return;
+        }
         char err[256] = {};
         fz_pixmap* pix_raw = nullptr;
-        if (!safe_get_pixmap_from_image(ctx, img, nullptr, nullptr, &pix_raw, err, sizeof(err))) {
+        const SafeCall pix_call = safe_get_pixmap_from_image(ctx, img, nullptr, nullptr, &pix_raw, err, sizeof(err));
+        if (!pix_call) {
+            note_safe_oom(dev, pix_call, "out of memory decoding image mask");
             pix_raw = nullptr;
         }
         FzOwner<fz_pixmap, fz_drop_pixmap> pix_guard(ctx, pix_raw);
@@ -2090,7 +2105,9 @@ void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
             return;
         }
         unsigned char* samples = nullptr;
-        if (!safe_pixmap_samples(ctx, pix, &samples, err, sizeof(err)) || samples == nullptr) {
+        const SafeCall samples_call = safe_pixmap_samples(ctx, pix, &samples, err, sizeof(err));
+        note_safe_oom(dev, samples_call, "out of memory accessing image mask samples");
+        if (!samples_call || samples == nullptr) {
             push_unsupported_clip(dev, reason::kImageClip, false, false, true);
             return;
         }
@@ -2098,6 +2115,19 @@ void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
         auto mask = std::make_shared<SoftMask>();
         mask->w = pix->w;
         mask->h = pix->h;
+        for (int i = 0; i < 6; ++i) mask->matrix[i] = mask_matrix[i];
+        if (!fz_is_infinite_rect(scissor) && std::isfinite(scissor.x0) && std::isfinite(scissor.y0) &&
+            std::isfinite(scissor.x1) && std::isfinite(scissor.y1)) {
+            const double sx0 = mm_x(dev, scissor.x0);
+            const double sx1 = mm_x(dev, scissor.x1);
+            const double sy0 = mm_y(dev, scissor.y0);
+            const double sy1 = mm_y(dev, scissor.y1);
+            mask->scissor[0] = std::min(sx0, sx1);
+            mask->scissor[1] = std::min(sy0, sy1);
+            mask->scissor[2] = std::max(sx0, sx1);
+            mask->scissor[3] = std::max(sy0, sy1);
+            mask->has_scissor = true;
+        }
         mask->alpha.resize(static_cast<size_t>(pix->w) * static_cast<size_t>(pix->h));
         for (int y = 0; y < pix->h; ++y) {
             const unsigned char* row = samples + static_cast<size_t>(y) * static_cast<size_t>(pix->stride);
@@ -2386,7 +2416,7 @@ bool read_font_program(fz_context* ctx, pdf_obj* stream, std::vector<uint8_t>& b
     issue.clear();
     char err[192] = {};
     fz_buffer* buf_raw = nullptr;
-    if (!safe_pdf_load_stream(ctx, stream, &buf_raw, err, sizeof(err)) || buf_raw == nullptr) {
+    if (failed_or_oom(safe_pdf_load_stream(ctx, stream, &buf_raw, err, sizeof(err))) || buf_raw == nullptr) {
         issue = "cannot load font stream";
         return false;
     }
@@ -2395,7 +2425,7 @@ bool read_font_program(fz_context* ctx, pdf_obj* stream, std::vector<uint8_t>& b
     ::ofdium::testing::fault_point("capture.font");
     unsigned char* data = nullptr;
     size_t len = 0;
-    if (!safe_buffer_storage(ctx, buf_raw, &data, len, err, sizeof(err))) {
+    if (failed_or_oom(safe_buffer_storage(ctx, buf_raw, &data, len, err, sizeof(err)))) {
         issue = "cannot read font stream";
         return false;
     }
@@ -2431,7 +2461,7 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
 
     pdf_document* pdf_doc = nullptr;
     char err[192] = {};
-    if (!safe_pdf_specifics(ctx, page->doc, &pdf_doc, err, sizeof(err)) || pdf_doc == nullptr) {
+    if (failed_or_oom(safe_pdf_specifics(ctx, page->doc, &pdf_doc, err, sizeof(err))) || pdf_doc == nullptr) {
         return out;
     }
 
@@ -2446,109 +2476,109 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
     // 字体资源遍历全部改为逐调用安全包装：任何 fz_try 都不跨 C++ 对象。
     // 与既有语义一致：资源解析失败只中止增强扫描，已收集条目仍参与别名注册。
     pdf_obj* res = nullptr;
-    if (!safe_pdf_page_resources(ctx, page, &res, err, sizeof(err))) {
+    if (failed_or_oom(safe_pdf_page_resources(ctx, page, &res, err, sizeof(err)))) {
         return out;
     }
     pdf_obj* fonts = nullptr;
-    if (res != nullptr && !safe_pdf_dict_gets(ctx, res, "Font", &fonts, err, sizeof(err))) {
+    if (res != nullptr && failed_or_oom(safe_pdf_dict_gets(ctx, res, "Font", &fonts, err, sizeof(err)))) {
         return out;
     }
     int n = 0;
     bool traversal_ok = true;
     if (fonts != nullptr) {
         bool fonts_is_dict = false;
-        if (!safe_pdf_is_dict(ctx, fonts, fonts_is_dict, err, sizeof(err))) {
+        if (failed_or_oom(safe_pdf_is_dict(ctx, fonts, fonts_is_dict, err, sizeof(err)))) {
             traversal_ok = false;
         }
-        else if (fonts_is_dict && !safe_pdf_dict_len(ctx, fonts, n, err, sizeof(err))) {
+        else if (fonts_is_dict && failed_or_oom(safe_pdf_dict_len(ctx, fonts, n, err, sizeof(err)))) {
             traversal_ok = false;
         }
     }
 
     for (int i = 0; traversal_ok && i < n; ++i) {
         pdf_obj* raw_font = nullptr;
-        if (!safe_pdf_dict_get_val(ctx, fonts, i, &raw_font, err, sizeof(err))) {
+        if (failed_or_oom(safe_pdf_dict_get_val(ctx, fonts, i, &raw_font, err, sizeof(err)))) {
             traversal_ok = false;
             break;
         }
         pdf_obj* font = nullptr;
-        if (!safe_pdf_resolve_indirect(ctx, raw_font, &font, err, sizeof(err))) {
+        if (failed_or_oom(safe_pdf_resolve_indirect(ctx, raw_font, &font, err, sizeof(err)))) {
             traversal_ok = false;
             break;
         }
         bool font_is_dict = false;
-        if (!safe_pdf_is_dict(ctx, font, font_is_dict, err, sizeof(err))) {
+        if (failed_or_oom(safe_pdf_is_dict(ctx, font, font_is_dict, err, sizeof(err)))) {
             traversal_ok = false;
             break;
         }
         if (!font_is_dict) continue;
         pdf_obj* base_obj = nullptr;
-        if (!safe_pdf_dict_gets(ctx, font, "BaseFont", &base_obj, err, sizeof(err))) {
+        if (failed_or_oom(safe_pdf_dict_gets(ctx, font, "BaseFont", &base_obj, err, sizeof(err)))) {
             traversal_ok = false;
             break;
         }
         const char* base = nullptr;
-        if (base_obj != nullptr && !safe_pdf_to_name(ctx, base_obj, &base, err, sizeof(err))) {
+        if (base_obj != nullptr && failed_or_oom(safe_pdf_to_name(ctx, base_obj, &base, err, sizeof(err)))) {
             traversal_ok = false;
             break;
         }
         if (base == nullptr || *base == '\0') continue;
         pdf_obj* desc = nullptr;
-        if (!safe_pdf_dict_gets(ctx, font, "FontDescriptor", &desc, err, sizeof(err))) {
+        if (failed_or_oom(safe_pdf_dict_gets(ctx, font, "FontDescriptor", &desc, err, sizeof(err)))) {
             traversal_ok = false;
             break;
         }
         std::string cid_base;
         if (desc == nullptr) {
             pdf_obj* subtype_obj = nullptr;
-            if (!safe_pdf_dict_gets(ctx, font, "Subtype", &subtype_obj, err, sizeof(err))) {
+            if (failed_or_oom(safe_pdf_dict_gets(ctx, font, "Subtype", &subtype_obj, err, sizeof(err)))) {
                 traversal_ok = false;
                 break;
             }
             const char* subtype = nullptr;
-            if (subtype_obj != nullptr && !safe_pdf_to_name(ctx, subtype_obj, &subtype, err, sizeof(err))) {
+            if (subtype_obj != nullptr && failed_or_oom(safe_pdf_to_name(ctx, subtype_obj, &subtype, err, sizeof(err)))) {
                 traversal_ok = false;
                 break;
             }
             if (subtype != nullptr && std::strcmp(subtype, "Type0") == 0) {
                 pdf_obj* df = nullptr;
-                if (!safe_pdf_dict_gets(ctx, font, "DescendantFonts", &df, err, sizeof(err))) {
+                if (failed_or_oom(safe_pdf_dict_gets(ctx, font, "DescendantFonts", &df, err, sizeof(err)))) {
                     traversal_ok = false;
                     break;
                 }
                 bool df_is_array = false;
-                if (df != nullptr && !safe_pdf_is_array(ctx, df, df_is_array, err, sizeof(err))) {
+                if (df != nullptr && failed_or_oom(safe_pdf_is_array(ctx, df, df_is_array, err, sizeof(err)))) {
                     traversal_ok = false;
                     break;
                 }
                 if (df_is_array) {
                     int df_len = 0;
-                    if (!safe_pdf_array_len(ctx, df, df_len, err, sizeof(err))) {
+                    if (failed_or_oom(safe_pdf_array_len(ctx, df, df_len, err, sizeof(err)))) {
                         traversal_ok = false;
                         break;
                     }
                     if (df_len > 0) {
                         pdf_obj* d0_raw = nullptr;
-                        if (!safe_pdf_array_get(ctx, df, 0, &d0_raw, err, sizeof(err))) {
+                        if (failed_or_oom(safe_pdf_array_get(ctx, df, 0, &d0_raw, err, sizeof(err)))) {
                             traversal_ok = false;
                             break;
                         }
                         pdf_obj* d0 = nullptr;
-                        if (!safe_pdf_resolve_indirect(ctx, d0_raw, &d0, err, sizeof(err))) {
+                        if (failed_or_oom(safe_pdf_resolve_indirect(ctx, d0_raw, &d0, err, sizeof(err)))) {
                             traversal_ok = false;
                             break;
                         }
-                        if (!safe_pdf_dict_gets(ctx, d0, "FontDescriptor", &desc, err, sizeof(err))) {
+                        if (failed_or_oom(safe_pdf_dict_gets(ctx, d0, "FontDescriptor", &desc, err, sizeof(err)))) {
                             traversal_ok = false;
                             break;
                         }
                         pdf_obj* cid_obj = nullptr;
-                        if (!safe_pdf_dict_gets(ctx, d0, "BaseFont", &cid_obj, err, sizeof(err))) {
+                        if (failed_or_oom(safe_pdf_dict_gets(ctx, d0, "BaseFont", &cid_obj, err, sizeof(err)))) {
                             traversal_ok = false;
                             break;
                         }
                         const char* cid_name = nullptr;
-                        if (cid_obj != nullptr && !safe_pdf_to_name(ctx, cid_obj, &cid_name, err, sizeof(err))) {
+                        if (cid_obj != nullptr && failed_or_oom(safe_pdf_to_name(ctx, cid_obj, &cid_name, err, sizeof(err)))) {
                             traversal_ok = false;
                             break;
                         }
@@ -2560,7 +2590,7 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
         CapturedFontInfo info;
         if (desc != nullptr) {
             pdf_obj* desc_resolved = nullptr;
-            if (!safe_pdf_resolve_indirect(ctx, desc, &desc_resolved, err, sizeof(err))) {
+            if (failed_or_oom(safe_pdf_resolve_indirect(ctx, desc, &desc_resolved, err, sizeof(err)))) {
                 traversal_ok = false;
                 break;
             }
@@ -2568,13 +2598,13 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
             pdf_obj* stream = nullptr;
             for (const char* key : {"FontFile2", "FontFile3", "FontFile"}) {
                 pdf_obj* cand = nullptr;
-                if (!safe_pdf_dict_gets(ctx, desc, key, &cand, err, sizeof(err))) {
+                if (failed_or_oom(safe_pdf_dict_gets(ctx, desc, key, &cand, err, sizeof(err)))) {
                     traversal_ok = false;
                     break;
                 }
                 if (cand != nullptr) {
                     bool cand_is_stream = false;
-                    if (!safe_pdf_is_stream(ctx, cand, cand_is_stream, err, sizeof(err))) {
+                    if (failed_or_oom(safe_pdf_is_stream(ctx, cand, cand_is_stream, err, sizeof(err)))) {
                         traversal_ok = false;
                         break;
                     }
@@ -2588,7 +2618,7 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
             if (stream != nullptr) {
                 info.has_program = true;
                 int program_num = 0;
-                if (!safe_pdf_to_num(ctx, stream, program_num, err, sizeof(err))) {
+                if (failed_or_oom(safe_pdf_to_num(ctx, stream, program_num, err, sizeof(err)))) {
                     traversal_ok = false;
                     break;
                 }
@@ -2677,12 +2707,14 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
     return out;
 }
 
-bool new_capture_device(fz_context* ctx, CaptureDevice** out, char* err, size_t cap) noexcept
+SafeCall new_capture_device(fz_context* ctx, CaptureDevice** out, char* err, size_t cap) noexcept
 {
     CaptureDevice* d = nullptr;
     bool failed = false;
+    bool oom = false;
     fz_var(d);
     fz_var(failed);
+    fz_var(oom);
     fz_try(ctx) {
         d = fz_new_derived_device(ctx, CaptureDevice);
     }
@@ -2690,13 +2722,81 @@ bool new_capture_device(fz_context* ctx, CaptureDevice** out, char* err, size_t 
         failed = true;
         d = nullptr;
         copy_error_text(err, cap, fz_caught_message(ctx));
+        oom = caught_is_oom(ctx);
+        fz_ignore_error(ctx);
     }
-    if (failed || d == nullptr) return false;
+    if (failed || d == nullptr) return SafeCall{false, failed && oom};
     *out = d;
-    return true;
+    return SafeCall{true, false};
 }
 
 }  // namespace
+
+void capture_links_impl(fz_context* ctx, fz_page* page, model::PageIR& out)
+{
+    out.links.clear();
+    if (ctx == nullptr || page == nullptr || page->doc == nullptr) return;
+    const double origin_x = out.box_pt[0];
+    const double origin_y = out.box_pt[1];
+    char link_err[256] = {};
+    fz_link* links_raw = nullptr;
+    const SafeCall load_call = safe_load_links(ctx, page, &links_raw, link_err, sizeof(link_err));
+    if (!load_call) {
+        // 非 OOM（MuPDF 链接加载异常）：与基线一致跳过坏链接并记录诊断，不使整页转换失败；
+        // 真实 OOM 必须向上传播，禁止被降级为普通告警。
+        if (load_call.oom) throw std::bad_alloc{};
+        out.add_warning(reason::kMupdfWarning,
+                        std::string("cannot load page links: ") +
+                            (link_err[0] != '\0' ? link_err : "unknown error"));
+        links_raw = nullptr;
+    }
+    FzOwner<fz_link, fz_drop_link> links_guard(ctx, links_raw);
+    // 链接列表已获取并受守卫保护后再注入链接故障点；bad_alloc 经 RAII 释放链接后向上传播。
+    ::ofdium::testing::fault_point("capture.links");
+    for (fz_link* l = links_guard.get(); l != nullptr; l = l->next) {
+        if (l->uri == nullptr || l->uri[0] == '\0') continue;
+        double x0 = (static_cast<double>(l->rect.x0) - origin_x) * kMmPerPt;
+        double x1 = (static_cast<double>(l->rect.x1) - origin_x) * kMmPerPt;
+        double y0 = (static_cast<double>(l->rect.y0) - origin_y) * kMmPerPt;
+        double y1 = (static_cast<double>(l->rect.y1) - origin_y) * kMmPerPt;
+        if (x1 < x0) std::swap(x0, x1);
+        if (y1 < y0) std::swap(y0, y1);
+        x0 = std::clamp(x0, 0.0, out.width_mm);
+        x1 = std::clamp(x1, 0.0, out.width_mm);
+        y0 = std::clamp(y0, 0.0, out.height_mm);
+        y1 = std::clamp(y1, 0.0, out.height_mm);
+        if (!(x1 > x0) || !(y1 > y0)) continue;
+        LinkAnnot annot;
+        annot.rect[0] = x0;
+        annot.rect[1] = y0;
+        annot.rect[2] = x1;
+        annot.rect[3] = y1;
+        if (l->uri[0] == '#') {
+            fz_location loc{-1, -1};
+            char resolve_err[256] = {};
+            const SafeCall resolve_call = safe_resolve_link(ctx, page->doc, l->uri, loc, resolve_err,
+                                                            sizeof(resolve_err));
+            if (!resolve_call) {
+                if (resolve_call.oom) throw std::bad_alloc{};
+                // 非 OOM：与基线一致跳过无法解析的内部跳转并记录诊断，继续转换其余链接。
+                out.add_warning(reason::kMupdfWarning,
+                                std::string("cannot resolve internal link: ") +
+                                    (resolve_err[0] != '\0' ? resolve_err : "unknown error"));
+                loc.page = -1;
+            }
+            if (loc.page >= 0) {
+                annot.has_goto = true;
+                annot.target_page = loc.page;
+            }
+        }
+        else {
+            annot.has_uri = true;
+            annot.uri = l->uri;
+        }
+        if (annot.has_goto || annot.has_uri) out.links.push_back(std::move(annot));
+    }
+    links_guard.reset();
+}
 
 CaptureCache* create_capture_cache()
 {
@@ -2765,7 +2865,7 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
 
         char errbuf[256] = {};
         fz_rect bound{};
-        if (!safe_bound_page(ctx, page, bound, errbuf, sizeof(errbuf))) {
+        if (failed_or_oom(safe_bound_page(ctx, page, bound, errbuf, sizeof(errbuf)))) {
             set_capture_error(error, errbuf[0] != '\0' ? errbuf : "cannot bound page");
             return false;
         }
@@ -2778,11 +2878,11 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
 
         fz_colorspace* rgb = nullptr;
         fz_colorspace* gray = nullptr;
-        if (!safe_device_rgb(ctx, &rgb, errbuf, sizeof(errbuf)) || rgb == nullptr) {
+        if (failed_or_oom(safe_device_rgb(ctx, &rgb, errbuf, sizeof(errbuf))) || rgb == nullptr) {
             set_capture_error(error, errbuf[0] != '\0' ? errbuf : "cannot acquire RGB colorspace");
             return false;
         }
-        if (!safe_device_gray(ctx, &gray, errbuf, sizeof(errbuf)) || gray == nullptr) {
+        if (failed_or_oom(safe_device_gray(ctx, &gray, errbuf, sizeof(errbuf))) || gray == nullptr) {
             set_capture_error(error, errbuf[0] != '\0' ? errbuf : "cannot acquire gray colorspace");
             return false;
         }
@@ -2791,7 +2891,7 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
         capture_state.fonts = build_font_map(ctx, page, *active_cache);
 
         CaptureDevice* raw_dev = nullptr;
-        if (!new_capture_device(ctx, &raw_dev, errbuf, sizeof(errbuf)) || raw_dev == nullptr) {
+        if (failed_or_oom(new_capture_device(ctx, &raw_dev, errbuf, sizeof(errbuf))) || raw_dev == nullptr) {
             set_capture_error(error, errbuf[0] != '\0' ? errbuf : "cannot create capture device");
             return false;
         }
@@ -2841,7 +2941,9 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
 
         char run_msg[256] = {};
         bool run_failed = false;
+        bool run_oom = false;
         fz_var(run_failed);
+        fz_var(run_oom);
         fz_var(run_msg);
         fz_try(ctx) {
             fz_run_page(ctx, page, &dev->super, fz_identity, nullptr);
@@ -2850,10 +2952,15 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
         fz_catch(ctx) {
             run_failed = true;
             copy_error_text(run_msg, sizeof(run_msg), fz_caught_message(ctx));
+            run_oom = caught_is_oom(ctx);
+            fz_ignore_error(ctx);
         }
         // MuPDF 错误已弹出错误栈后再释放设备；释放失败不覆盖原始错误。
+        // 真实 MuPDF OOM（FZ_ERROR_SYSTEM + ENOMEM）不得降级为一般页面错误：
+        // 在退出 fz_try/fz_catch 且释放设备后再以 C++ bad_alloc 传播。
         dev_guard.reset();
         if (run_failed) {
+            if (run_oom) throw std::bad_alloc{};
             set_capture_error(error, run_msg[0] != '\0' ? run_msg : "page run failed");
             return false;
         }
@@ -2873,59 +2980,8 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
             return false;
         }
 
-        // P5：页面链接注释（URI / 内部跳转）。
-        char link_err[256] = {};
-        fz_link* links_raw = nullptr;
-        if (!safe_load_links(ctx, page, &links_raw, link_err, sizeof(link_err))) {
-            // 非 OOM（MuPDF 链接加载异常）：与基线一致跳过坏链接并记录诊断，不使整页转换失败。
-            out.add_warning(reason::kMupdfWarning,
-                            std::string("cannot load page links: ") +
-                                (link_err[0] != '\0' ? link_err : "unknown error"));
-            links_raw = nullptr;
-        }
-        FzOwner<fz_link, fz_drop_link> links_guard(ctx, links_raw);
-        // 链接列表已获取并受守卫保护后再注入链接故障点。
-        ::ofdium::testing::fault_point("capture.links");
-        for (fz_link* l = links_guard.get(); l != nullptr; l = l->next) {
-            if (l->uri == nullptr || l->uri[0] == '\0') continue;
-            double x0 = (static_cast<double>(l->rect.x0) - static_cast<double>(bound.x0)) * kMmPerPt;
-            double x1 = (static_cast<double>(l->rect.x1) - static_cast<double>(bound.x0)) * kMmPerPt;
-            double y0 = (static_cast<double>(l->rect.y0) - static_cast<double>(bound.y0)) * kMmPerPt;
-            double y1 = (static_cast<double>(l->rect.y1) - static_cast<double>(bound.y0)) * kMmPerPt;
-            if (x1 < x0) std::swap(x0, x1);
-            if (y1 < y0) std::swap(y0, y1);
-            x0 = std::clamp(x0, 0.0, out.width_mm);
-            x1 = std::clamp(x1, 0.0, out.width_mm);
-            y0 = std::clamp(y0, 0.0, out.height_mm);
-            y1 = std::clamp(y1, 0.0, out.height_mm);
-            if (!(x1 > x0) || !(y1 > y0)) continue;
-            LinkAnnot annot;
-            annot.rect[0] = x0;
-            annot.rect[1] = y0;
-            annot.rect[2] = x1;
-            annot.rect[3] = y1;
-            if (l->uri[0] == '#') {
-                fz_location loc{-1, -1};
-                char resolve_err[256] = {};
-                if (!safe_resolve_link(ctx, page->doc, l->uri, loc, resolve_err, sizeof(resolve_err))) {
-                    // 非 OOM：与基线一致跳过无法解析的内部跳转并记录诊断，继续转换其余链接。
-                    out.add_warning(reason::kMupdfWarning,
-                                    std::string("cannot resolve internal link: ") +
-                                        (resolve_err[0] != '\0' ? resolve_err : "unknown error"));
-                    loc.page = -1;
-                }
-                if (loc.page >= 0) {
-                    annot.has_goto = true;
-                    annot.target_page = loc.page;
-                }
-            }
-            else {
-                annot.has_uri = true;
-                annot.uri = l->uri;
-            }
-            if (annot.has_goto || annot.has_uri) out.links.push_back(std::move(annot));
-        }
-        links_guard.reset();
+        // P5：页面链接注释（URI / 内部跳转），与管线独立获取链接共用同一实现。
+        capture_links_impl(ctx, page, out);
 
         // 扫描件判定：单张图片覆盖近整页，且无矢量路径/文字。
         if (out.paths.empty() && out.texts.empty() && out.images.size() == 1) {

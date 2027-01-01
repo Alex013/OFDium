@@ -3,13 +3,16 @@
 #include "engine.h"
 #include "model.h"
 #include "ofd_writer.h"
+#include "p0_fault.h"
 #include "platform.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -52,6 +55,56 @@ std::string raster_format_name(ofdium_raster_format format)
     return format == OFDIUM_RASTER_JPEG ? "jpeg" : "png";
 }
 
+// ---------- 异常安全的回调与日志 ----------
+// 回调（on_log / on_progress）由调用方实现，可能抛 std / 非 std 异常，也可能耗尽内存。
+// 这些异常一律不得穿越 ABI：日志失败只退化为字面量或静默，绝不改变转换结果或状态码。
+
+void log_literal(const CallbackSink& cb, ofdium_log_level level, const char* message) noexcept
+{
+    if (cb.on_log == nullptr || message == nullptr) return;
+    try {
+        cb.on_log(level, message, cb.user_data);
+    }
+    catch (...) {
+    }
+}
+
+void log_code_detail(const CallbackSink& cb, ofdium_log_level level, const char* code,
+                     const std::string& detail) noexcept
+{
+    if (cb.on_log == nullptr) return;
+    const char* fallback = (code != nullptr && *code != '\0') ? code : "warning";
+    try {
+        std::string msg(fallback);
+        if (!detail.empty()) {
+            msg += ": ";
+            msg += detail;
+        }
+        cb.on_log(level, msg.c_str(), cb.user_data);
+    }
+    catch (...) {
+        log_literal(cb, level, fallback);
+    }
+}
+
+void log_page_code(const CallbackSink& cb, ofdium_log_level level, const char* code, uint32_t page,
+                   const char* detail) noexcept
+{
+    if (cb.on_log == nullptr) return;
+    const char* fallback = (code != nullptr && *code != '\0') ? code : "page event";
+    try {
+        std::string msg = "page " + std::to_string(page) + " " + fallback;
+        if (detail != nullptr && *detail != '\0') {
+            msg += ": ";
+            msg += detail;
+        }
+        cb.on_log(level, msg.c_str(), cb.user_data);
+    }
+    catch (...) {
+        log_literal(cb, level, fallback);
+    }
+}
+
 class Progress {
 public:
     Progress(const CallbackSink& cb, uint32_t page_count) : cb_(cb), page_count_(page_count) {}
@@ -74,13 +127,6 @@ public:
         }
         catch (...) {
             return false;
-        }
-    }
-
-    void log(ofdium_log_level level, const std::string& message) const
-    {
-        if (cb_.on_log != nullptr) {
-            cb_.on_log(level, message.c_str(), cb_.user_data);
         }
     }
 
@@ -152,42 +198,50 @@ struct BudgetedRender {
     bool clamped = false;
 };
 
-BudgetedRender render_with_budget(const engine::Document& doc, int source_page_index, double w_pt, double h_pt,
-                                  int desired_dpi, ofdium_raster_format format, uint32_t jpeg_quality,
-                                  uint64_t max_pixels)
+// 返回 false 时填写准确的失败码（OOM / BUDGET_EXCEEDED / OPEN_PDF / INTERNAL 等）与诊断文本。
+bool render_with_budget(const engine::Document& doc, int source_page_index, double w_pt, double h_pt,
+                        int desired_dpi, ofdium_raster_format format, uint32_t jpeg_quality,
+                        uint64_t max_pixels, BudgetedRender& result, ofdium_error_code& code,
+                        std::string& message)
 {
-    BudgetedRender out;
+    code = OFDIUM_ERR_INTERNAL;
     int current = desired_dpi;
     for (int attempt = 0; attempt < 200; ++attempt) {
         int dpi = 0;
         if (!clamp_dpi_by_budget(w_pt, h_pt, current, max_pixels, dpi)) {
-            throw Fatal{OFDIUM_ERR_BUDGET_EXCEEDED, "raster pixel budget cannot be satisfied even at 72 DPI"};
+            code = OFDIUM_ERR_BUDGET_EXCEEDED;
+            message = "raster pixel budget cannot be satisfied even at 72 DPI";
+            return false;
         }
         engine::EngineError err;
         RenderedImage img;
         if (!doc.render_page(source_page_index, dpi, format, static_cast<int>(jpeg_quality), img, err)) {
-            if (err.code == OFDIUM_ERR_OUT_OF_MEMORY) {
-                throw Fatal{err.code, err.message};
-            }
-            throw Fatal{OFDIUM_ERR_INTERNAL, std::string("raster render failed: ") + err.message};
+            code = err.code == OFDIUM_OK ? OFDIUM_ERR_INTERNAL : err.code;
+            message = err.message.empty() ? std::string("raster render failed") : err.message;
+            return false;
         }
         const uint64_t actual_pixels = static_cast<uint64_t>(img.width) * static_cast<uint64_t>(img.height);
         if (max_pixels == 0 || actual_pixels <= max_pixels) {
-            out.image = std::move(img);
-            out.dpi = dpi;
-            out.clamped = (dpi < desired_dpi);
-            return out;
+            result.image = std::move(img);
+            result.dpi = dpi;
+            result.clamped = (dpi < desired_dpi);
+            code = OFDIUM_OK;
+            return true;
         }
         // 实际像素略高于预测（MuPDF 取整）：按比例降低 DPI 重试。
         const double scale = std::sqrt(static_cast<double>(max_pixels) / static_cast<double>(actual_pixels));
         int next_dpi = static_cast<int>(std::floor(static_cast<double>(dpi) * scale));
         if (next_dpi >= dpi) next_dpi = dpi - 1;
         if (next_dpi < 72) {
-            throw Fatal{OFDIUM_ERR_BUDGET_EXCEEDED, "raster pixel budget cannot be satisfied at 72 DPI"};
+            code = OFDIUM_ERR_BUDGET_EXCEEDED;
+            message = "raster pixel budget cannot be satisfied at 72 DPI";
+            return false;
         }
         current = next_dpi;
     }
-    throw Fatal{OFDIUM_ERR_BUDGET_EXCEEDED, "raster pixel budget cannot be satisfied"};
+    code = OFDIUM_ERR_BUDGET_EXCEEDED;
+    message = "raster pixel budget cannot be satisfied";
+    return false;
 }
 
 void make_full_page_image(PageIR& page, RenderedImage&& img)
@@ -237,22 +291,88 @@ ReportPage make_report_page(uint32_t out_index, uint32_t source_page, const std:
     return rp;
 }
 
-void append_page_warnings(const PageIR& page, ReportPage& rp, Report& report)
+// 文档 05 允许的 A 级信息记录（FONT_SYSTEM_REFERENCE / IMAGE_REENCODED / RASTER_DPI_CLAMPED）
+// 属于正常信息，只以 INFO 级别通知日志；报告的 warnings 记录保持原样。
+ofdium_log_level warning_log_level(const char* code) noexcept
 {
-    for (const PageWarning& pw : page.warnings) {
-        ReportWarning rw;
-        rw.code = pw.code;
-        rw.has_page = false;
-        rw.message = pw.message;
-        rp.warnings.push_back(rw);
-        ReportWarning gw = rw;
-        gw.has_page = true;
-        gw.page = rp.source_page;
-        report.warnings.push_back(std::move(gw));
+    if (code != nullptr) {
+        if (std::strcmp(code, reason::kFontSystemReference) == 0 ||
+            std::strcmp(code, reason::kImageReencoded) == 0 ||
+            std::strcmp(code, reason::kRasterDpiClamped) == 0) {
+            return OFDIUM_LOG_INFO;
+        }
+    }
+    return OFDIUM_LOG_WARNING;
+}
+
+// 记录页面/全局告警并输出日志：告警属于诊断，内存不足或回调异常都不得改变转换状态。
+void record_warning(Report& report, ReportPage* rp, const CallbackSink& callbacks, const char* code,
+                    bool has_page, uint32_t page_no, const std::string& message) noexcept
+{
+    const ofdium_log_level level = warning_log_level(code);
+    if (has_page) {
+        log_page_code(callbacks, level, code, page_no, message.c_str());
+    }
+    else {
+        log_code_detail(callbacks, level, code, message);
+    }
+    try {
+        if (rp != nullptr) rp->warnings.push_back(ReportWarning{code, false, 0, message});
+        if (has_page || rp == nullptr) {
+            report.warnings.push_back(ReportWarning{code, has_page, has_page ? page_no : 0, message});
+        }
+    }
+    catch (...) {
     }
 }
 
-void collect_font_reports(const PageIR& page, ReportPage& rp, Report& report)
+// 记录回退失败等页级致命诊断（顶层报告告警 + 错误日志）。
+void record_page_failure(Report& report, const CallbackSink& callbacks, const char* code, uint32_t source_page,
+                         const std::string& detail) noexcept
+{
+    log_page_code(callbacks, OFDIUM_LOG_ERROR, code, source_page, detail.c_str());
+    try {
+        report.warnings.push_back(ReportWarning{code, true, source_page, detail});
+    }
+    catch (...) {
+    }
+}
+
+// 回退已经失败时把触发回退的原因码也补进报告告警（日志在尝试回退前已输出）。
+void record_failure_reasons(Report& report, uint32_t source_page,
+                            const std::vector<std::string>& reasons) noexcept
+{
+    for (const std::string& reason : reasons) {
+        try {
+            report.warnings.push_back(
+                ReportWarning{reason, true, source_page, "page required raster fallback before failure"});
+        }
+        catch (...) {
+        }
+    }
+}
+
+void log_fallback_reasons(const CallbackSink& callbacks, uint32_t source_page,
+                          const std::vector<std::string>& reasons, ofdium_log_level level, const char* detail,
+                          const std::string& vector_write_detail) noexcept
+{
+    for (const std::string& reason : reasons) {
+        const char* text = detail;
+        if (reason == reason::kVectorWriteFailed && !vector_write_detail.empty()) {
+            text = vector_write_detail.c_str();
+        }
+        log_page_code(callbacks, level, reason.c_str(), source_page, text);
+    }
+}
+
+void append_page_warnings(const PageIR& page, ReportPage& rp, Report& report, const CallbackSink& callbacks)
+{
+    for (const PageWarning& pw : page.warnings) {
+        record_warning(report, &rp, callbacks, pw.code.c_str(), true, rp.source_page, pw.message);
+    }
+}
+
+void collect_font_reports(const PageIR& page, ReportPage& rp, Report& report, const CallbackSink& callbacks)
 {
     for (const FontUsage& usage : page.font_usages) {
         rp.fonts.push_back(ReportFont{usage.name, usage.strategy, false});
@@ -271,40 +391,48 @@ void collect_font_reports(const PageIR& page, ReportPage& rp, Report& report)
             message = "font '" + usage.name + "' outlined as vector paths";
         }
         if (warning_code == nullptr) continue;
-        ReportWarning w;
-        w.code = warning_code;
-        w.has_page = false;
-        w.message = message;
-        rp.warnings.push_back(w);
-        ReportWarning gw = w;
-        gw.has_page = true;
-        gw.page = rp.source_page;
-        report.warnings.push_back(std::move(gw));
+        record_warning(report, &rp, callbacks, warning_code, true, rp.source_page, message);
     }
 }
 
-// 把源页序号过滤/重映射到当前输出页范围；范围外的内部跳转丢弃（外部 URI 保留）。
-std::vector<OutlineNode> remap_outline(const std::vector<OutlineNode>& src, uint32_t first_page, uint32_t selected)
+std::string embedded_report_font_name(const EmbeddedFont& font)
 {
-    std::vector<OutlineNode> out;
-    for (const OutlineNode& node : src) {
-        OutlineNode item;
-        item.title = node.title;
-        item.has_uri = node.has_uri;
-        item.uri = node.uri;
-        if (node.has_goto) {
-            const long adjusted = static_cast<long>(node.target_page) - static_cast<long>(first_page - 1);
-            if (adjusted >= 0 && adjusted < static_cast<long>(selected)) {
-                item.has_goto = true;
-                item.target_page = static_cast<int>(adjusted);
-            }
-        }
-        item.children = remap_outline(node.children, first_page, selected);
-        if (item.has_goto || item.has_uri || !item.children.empty()) out.push_back(std::move(item));
-    }
-    return out;
+    if (!font.postscript_name.empty()) return font.postscript_name;
+    if (!font.family.empty()) return font.family;
+    return "Unknown";
 }
 
+using PageFontRefs = std::vector<std::vector<std::shared_ptr<const EmbeddedFont>>>;
+
+// 为每个 ReportFont 条目保存实际关联的嵌入/替换字体对象（只保留字体对象引用，不保留整页 IR），
+// 供 finish 成功后用 writer.font_was_subset 按对象判定 subset，避免同名异体误报。
+PageFontRefs collect_page_font_refs(const PageIR& page)
+{
+    PageFontRefs refs;
+    refs.reserve(page.font_usages.size());
+    for (const FontUsage& usage : page.font_usages) {
+        refs.emplace_back();
+        if (usage.strategy != "embedded" && usage.strategy != "substituted") continue;
+        std::vector<std::shared_ptr<const EmbeddedFont>>& list = refs.back();
+        for (const TextOp& text : page.texts) {
+            if (text.embedded == nullptr) continue;
+            if (usage.strategy == "substituted" && !text.substituted) continue;
+            if (usage.strategy == "embedded" && text.substituted) continue;
+            if (embedded_report_font_name(*text.embedded) != usage.name) continue;
+            bool exists = false;
+            for (const auto& item : list) {
+                if (item.get() == text.embedded.get()) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) list.push_back(text.embedded);
+        }
+    }
+    return refs;
+}
+
+// 自动回退/强制 RASTER 都保留页内链接；把源页跳转重映射到当前输出页范围，范围外的内部跳转丢弃。
 void remap_page_links(PageIR& page, uint32_t first_page, uint32_t selected)
 {
     std::vector<LinkAnnot> kept;
@@ -318,6 +446,39 @@ void remap_page_links(PageIR& page, uint32_t first_page, uint32_t selected)
         if (link.has_uri || link.has_goto) kept.push_back(std::move(link));
     }
     page.links = std::move(kept);
+}
+
+struct OutlineRemap {
+    std::vector<OutlineNode> nodes;
+    uint32_t dropped_targets = 0;
+};
+
+// 把源页序号过滤/重映射到当前输出页范围；范围外的内部跳转丢弃，URI 保留。
+// dropped_targets 统计被过滤的目标页书签条目，供管线输出显式诊断。
+OutlineRemap remap_outline(const std::vector<OutlineNode>& src, uint32_t first_page, uint32_t selected)
+{
+    OutlineRemap out;
+    for (const OutlineNode& node : src) {
+        OutlineNode item;
+        item.title = node.title;
+        item.has_uri = node.has_uri;
+        item.uri = node.uri;
+        if (node.has_goto) {
+            const long adjusted = static_cast<long>(node.target_page) - static_cast<long>(first_page - 1);
+            if (adjusted >= 0 && adjusted < static_cast<long>(selected)) {
+                item.has_goto = true;
+                item.target_page = static_cast<int>(adjusted);
+            }
+            else {
+                out.dropped_targets++;
+            }
+        }
+        OutlineRemap child = remap_outline(node.children, first_page, selected);
+        out.dropped_targets += child.dropped_targets;
+        item.children = std::move(child.nodes);
+        if (item.has_goto || item.has_uri || !item.children.empty()) out.nodes.push_back(std::move(item));
+    }
+    return out;
 }
 
 std::string make_doc_id(uint64_t h1, uint64_t h2, uint32_t first_page, uint32_t last_page, ofdium_mode mode)
@@ -345,24 +506,23 @@ void fill_report_options(Report& report, const ConvertOptions& options)
 // T04：告警兜底只用静态字面量，不分配、不抛（含回调自身抛异常的防御）。
 void log_report_literal(const CallbackSink& callbacks, const char* message) noexcept
 {
-    if (callbacks.on_log == nullptr) return;
-    try {
-        callbacks.on_log(OFDIUM_LOG_WARNING, message, callbacks.user_data);
-    }
-    catch (...) {
-    }
+    log_literal(callbacks, OFDIUM_LOG_WARNING, message);
 }
 
 void log_report_warning(const CallbackSink& callbacks, const char* prefix, const char* detail) noexcept
 {
     if (callbacks.on_log == nullptr) return;
+    const char* fallback = (prefix != nullptr && *prefix != '\0') ? prefix : "failed to write report";
     try {
-        std::string msg = prefix;
-        if (detail != nullptr) msg += detail;
+        std::string msg(fallback);
+        if (detail != nullptr && *detail != '\0') {
+            msg += ": ";
+            msg += detail;
+        }
         callbacks.on_log(OFDIUM_LOG_WARNING, msg.c_str(), callbacks.user_data);
     }
     catch (...) {
-        log_report_literal(callbacks, prefix);
+        log_report_literal(callbacks, fallback);
     }
 }
 
@@ -388,6 +548,52 @@ void write_report_if_requested(const ConvertOptions& options, const CallbackSink
     }
     catch (...) {
         log_report_literal(callbacks, "failed to write report");
+    }
+}
+
+// writer 的失败分类（ZIP32 超限 / I/O / INTERNAL）；OOM 以 bad_alloc 传播。
+ofdium_error_code writer_error_code(const ofd::StreamWriter& writer, ofdium_error_code fallback) noexcept
+{
+    const ofdium_error_code code = writer.last_error_code();
+    return code == OFDIUM_OK ? fallback : code;
+}
+
+// 未缩小仅表示优化跳过：只发 INFO 日志，不写告警、不影响结果。
+void log_subset_skipped(const CallbackSink& callbacks, const EmbeddedFont& font) noexcept
+{
+    if (callbacks.on_log == nullptr) return;
+    try {
+        const std::string name = embedded_report_font_name(font);
+        const std::string msg = "font '" + name + "' kept as full program: subset is not smaller than original font";
+        callbacks.on_log(OFDIUM_LOG_INFO, msg.c_str(), callbacks.user_data);
+    }
+    catch (...) {
+        // 优化跳过不是失败，日志/诊断内存不足不影响转换。
+    }
+}
+
+// D-51：真实子集化失败仍保留可用的整字体程序。提交前写入顶层 FONT_SUBSET_FAILED 告警
+// （不论 on_log 是否存在），并通知日志；OOM 由 writer 继续传播，不在此吞掉或降级为整字体。
+void record_subset_failed(Report& report, const CallbackSink& callbacks, const EmbeddedFont& font,
+                          const std::string& error_text)
+{
+    std::string msg = "font '" + embedded_report_font_name(font) + "' kept as full program: subset failed";
+    if (!error_text.empty()) {
+        msg += " (";
+        msg += error_text;
+        msg += ")";
+    }
+    // 顶层全局告警（文档级，无页号）；分配失败向上传播为 OUT_OF_MEMORY。
+    report.warnings.push_back(ReportWarning{reason::kFontSubsetFailed, false, 0, msg});
+    if (callbacks.on_log != nullptr) {
+        // 日志消息必须带稳定原因码（与报告 code 一致）；文本构造分配失败向上传播，不吞 OOM。
+        const std::string log_msg = std::string(reason::kFontSubsetFailed) + ": " + msg;
+        // 仅隔离回调自身抛出的异常（含非 std）；回调抛 bad_alloc 也不得穿越 ABI。
+        try {
+            callbacks.on_log(OFDIUM_LOG_WARNING, log_msg.c_str(), callbacks.user_data);
+        }
+        catch (...) {
+        }
     }
 }
 
@@ -417,16 +623,8 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
             joined += msg;
             if (msg.find("repair") != std::string::npos || msg.find("xref") != std::string::npos) repaired = true;
         }
-        ReportWarning input_warning;
-        input_warning.code = repaired ? reason::kPdfRepaired : reason::kMupdfWarning;
-        input_warning.has_page = false;
-        input_warning.page = 0;
-        input_warning.message = joined;
-        report.warnings.push_back(input_warning);
-        if (callbacks.on_log != nullptr) {
-            callbacks.on_log(OFDIUM_LOG_WARNING, (input_warning.code + std::string(": ") + joined).c_str(),
-                             callbacks.user_data);
-        }
+        record_warning(report, nullptr, callbacks, repaired ? reason::kPdfRepaired : reason::kMupdfWarning, false, 0,
+                       joined);
     }
 
     if (!progress.call(OFDIUM_STAGE_ANALYZING, 0)) {
@@ -457,16 +655,71 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
     // P6 阶段 B：页面级流式写出（临时文件 + 原子替换），内存只保留当前页与唯一资源元数据。
     DocumentExtras extras;
     extras.metadata = doc->metadata();
-    extras.outline = remap_outline(doc->outline(), first_page, selected);
+    std::vector<std::string> outline_warnings;
+    const std::vector<OutlineNode> outline_src = doc->outline(&outline_warnings);
+    for (const std::string& warning : outline_warnings) {
+        record_warning(report, nullptr, callbacks, reason::kMupdfWarning, false, 0, warning);
+    }
+    OutlineRemap remapped_outline = remap_outline(outline_src, first_page, selected);
+    extras.outline = std::move(remapped_outline.nodes);
+    if (remapped_outline.dropped_targets > 0) {
+        const std::string message = "outline truncated: " + std::to_string(remapped_outline.dropped_targets) +
+                                    " bookmark target(s) outside selected page range " +
+                                    std::to_string(first_page) + "-" + std::to_string(last_page) + " filtered";
+        record_warning(report, nullptr, callbacks, reason::kMupdfWarning, false, 0, message);
+    }
+
     ofd::StreamWriter writer;
     std::string writer_err;
-    ofd::FontSubsetFn subset_fn = [](const EmbeddedFont& font, const std::vector<int>& gids,
-                                     std::vector<uint8_t>& out, std::string& error) {
-        return engine::subset_font_program(font, gids, out, error);
+    ofd::FontSubsetFn subset_fn = [&callbacks, &report](const EmbeddedFont& font, const std::vector<int>& gids,
+                                                          std::vector<uint8_t>& out, std::string& error) {
+        // 故障注入点：在调用子集器前命中，bad_alloc 经 writer 传播为 OUT_OF_MEMORY。
+        ::ofdium::testing::fault_point("pipeline.subset");
+        try {
+            bool ok = false;
+            if (::ofdium::testing::force_failure("pipeline.subset_failed")) {
+                // 仅故障测试启用：构造普通子集失败，走统一的 false → FONT_SUBSET_FAILED 分支。
+                error = "forced subset failure";
+                ok = false;
+            }
+            else {
+                ok = engine::subset_font_program(font, gids, out, error);
+            }
+            if (!ok) {
+                if (error == "subset is not smaller than original font") {
+                    log_subset_skipped(callbacks, font);
+                }
+                else {
+                    // 真实失败：写顶层告警 + 日志；诊断构造分配失败向上传播为 OOM。
+                    record_subset_failed(report, callbacks, font, error);
+                }
+            }
+            return ok;
+        }
+        catch (const std::bad_alloc&) {
+            // 内存不足由 writer 继续向上传播，最终映射 OUT_OF_MEMORY（不降级为整字体）。
+            throw;
+        }
+        catch (const std::exception& e) {
+            const char* what = e.what();
+            std::string text = what != nullptr ? what : "unknown error";
+            record_subset_failed(report, callbacks, font, text);
+            error = text;
+            return false;
+        }
+        catch (...) {
+            const std::string text = "unknown error";
+            record_subset_failed(report, callbacks, font, text);
+            error = text;
+            return false;
+        }
     };
     if (!writer.begin(options.ofd_path, doc_id, extras, subset_fn, writer_err)) {
-        throw Fatal{OFDIUM_ERR_IO, "failed to open output file: " + writer_err};
+        throw Fatal{writer_error_code(writer, OFDIUM_ERR_IO), "failed to open output file: " + writer_err};
     }
+
+    // 与 report.pages 一一对齐：记录每页每个报告字体条目关联的字体对象；提交后仅做无分配查询。
+    std::vector<PageFontRefs> page_font_refs;
 
     for (uint32_t out_idx = 0; out_idx < selected; ++out_idx) {
         const uint32_t source_idx = (first_page - 1) + out_idx;
@@ -484,10 +737,6 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
         const double h_pt = box_pt[3] - box_pt[1];
 
         if (options.mode == OFDIUM_MODE_RASTER) {
-            BudgetedRender rendered = render_with_budget(*doc, static_cast<int>(source_idx), w_pt, h_pt,
-                                                         static_cast<int>(options.fallback_dpi),
-                                                         options.fallback_format, options.jpeg_quality,
-                                                         options.max_raster_pixels);
             PageIR page;
             page.box_pt[0] = box_pt[0];
             page.box_pt[1] = box_pt[1];
@@ -495,25 +744,38 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
             page.box_pt[3] = box_pt[3];
             page.width_mm = w_pt * kMmPerPt;
             page.height_mm = h_pt * kMmPerPt;
+            // V-06：强制 RASTER 保留链接；链接告警写入 page.warnings，随后进入报告与日志。
+            engine::EngineError link_err;
+            if (!doc->capture_links(static_cast<int>(source_idx), page, link_err)) {
+                throw Fatal{link_err.code, link_err.message};
+            }
+
+            BudgetedRender rendered;
+            ofdium_error_code render_code = OFDIUM_ERR_INTERNAL;
+            std::string render_msg;
+            if (!render_with_budget(*doc, static_cast<int>(source_idx), w_pt, h_pt,
+                                    static_cast<int>(options.fallback_dpi), options.fallback_format,
+                                    options.jpeg_quality, options.max_raster_pixels, rendered, render_code,
+                                    render_msg)) {
+                record_page_failure(report, callbacks, reason::kRasterRenderFailed, source_page_no, render_msg);
+                throw Fatal{render_code,
+                            "page " + std::to_string(source_page_no) + " raster render failed: " + render_msg};
+            }
             make_full_page_image(page, std::move(rendered.image));
 
-            ReportPage rp = make_report_page(out_idx, source_page_no, "raster_forced", false, {},
+            ReportPage rp = make_report_page(out_idx, source_page_no, "raster_forced", page.scan_page, {},
                                              static_cast<uint32_t>(rendered.dpi), ReportObjects{0, 0, 1, 0, 0});
+            append_page_warnings(page, rp, report, callbacks);
             if (rendered.clamped) {
-                ReportWarning w;
-                w.code = reason::kRasterDpiClamped;
-                w.has_page = false;
-                w.message = "raster DPI clamped by max_raster_pixels";
-                rp.warnings.push_back(w);
-                ReportWarning gw = w;
-                gw.has_page = true;
-                gw.page = source_page_no;
-                report.warnings.push_back(std::move(gw));
+                record_warning(report, &rp, callbacks, reason::kRasterDpiClamped, true, source_page_no,
+                               "raster DPI clamped by max_raster_pixels");
+            }
+            remap_page_links(page, first_page, selected);
+            if (!writer.add_page(page, writer_err)) {
+                throw Fatal{writer_error_code(writer, OFDIUM_ERR_IO), "failed to write OFD: " + writer_err};
             }
             report.pages.push_back(std::move(rp));
-            if (!writer.add_page(page, writer_err)) {
-                throw Fatal{OFDIUM_ERR_IO, "failed to write OFD: " + writer_err};
-            }
+            page_font_refs.emplace_back();
             continue;
         }
 
@@ -523,6 +785,7 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
                                options.max_ops_per_page)) {
             throw Fatal{cap_err.code, cap_err.message};
         }
+        std::string vector_write_detail;
         if (captured.budget_exceeded || captured.operation_count() > options.max_ops_per_page) {
             captured.add_fallback(reason::kPageBudgetExceeded);
         }
@@ -531,6 +794,7 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
             std::string preflight_error;
             if (!ofd::preflight_page(captured, preflight_error)) {
                 captured.add_fallback(reason::kVectorWriteFailed);
+                vector_write_detail = preflight_error;
             }
         }
 
@@ -541,27 +805,34 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
                                                            static_cast<uint32_t>(captured.images.size()),
                                                            static_cast<uint32_t>(captured.shadings.size()),
                                                            captured.counts.clips});
-            collect_font_reports(captured, rp, report);
-            append_page_warnings(captured, rp, report);
-            report.pages.push_back(std::move(rp));
+            collect_font_reports(captured, rp, report, callbacks);
+            PageFontRefs refs = collect_page_font_refs(captured);
+            append_page_warnings(captured, rp, report, callbacks);
             remap_page_links(captured, first_page, selected);
             if (!writer.add_page(captured, writer_err)) {
-                throw Fatal{OFDIUM_ERR_IO, "failed to write OFD: " + writer_err};
+                throw Fatal{writer_error_code(writer, OFDIUM_ERR_IO), "failed to write OFD: " + writer_err};
             }
+            report.pages.push_back(std::move(rp));
+            page_font_refs.push_back(std::move(refs));
             continue;
         }
 
         if (options.mode == OFDIUM_MODE_VECTOR_ONLY) {
             std::vector<std::string> reasons = captured.fallback_reasons;
             std::sort(reasons.begin(), reasons.end());
+            reasons.erase(std::unique(reasons.begin(), reasons.end()), reasons.end());
+            log_fallback_reasons(callbacks, source_page_no, reasons, OFDIUM_LOG_ERROR,
+                                 "vector-only mode cannot express this page", vector_write_detail);
             ReportPage rp = make_report_page(out_idx, source_page_no, "vector", captured.scan_page, reasons, 0,
                                              ReportObjects{static_cast<uint32_t>(captured.texts.size()),
                                                            static_cast<uint32_t>(captured.paths.size()),
                                                            static_cast<uint32_t>(captured.images.size()),
                                                            static_cast<uint32_t>(captured.shadings.size()),
                                                            captured.counts.clips});
-            append_page_warnings(captured, rp, report);
+            append_page_warnings(captured, rp, report, callbacks);
+            // 保留既有行为：VECTOR_ONLY 失败页以 D 级触发页进入报告（失败页统计口径）。
             report.pages.push_back(std::move(rp));
+            page_font_refs.emplace_back();
             bool budget = std::find(reasons.begin(), reasons.end(), reason::kPageBudgetExceeded) != reasons.end();
             std::string reason_list;
             for (size_t i = 0; i < reasons.size(); ++i) {
@@ -579,9 +850,21 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
             desired_dpi = hint;
         }
         if (desired_dpi > 1200) desired_dpi = 1200;
-        BudgetedRender rendered =
-            render_with_budget(*doc, static_cast<int>(source_idx), w_pt, h_pt, desired_dpi, options.fallback_format,
-                               options.jpeg_quality, options.max_raster_pixels);
+        // 所有回退先输出原因码日志，再尝试回退渲染。
+        log_fallback_reasons(callbacks, source_page_no, captured.fallback_reasons, OFDIUM_LOG_WARNING,
+                             "full-page raster fallback required", vector_write_detail);
+
+        BudgetedRender rendered;
+        ofdium_error_code render_code = OFDIUM_ERR_INTERNAL;
+        std::string render_msg;
+        if (!render_with_budget(*doc, static_cast<int>(source_idx), w_pt, h_pt, desired_dpi,
+                                options.fallback_format, options.jpeg_quality, options.max_raster_pixels, rendered,
+                                render_code, render_msg)) {
+            record_failure_reasons(report, source_page_no, captured.fallback_reasons);
+            record_page_failure(report, callbacks, reason::kRasterRenderFailed, source_page_no, render_msg);
+            throw Fatal{render_code,
+                        "page " + std::to_string(source_page_no) + " raster fallback failed: " + render_msg};
+        }
 
         PageIR fallback_page;
         fallback_page.box_pt[0] = box_pt[0];
@@ -596,22 +879,17 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
         ReportPage rp = make_report_page(out_idx, source_page_no, "raster_fallback", captured.scan_page,
                                          captured.fallback_reasons, static_cast<uint32_t>(rendered.dpi),
                                          ReportObjects{0, 0, 1, 0, 0});
+        append_page_warnings(captured, rp, report, callbacks);
         if (rendered.clamped) {
-            ReportWarning w;
-            w.code = reason::kRasterDpiClamped;
-            w.has_page = false;
-            w.message = "raster DPI clamped by max_raster_pixels";
-            rp.warnings.push_back(w);
-            ReportWarning gw = w;
-            gw.has_page = true;
-            gw.page = source_page_no;
-            report.warnings.push_back(std::move(gw));
+            record_warning(report, &rp, callbacks, reason::kRasterDpiClamped, true, source_page_no,
+                           "raster DPI clamped by max_raster_pixels");
         }
-        report.pages.push_back(std::move(rp));
         remap_page_links(fallback_page, first_page, selected);
         if (!writer.add_page(fallback_page, writer_err)) {
-            throw Fatal{OFDIUM_ERR_IO, "failed to write OFD: " + writer_err};
+            throw Fatal{writer_error_code(writer, OFDIUM_ERR_IO), "failed to write OFD: " + writer_err};
         }
+        report.pages.push_back(std::move(rp));
+        page_font_refs.emplace_back();
     }
 
     if (!progress.call(OFDIUM_STAGE_FINALIZING, 0)) {
@@ -621,18 +899,26 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
     std::vector<std::string> subset_names;
     uint64_t byte_size = 0;
     if (!writer.finish(subset_names, byte_size, writer_err)) {
-        throw Fatal{OFDIUM_ERR_IO, "failed to build OFD: " + writer_err};
+        throw Fatal{writer_error_code(writer, OFDIUM_ERR_IO), "failed to build OFD: " + writer_err};
     }
-    if (!subset_names.empty()) {
-        // writer.finish 已提交输出：此处起不得再有可抛出分配（原 std::set 构造在 OOM 时会把
-        // 已提交的成功反转为失败）。改用不分配的线性查找，字体数量很小，开销可忽略。
-        for (ReportPage& rp : report.pages) {
-            for (ReportFont& rf : rp.fonts) {
-                if ((rf.strategy == "embedded" || rf.strategy == "substituted") &&
-                    std::find(subset_names.begin(), subset_names.end(), rf.name) != subset_names.end()) {
-                    rf.subset = true;
+
+    // writer.finish 已原子提交输出：以下代码必须全程不分配、不抛、不因回调异常或诊断失败反转成功。
+    // 字体子集化状态按实际字体对象查询（同名异体不会误报）；页面与字体双指针只读。
+    const size_t page_limit = std::min(report.pages.size(), page_font_refs.size());
+    for (size_t pi = 0; pi < page_limit; ++pi) {
+        ReportPage& rp = report.pages[pi];
+        const PageFontRefs& refs = page_font_refs[pi];
+        const size_t font_limit = std::min(rp.fonts.size(), refs.size());
+        for (size_t fi = 0; fi < font_limit; ++fi) {
+            if (refs[fi].empty()) continue;
+            bool all_subset = true;
+            for (const std::shared_ptr<const EmbeddedFont>& ref : refs[fi]) {
+                if (ref == nullptr || !writer.font_was_subset(*ref)) {
+                    all_subset = false;
+                    break;
                 }
             }
+            if (all_subset) rp.fonts[fi].subset = true;
         }
     }
     report.pages_written = selected;
@@ -644,9 +930,42 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
     error_message.clear();
 }
 
+// 失败收尾：错误码必须保持精确，报告/错误文本写入失败不得再抛异常或改变返回码。
+ofdium_error_code finish_failure(Report& report, const ConvertOptions& options, const CallbackSink& callbacks,
+                                 std::string& error_message, ofdium_error_code code, const char* fallback_text,
+                                 const std::string& message) noexcept
+{
+    report.pages_written = 0;
+    report.byte_size = 0;
+    report.error_code = code;
+    try {
+        report.error_message = message.empty() ? std::string(fallback_text) : message;
+    }
+    catch (...) {
+        try {
+            report.error_message.clear();
+        }
+        catch (...) {
+        }
+    }
+    try {
+        error_message = message.empty() ? std::string(fallback_text) : message;
+    }
+    catch (...) {
+        try {
+            error_message.clear();
+        }
+        catch (...) {
+        }
+    }
+    write_report_if_requested(options, callbacks, report);
+    return code;
+}
+
 }  // namespace
 
-ofdium_error_code convert_file(const ConvertOptions& options, const CallbackSink& callbacks, std::string& error_message)
+ofdium_error_code convert_file(const ConvertOptions& options, const CallbackSink& callbacks,
+                               std::string& error_message)
 {
     Report report;
     report.tool_version = OFDIUM_VERSION_STRING;
@@ -659,31 +978,26 @@ ofdium_error_code convert_file(const ConvertOptions& options, const CallbackSink
         return OFDIUM_OK;
     }
     catch (const Fatal& f) {
-        if (report.pages_written != 0) {
-            report.pages_written = 0;
-            report.byte_size = 0;
-        }
-        report.error_code = f.code;
-        report.error_message = f.message;
-        error_message = f.message;
-        write_report_if_requested(options, callbacks, report);
-        return f.code;
+        return finish_failure(report, options, callbacks, error_message, f.code, "conversion failed", f.message);
     }
     catch (const std::bad_alloc&) {
-        const std::string msg = "out of memory";
-        report.error_code = OFDIUM_ERR_OUT_OF_MEMORY;
-        report.error_message = msg;
-        error_message = msg;
-        write_report_if_requested(options, callbacks, report);
-        return OFDIUM_ERR_OUT_OF_MEMORY;
+        return finish_failure(report, options, callbacks, error_message, OFDIUM_ERR_OUT_OF_MEMORY, "out of memory",
+                              std::string());
     }
     catch (const std::exception& e) {
-        const std::string msg = std::string("internal error: ") + e.what();
-        report.error_code = OFDIUM_ERR_INTERNAL;
-        report.error_message = msg;
-        error_message = msg;
-        write_report_if_requested(options, callbacks, report);
-        return OFDIUM_ERR_INTERNAL;
+        std::string msg;
+        try {
+            const char* what = e.what();
+            msg = std::string("internal error: ") + (what != nullptr ? what : "");
+        }
+        catch (...) {
+            msg.clear();
+        }
+        return finish_failure(report, options, callbacks, error_message, OFDIUM_ERR_INTERNAL, "internal error", msg);
+    }
+    catch (...) {
+        return finish_failure(report, options, callbacks, error_message, OFDIUM_ERR_INTERNAL, "internal error",
+                              std::string());
     }
 }
 

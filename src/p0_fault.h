@@ -7,6 +7,7 @@
 //   并自动解除该次布防（一次性），同时记录 hit 供测试确认“确实命中”，
 //   避免把实现内部其他路径自然抛出的 bad_alloc 误判为注入成功。
 // - 命中抛异常后不再自动重新触发，便于被测代码在 catch/清理路径中继续执行而不被二次打断。
+// - force_failure 复用同一单次布防状态：命中返回 true 而不抛异常，用于模拟算法返回失败的故障路径。
 #pragma once
 
 #if defined(OFDIUM_ENABLE_FAULT_INJECTION) && OFDIUM_ENABLE_FAULT_INJECTION
@@ -105,6 +106,20 @@ inline void fault_point(const char* name)
     throw std::bad_alloc{};
 }
 
+// 非异常故障点：用于模拟“算法返回失败”类路径（如字体子集化失败）。
+// 与 fault_point 复用同一线程局部单次布防状态：命中时记录 hit、解除本次布防并返回 true；
+// 未布防或名称不同返回 false，不产生任何副作用（noexcept，不抛异常）。
+inline bool force_failure(const char* name) noexcept
+{
+    detail::FaultState& state = detail::thread_state();
+    if (!state.armed || name == nullptr || std::strcmp(name, state.name) != 0) {
+        return false;
+    }
+    state.armed = false;
+    state.hit = true;
+    return true;
+}
+
 // RAII 布防：离开作用域自动解除布防（不清除命中标记）。
 class ScopedFault {
 public:
@@ -118,10 +133,11 @@ public:
 
 #else
 
-// 生产构建：内联空操作，编译器可完全消除调用点。
+// 生产构建：内联空操作，编译器可完全消除调用点；不保留任何控制开关或线程局部状态。
 namespace ofdium::testing {
 
 inline void fault_point(const char*) noexcept {}
+inline bool force_failure(const char*) noexcept { return false; }
 
 }  // namespace ofdium::testing
 

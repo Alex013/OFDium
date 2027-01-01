@@ -365,6 +365,7 @@ inline constexpr const char* kVectorWriteFailed = "VECTOR_WRITE_FAILED";
 inline constexpr const char* kUnsupportedEvent = "UNSUPPORTED_EVENT";
 inline constexpr const char* kFontSystemReference = "FONT_SYSTEM_REFERENCE";
 inline constexpr const char* kFontProgramUnusable = "FONT_PROGRAM_UNUSABLE";
+inline constexpr const char* kFontSubsetFailed = "FONT_SUBSET_FAILED";
 inline constexpr const char* kFontSubstituted = "FONT_SUBSTITUTED";
 inline constexpr const char* kFontOutlined = "FONT_OUTLINED";
 inline constexpr const char* kPdfRepaired = "PDF_REPAIRED";

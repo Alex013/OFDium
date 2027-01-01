@@ -1,5 +1,6 @@
 #include "model.h"
 #include "ofd_writer.h"
+#include "ofd_writer_internal.h"
 #include "platform.h"
 
 #include <zlib.h>
@@ -19,10 +20,14 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
+
+using namespace ofdium;
 
 int g_failures = 0;
 
@@ -125,6 +130,109 @@ int count_ofdium_temps(const std::filesystem::path& dir)
         if (it->path().filename().string().find(".ofdium.") != std::string::npos) ++count;
     }
     return count;
+}
+
+model::PageIR make_simple_page()
+{
+    model::PageIR page;
+    page.width_mm = 100.0;
+    page.height_mm = 100.0;
+    model::PathOp p;
+    p.fill = true;
+    p.cmds.push_back(model::PathCmd{'M', 2, {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}});
+    p.cmds.push_back(model::PathCmd{'L', 2, {10.0, 0.0, 0.0, 0.0, 0.0, 0.0}});
+    p.cmds.push_back(model::PathCmd{'L', 2, {10.0, 10.0, 0.0, 0.0, 0.0, 0.0}});
+    p.bbox[0] = 0.0;
+    p.bbox[1] = 0.0;
+    p.bbox[2] = 10.0;
+    p.bbox[3] = 10.0;
+    page.push_path(std::move(p));
+    return page;
+}
+
+model::PageIR make_codepoint_page(const std::vector<int>& codepoints,
+                                  std::shared_ptr<const model::EmbeddedFont> embedded = {})
+{
+    model::PageIR page;
+    page.width_mm = 100.0;
+    page.height_mm = 100.0;
+    model::TextOp t;
+    t.size = 5.0;
+    t.fill = true;
+    t.color = model::Rgb{0, 0, 0};
+    t.embedded = std::move(embedded);
+    double x = 10.0;
+    for (size_t i = 0; i < codepoints.size(); ++i) {
+        model::Glyph g;
+        g.gid = static_cast<int>(i) + 1;
+        g.ucs = codepoints[i];
+        g.ox = x;
+        g.oy = 20.0;
+        t.glyphs.push_back(g);
+        x += 5.0;
+    }
+    t.bbox[0] = 10.0;
+    t.bbox[1] = 15.0;
+    t.bbox[2] = x;
+    t.bbox[3] = 25.0;
+    page.push_text(std::move(t));
+    return page;
+}
+
+std::vector<uint8_t> read_file_bytes(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+struct ZipSummary {
+    uint32_t entries = 0;
+    uint32_t max_name_len = 0;
+    uint64_t max_entry_size = 0;
+    uint32_t max_local_offset = 0;
+    uint32_t cd_offset = 0;
+    uint32_t cd_size = 0;
+    uint64_t total_size = 0;
+};
+
+// 解析本 writer 生成的 ZIP 结构：校验中央目录/EOCD 计数与偏移一致并提取边界测试所需的上限值。
+bool summarize_zip(const std::vector<uint8_t>& zip, ZipSummary& s)
+{
+    size_t pos = 0;
+    while (pos + 30 <= zip.size() && le32(zip.data() + pos) == 0x04034b50u) {
+        const uint32_t csize = le32(zip.data() + pos + 18);
+        const uint32_t usize = le32(zip.data() + pos + 22);
+        const uint16_t name_len = le16(zip.data() + pos + 26);
+        const uint16_t extra_len = le16(zip.data() + pos + 28);
+        const size_t data = pos + 30 + name_len + extra_len;
+        if (data > zip.size() || csize > zip.size() - data) return false;
+        if (name_len > s.max_name_len) s.max_name_len = name_len;
+        if (usize > s.max_entry_size) s.max_entry_size = usize;
+        if (pos > s.max_local_offset) s.max_local_offset = static_cast<uint32_t>(pos);
+        ++s.entries;
+        pos = data + csize;
+    }
+    const size_t cd_start = pos;
+    uint32_t cd_entries = 0;
+    while (pos + 46 <= zip.size() && le32(zip.data() + pos) == 0x02014b50u) {
+        const uint16_t name_len = le16(zip.data() + pos + 28);
+        const uint16_t extra_len = le16(zip.data() + pos + 30);
+        const uint16_t comment_len = le16(zip.data() + pos + 32);
+        const size_t record = 46 + static_cast<size_t>(name_len) + extra_len + comment_len;
+        if (record > zip.size() - pos) return false;
+        pos += record;
+        ++cd_entries;
+    }
+    if (cd_entries != s.entries) return false;
+    if (pos + 22 > zip.size() || le32(zip.data() + pos) != 0x06054b50u) return false;
+    if (pos + 22 != zip.size()) return false;
+    if (le16(zip.data() + pos + 10) != s.entries) return false;
+    if (le16(zip.data() + pos + 8) != s.entries) return false;
+    s.cd_size = le32(zip.data() + pos + 12);
+    s.cd_offset = le32(zip.data() + pos + 16);
+    if (s.cd_offset != cd_start || s.cd_size != pos - cd_start) return false;
+    s.total_size = zip.size();
+    return true;
 }
 
 }  // namespace
@@ -674,6 +782,533 @@ int main()
             writer.abort();
         }
         CHECK(count_ofdium_temps(work) == 0);
+
+        fs::remove_all(work, ec);
+        CHECK(!ec);
+    }
+
+
+    // R-06：TextCode 转义（单次转义、空格/控制字符规范转义、非法 Unicode/XML 码点不输出原始非法字节）。
+    {
+        const std::vector<int> codepoints = {'&', '<',  '>',  '"',  '\'', ' ',  'A',  0x01,
+                                             0x0B, 0x09, 0x0A, 0x0D, 0x4E2D, 0xD800, 0xDFFF, 0xFFFE,
+                                             0xFFFF, 0xFFFD, 0x10FFFF, 0x110000, -1, 0, '\\', '0', '0', '2', '0'};
+        const ofd::WriteResult r =
+            ofd::build_ofd({make_codepoint_page(codepoints)}, "0123456789abcdef0123456789abcdef");
+        CHECK(r.ok);
+        std::string xml;
+        CHECK(zip_entry(r.bytes, "Doc_0/Pages/Page_0/Content.xml", xml));
+        // XML 范围内的空格使用字符引用 &#x20;（表 45 仅要求空格转义）；
+        // 非 XML 字符使用反斜杠四位十六进制；
+        // 字面反斜杠后接 0020 输出为 \\005C0020，不能被误解码为空格；
+        // CR 输出 \\000D 避免 XML 换行归一化；TAB/LF 保持字面量。
+        const std::string expected =
+            "&amp;&lt;&gt;\"'&#x20;A\\0001\\000B\t\n\\000D\xE4\xB8\xAD??\\FFFE\\FFFF?\xF4\x8F\xBF\xBF???\\005C0020";
+        CHECK(xml.find(">" + expected + "</ofd:TextCode>") != std::string::npos);
+        CHECK(xml.find("&amp;amp;") == std::string::npos);      // 只转义一次
+        CHECK(xml.find("&amp;#x20;") == std::string::npos);     // 空格字符引用不得被二次转义
+        CHECK(xml.find("A\\0020") == std::string::npos);        // 空格不得写成反斜杠序列
+        CHECK(xml.find("\\005C0020") != std::string::npos);     // 字面反斜杠序列保持字面量
+        CHECK(xml.find("\xEF\xBF\xBE") == std::string::npos);   // U+FFFE 不得原样写出
+        CHECK(xml.find("\xEF\xBF\xBF") == std::string::npos);   // U+FFFF 不得原样写出
+        CHECK(valid_utf8(xml));
+    }
+
+    // R-06：空格使用 &#x20; 后经 XML 解码仍为单个空格，字符数与 DeltaX 序列对齐。
+    {
+        const ofd::WriteResult r =
+            ofd::build_ofd({make_codepoint_page({'A', ' ', 'B'})}, "0123456789abcdef0123456789abcdef");
+        CHECK(r.ok);
+        std::string xml;
+        CHECK(zip_entry(r.bytes, "Doc_0/Pages/Page_0/Content.xml", xml));
+        CHECK(xml.find(">A&#x20;B</ofd:TextCode>") != std::string::npos);
+        CHECK(xml.find("A\\0020B") == std::string::npos);
+        CHECK(xml.find("A&#x20;") != std::string::npos);
+        CHECK(xml.find("DeltaX=\"5 5\"") != std::string::npos);
+    }
+
+    // R-06：日期合法性（公历闰年/月日范围/年份）与非法 UTF-8/XML 字符清理。
+    {
+        struct DateCase {
+            const char* raw;
+            const char* expected;
+        };
+        const DateCase kDates[] = {
+            {"D:20240102030405+08'00'", "2024-01-02"},
+            {"D:20240102", "2024-01-02"},
+            {"2024-06-07", "2024-06-07"},
+            {"2024-02-29", "2024-02-29"},
+            {"2000-02-29", "2000-02-29"},
+            {"2024-06-07T12:00:00Z", "2024-06-07"},
+            {"2024-13-01", nullptr},
+            {"2024-00-10", nullptr},
+            {"2024-02-30", nullptr},
+            {"2023-02-29", nullptr},
+            {"1900-02-29", nullptr},
+            {"2024-04-31", nullptr},
+            {"2024-06-00", nullptr},
+            {"2024-06-32", nullptr},
+            {"0000-01-01", nullptr},
+            {"D:20241301", nullptr},
+            {"D:20240230", nullptr},
+            {"2024-1-01", nullptr},
+            {"2024-01-01xyz", nullptr},
+            {"", nullptr},
+        };
+        for (const DateCase& c : kDates) {
+            model::DocumentExtras extras;
+            extras.metadata.creation_date = c.raw;
+            extras.metadata.mod_date = c.raw;
+            const ofd::WriteResult r =
+                ofd::build_ofd({make_simple_page()}, "0123456789abcdef0123456789abcdef", extras);
+            CHECK(r.ok);
+            std::string ofd_xml;
+            CHECK(zip_entry(r.bytes, "OFD.xml", ofd_xml));
+            if (c.expected != nullptr) {
+                CHECK(ofd_xml.find(std::string("<ofd:CreationDate>") + c.expected + "</ofd:CreationDate>") !=
+                      std::string::npos);
+                CHECK(ofd_xml.find(std::string("<ofd:ModDate>") + c.expected + "</ofd:ModDate>") !=
+                      std::string::npos);
+            }
+            else {
+                CHECK(ofd_xml.find("CreationDate") == std::string::npos);
+                CHECK(ofd_xml.find("ModDate") == std::string::npos);
+            }
+        }
+
+        model::DocumentExtras extras;
+        extras.metadata.title =
+            std::string("A\x01") + "B\xFF\xFE" + "C\xEF\xBF\xBE" + "D\xC3\xA9" + "&<>\"'";
+        extras.metadata.author = std::string("X") + "\xED\xA0\x80" + "Y";
+        const ofd::WriteResult r =
+            ofd::build_ofd({make_simple_page()}, "0123456789abcdef0123456789abcdef", extras);
+        CHECK(r.ok);
+        std::string ofd_xml;
+        CHECK(zip_entry(r.bytes, "OFD.xml", ofd_xml));
+        CHECK(ofd_xml.find("<ofd:Title>AB??CD\xC3\xA9&amp;&lt;&gt;&quot;&apos;</ofd:Title>") !=
+              std::string::npos);
+        CHECK(ofd_xml.find("<ofd:Author>X?Y</ofd:Author>") != std::string::npos);
+        CHECK(valid_utf8(ofd_xml));
+        CHECK(ofd_xml.find('\x01') == std::string::npos);
+        CHECK(ofd_xml.find("\xEF\xBF\xBE") == std::string::npos);
+    }
+
+    // R-02：ZIP32 上限（名称长度、条目数、大小、偏移、归档总大小）边界与拒绝语义。
+    {
+        const std::string doc_id = "0123456789abcdef0123456789abcdef";
+        const model::PageIR page = make_simple_page();
+        const ofd::WriteResult base = ofd::build_ofd({page}, doc_id);
+        CHECK(base.ok);
+        CHECK(base.error_code == OFDIUM_OK);
+        ZipSummary sum;
+        CHECK(summarize_zip(base.bytes, sum));
+        CHECK(sum.entries >= 2);
+        CHECK(sum.max_name_len > 0);
+
+        ofd::detail::Zip32Limits exact;
+        exact.max_archive_size = sum.total_size;
+        exact.max_entry_size = sum.max_entry_size;
+        exact.max_offset = std::max<uint64_t>(sum.max_local_offset,
+                                              std::max<uint32_t>(sum.cd_offset, sum.cd_size));
+        exact.max_entries = sum.entries;
+        exact.max_name_length = sum.max_name_len;
+        const ofd::WriteResult at_limit =
+            ofd::detail::build_ofd_with_limits({page}, doc_id, model::DocumentExtras{}, exact);
+        CHECK(at_limit.ok);
+        CHECK(at_limit.error_code == OFDIUM_OK);
+        CHECK(at_limit.bytes == base.bytes);
+
+        auto expect_limit_fail = [&](ofd::detail::Zip32Limits limits) {
+            const ofd::WriteResult r =
+                ofd::detail::build_ofd_with_limits({page}, doc_id, model::DocumentExtras{}, limits);
+            CHECK(!r.ok);
+            CHECK(r.bytes.empty());
+            CHECK(r.error_code == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+            CHECK(!r.error.empty());
+        };
+        {
+            auto lim = exact;
+            --lim.max_archive_size;
+            expect_limit_fail(lim);
+        }
+        {
+            auto lim = exact;
+            --lim.max_entry_size;
+            expect_limit_fail(lim);
+        }
+        {
+            auto lim = exact;
+            --lim.max_offset;
+            expect_limit_fail(lim);
+        }
+        {
+            auto lim = exact;
+            --lim.max_entries;
+            expect_limit_fail(lim);
+        }
+        {
+            auto lim = exact;
+            --lim.max_name_length;
+            expect_limit_fail(lim);
+        }
+
+        const ofd::detail::Zip32Limits def = ofd::detail::default_zip32_limits();
+        CHECK(def.max_entries == 0xFFFEu);
+        CHECK(def.max_name_length == 0xFFFFu);
+        CHECK(def.max_entry_size == 0xFFFFFFFEull);
+        CHECK(def.max_offset == 0xFFFFFFFEull);
+        CHECK(def.max_archive_size == 0xFFFFFFFFull);
+
+        // 名称长度真实边界：65535 字节接受，65536 字节拒绝（不生成损坏包）。
+        {
+            ofd::detail::ZipInputEntry entry;
+            entry.name.assign(0xFFFF, 'a');
+            entry.data = {'x'};
+            const ofd::WriteResult ok =
+                ofd::detail::build_zip_for_testing({entry}, ofd::detail::default_zip32_limits());
+            CHECK(ok.ok);
+            CHECK(ok.bytes.size() > 0xFFFF);
+            ZipSummary zs;
+            CHECK(summarize_zip(ok.bytes, zs));
+            CHECK(zs.entries == 1);
+            CHECK(zs.max_name_len == 0xFFFF);
+            entry.name.push_back('a');
+            const ofd::WriteResult bad =
+                ofd::detail::build_zip_for_testing({entry}, ofd::detail::default_zip32_limits());
+            CHECK(!bad.ok);
+            CHECK(bad.bytes.empty());
+            CHECK(bad.error_code == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+        }
+        // 条目数与单条目大小上限注入边界。
+        {
+            ofd::detail::Zip32Limits small = ofd::detail::default_zip32_limits();
+            std::vector<ofd::detail::ZipInputEntry> two(2);
+            two[0].name = "a";
+            two[0].data = {1};
+            two[1].name = "b";
+            two[1].data = {2};
+            small.max_entries = 1;
+            ofd::WriteResult r = ofd::detail::build_zip_for_testing(two, small);
+            CHECK(!r.ok && r.bytes.empty() && r.error_code == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+            small.max_entries = 2;
+            r = ofd::detail::build_zip_for_testing(two, small);
+            CHECK(r.ok);
+            small.max_entry_size = 0;
+            r = ofd::detail::build_zip_for_testing(two, small);
+            CHECK(!r.ok && r.bytes.empty() && r.error_code == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+        }
+
+        // 非有限几何：结构/内部错误归为 INTERNAL，不产出字节。
+        model::PageIR bad_geom = make_simple_page();
+        bad_geom.paths[0].cmds[0].p[0] = std::numeric_limits<double>::quiet_NaN();
+        const ofd::WriteResult bad_r = ofd::build_ofd({bad_geom}, doc_id);
+        CHECK(!bad_r.ok);
+        CHECK(bad_r.bytes.empty());
+        CHECK(bad_r.error_code == OFDIUM_ERR_INTERNAL);
+        CHECK(bad_r.error.find("non-finite") != std::string::npos);
+    }
+
+    // StreamWriter：错误分类（ZIP32 上限=UNSUPPORTED_FEATURE、I/O=IO、内部=INTERNAL）、失败不提交、清理临时文件。
+    {
+        namespace fs = std::filesystem;
+        const fs::path work = fs::current_path() / (L"ofdium_unit_writer_" + std::to_wstring(GetCurrentProcessId()));
+        std::error_code ec;
+        fs::remove_all(work, ec);
+        fs::create_directories(work, ec);
+        CHECK(!ec);
+        const std::string doc_id = "0123456789abcdef0123456789abcdef";
+        const model::PageIR page = make_simple_page();
+        const ofd::WriteResult base = ofd::build_ofd({page}, doc_id);
+        CHECK(base.ok);
+        ZipSummary sum;
+        CHECK(summarize_zip(base.bytes, sum));
+
+        const fs::path target = work / L"stream.ofd";
+        write_file_text(target, "OLD");
+
+        // 正常路径：StreamWriter 与内存 build_ofd 字节一致。
+        {
+            ofd::StreamWriter w;
+            std::string error;
+            CHECK(w.begin(target.wstring(), doc_id, model::DocumentExtras{}, {}, error));
+            CHECK(w.last_error_code() == OFDIUM_OK);
+            CHECK(w.add_page(page, error));
+            CHECK(w.last_error_code() == OFDIUM_OK);
+            std::vector<std::string> names;
+            uint64_t size = 0;
+            CHECK(w.finish(names, size, error));
+            CHECK(w.last_error_code() == OFDIUM_OK);
+            CHECK(size == sum.total_size);
+            // StreamWriter 按固定 ZIP 顺序（元数据/页面/资源）写出，与内存 build_ofd 的条目顺序不同；
+            // 逐条目内容保持等价且归档结构合法。
+            const std::vector<uint8_t> stream_bytes = read_file_bytes(target);
+            ZipSummary stream_sum;
+            CHECK(summarize_zip(stream_bytes, stream_sum));
+            CHECK(stream_sum.total_size == size);
+            std::string a;
+            std::string b;
+            CHECK(zip_entry(stream_bytes, "OFD.xml", a));
+            CHECK(zip_entry(base.bytes, "OFD.xml", b));
+            CHECK(a == b);
+            CHECK(zip_entry(stream_bytes, "Doc_0/Document.xml", a));
+            CHECK(zip_entry(base.bytes, "Doc_0/Document.xml", b));
+            CHECK(a == b);
+            CHECK(zip_entry(stream_bytes, "Doc_0/Pages/Page_0/Content.xml", a));
+            CHECK(zip_entry(base.bytes, "Doc_0/Pages/Page_0/Content.xml", b));
+            CHECK(a == b);
+            // 提交成功后再次 finish 不得重复提交或改动已提交文件。
+            std::vector<std::string> names2;
+            uint64_t size2 = 0;
+            std::string error2;
+            CHECK(!w.finish(names2, size2, error2));
+            CHECK(w.last_error_code() == OFDIUM_ERR_INTERNAL);
+            CHECK(read_file_bytes(target) == stream_bytes);
+        }
+        CHECK(count_ofdium_temps(work) == 0);
+        write_file_text(target, "OLD");
+
+        // ZIP32 名称长度超限在 add_page 阶段拒绝：旧目标保留、无临时文件。
+        {
+            ofd::detail::Zip32Limits lim = ofd::detail::default_zip32_limits();
+            lim.max_name_length = 4;
+            ofd::StreamWriter w;
+            std::string error;
+            CHECK(ofd::detail::StreamWriterAccess::begin_with_limits(
+                w, target.wstring(), doc_id, model::DocumentExtras{}, {}, lim, error));
+            CHECK(!w.add_page(page, error));
+            CHECK(w.last_error_code() == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+            // 失败后再调用 abort/析构不得清空失败分类。
+            w.abort();
+            CHECK(w.last_error_code() == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+            CHECK(read_file_text(target) == "OLD");
+        }
+        CHECK(count_ofdium_temps(work) == 0);
+
+        // ZIP32 条目数超限在 finish 收尾阶段拒绝：不提交、旧目标保留。
+        {
+            ofd::detail::Zip32Limits lim = ofd::detail::default_zip32_limits();
+            lim.max_entries = 1;
+            ofd::StreamWriter w;
+            std::string error;
+            CHECK(ofd::detail::StreamWriterAccess::begin_with_limits(
+                w, target.wstring(), doc_id, model::DocumentExtras{}, {}, lim, error));
+            CHECK(w.add_page(page, error));
+            std::vector<std::string> names;
+            uint64_t size = 0;
+            CHECK(!w.finish(names, size, error));
+            CHECK(w.last_error_code() == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+            CHECK(read_file_text(target) == "OLD");
+        }
+        CHECK(count_ofdium_temps(work) == 0);
+
+        // ZIP32 归档总大小超限：add_page 即拒绝。
+        {
+            ofd::detail::Zip32Limits lim = ofd::detail::default_zip32_limits();
+            lim.max_archive_size = 16;
+            ofd::StreamWriter w;
+            std::string error;
+            CHECK(ofd::detail::StreamWriterAccess::begin_with_limits(
+                w, target.wstring(), doc_id, model::DocumentExtras{}, {}, lim, error));
+            CHECK(!w.add_page(page, error));
+            CHECK(w.last_error_code() == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+            CHECK(read_file_text(target) == "OLD");
+        }
+        CHECK(count_ofdium_temps(work) == 0);
+
+        // 实际 I/O 失败：目标为目录时提交失败，返回 IO 且目录保持。
+        {
+            const fs::path dir_target = work / L"dir_target.ofd";
+            CHECK(fs::create_directories(dir_target, ec));
+            CHECK(!ec);
+            ofd::StreamWriter w;
+            std::string error;
+            CHECK(w.begin(dir_target.wstring(), doc_id, model::DocumentExtras{}, {}, error));
+            CHECK(w.add_page(page, error));
+            std::vector<std::string> names;
+            uint64_t size = 0;
+            CHECK(!w.finish(names, size, error));
+            CHECK(w.last_error_code() == OFDIUM_ERR_IO);
+            CHECK(fs::is_directory(dir_target));
+        }
+        CHECK(count_ofdium_temps(work) == 0);
+
+        // begin 打开输出失败归为 IO；非有限几何归为 INTERNAL。
+        {
+            ofd::StreamWriter w;
+            std::string error;
+            CHECK(!w.begin((work / L"missing_dir" / L"out.ofd").wstring(), doc_id, model::DocumentExtras{}, {},
+                           error));
+            CHECK(w.last_error_code() == OFDIUM_ERR_IO);
+        }
+        {
+            model::PageIR bad = make_simple_page();
+            bad.paths[0].cmds[0].p[0] = std::numeric_limits<double>::quiet_NaN();
+            ofd::StreamWriter w;
+            std::string error;
+            CHECK(w.begin(target.wstring(), doc_id, model::DocumentExtras{}, {}, error));
+            CHECK(!w.add_page(bad, error));
+            CHECK(w.last_error_code() == OFDIUM_ERR_INTERNAL);
+            CHECK(read_file_text(target) == "OLD");
+        }
+        CHECK(count_ofdium_temps(work) == 0);
+
+        fs::remove_all(work, ec);
+        CHECK(!ec);
+    }
+
+    // R-05：按实际字体资源判定子集化（同名字体可区分），子集回调不吞异常（含 OOM）。
+    {
+        namespace fs = std::filesystem;
+        const fs::path work = fs::current_path() / (L"ofdium_unit_font_" + std::to_wstring(GetCurrentProcessId()));
+        std::error_code ec;
+        fs::remove_all(work, ec);
+        fs::create_directories(work, ec);
+        CHECK(!ec);
+        const std::string doc_id = "0123456789abcdef0123456789abcdef";
+
+        auto font_a = std::make_shared<model::EmbeddedFont>();
+        font_a->bytes = {1, 2, 3};
+        font_a->format = "ttf";
+        font_a->postscript_name = "SameName";
+        font_a->family = "SameName";
+        auto font_b = std::make_shared<model::EmbeddedFont>();
+        font_b->bytes = {4, 5, 6, 7};
+        font_b->format = "ttf";
+        font_b->postscript_name = "SameName";
+        font_b->family = "SameName";
+
+        model::PageIR page;
+        page.width_mm = 100.0;
+        page.height_mm = 100.0;
+        model::TextOp ta;
+        ta.size = 5.0;
+        ta.fill = true;
+        ta.color = model::Rgb{0, 0, 0};
+        ta.embedded = font_a;
+        ta.glyphs = {model::Glyph{1, 'A', 10.0, 20.0}};
+        ta.bbox[0] = 10.0;
+        ta.bbox[1] = 15.0;
+        ta.bbox[2] = 15.0;
+        ta.bbox[3] = 25.0;
+        page.push_text(std::move(ta));
+        model::TextOp tb;
+        tb.size = 5.0;
+        tb.fill = true;
+        tb.color = model::Rgb{0, 0, 0};
+        tb.embedded = font_b;
+        tb.glyphs = {model::Glyph{2, 'B', 20.0, 20.0}};
+        tb.bbox[0] = 20.0;
+        tb.bbox[1] = 15.0;
+        tb.bbox[2] = 25.0;
+        tb.bbox[3] = 25.0;
+        page.push_text(std::move(tb));
+
+        const fs::path target = work / L"fonts.ofd";
+        write_file_text(target, "OLD");
+        {
+            ofd::StreamWriter w;
+            std::string error;
+            ofd::FontSubsetFn subset_fn = [](const model::EmbeddedFont& font, const std::vector<int>&,
+                                             std::vector<uint8_t>& out, std::string&) {
+                if (font.bytes == std::vector<uint8_t>{1, 2, 3}) {
+                    out = {9, 9};
+                    return true;
+                }
+                return false;  // 正常返回 false：退回整字体
+            };
+            CHECK(w.begin(target.wstring(), doc_id, model::DocumentExtras{}, subset_fn, error));
+            CHECK(w.add_page(page, error));
+            std::vector<std::string> names;
+            uint64_t size = 0;
+            CHECK(w.finish(names, size, error));
+            CHECK(w.last_error_code() == OFDIUM_OK);
+            CHECK(w.font_was_subset(*font_a));
+            CHECK(!w.font_was_subset(*font_b));
+            // 同内容的不同对象按实际资源匹配，不被同名不同字节字体干扰。
+            const model::EmbeddedFont copy_a = *font_a;
+            const model::EmbeddedFont copy_b = *font_b;
+            CHECK(w.font_was_subset(copy_a));
+            CHECK(!w.font_was_subset(copy_b));
+            // 旧 finish 名称列表保持兼容：两个同名资源中仅子集化的进入列表。
+            CHECK(names.size() == 1);
+            CHECK(!names.empty() && names[0] == "SameName");
+            const std::vector<uint8_t> out_bytes = read_file_bytes(target);
+            std::string fa;
+            std::string fb;
+            CHECK(zip_entry(out_bytes, "Doc_0/Res/font_0.ttf", fa));
+            CHECK(zip_entry(out_bytes, "Doc_0/Res/font_1.ttf", fb));
+            CHECK(fa == std::string("\x09\x09", 2));
+            CHECK(fb == std::string("\x04\x05\x06\x07", 4));
+        }
+        CHECK(count_ofdium_temps(work) == 0);
+
+        // 相同内容的独立对象复用同一资源：子集标志按资源判定。
+        {
+            auto font_copy = std::make_shared<model::EmbeddedFont>(*font_a);
+            model::PageIR p2 = make_codepoint_page({'A'}, font_copy);
+            const fs::path t2 = work / L"same_content.ofd";
+            ofd::StreamWriter w;
+            std::string error;
+            ofd::FontSubsetFn subset_fn = [](const model::EmbeddedFont&, const std::vector<int>&,
+                                             std::vector<uint8_t>& out, std::string&) {
+                out = {8, 8};
+                return true;
+            };
+            CHECK(w.begin(t2.wstring(), doc_id, model::DocumentExtras{}, subset_fn, error));
+            CHECK(w.add_page(p2, error));
+            std::vector<std::string> names;
+            uint64_t size = 0;
+            CHECK(w.finish(names, size, error));
+            CHECK(w.font_was_subset(*font_copy));
+        }
+
+        // 子集回调抛 bad_alloc：不得吞掉或退回整字体；finish 重新抛出，旧目标保留、临时文件清理。
+        {
+            write_file_text(target, "OLD");
+            model::PageIR p = make_codepoint_page({'A'}, font_a);
+            ofd::StreamWriter w;
+            std::string error;
+            ofd::FontSubsetFn subset_fn = [](const model::EmbeddedFont&, const std::vector<int>&,
+                                             std::vector<uint8_t>&, std::string&) -> bool {
+                throw std::bad_alloc{};
+            };
+            CHECK(w.begin(target.wstring(), doc_id, model::DocumentExtras{}, subset_fn, error));
+            CHECK(w.add_page(p, error));
+            bool threw = false;
+            try {
+                std::vector<std::string> names;
+                uint64_t size = 0;
+                (void)w.finish(names, size, error);
+            }
+            catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            CHECK(threw);
+            CHECK(read_file_text(target) == "OLD");
+            CHECK(count_ofdium_temps(work) == 0);
+            CHECK(!w.font_was_subset(*font_a));
+        }
+
+        // 子集回调抛其它异常：不吞为“退回整字体”，finish 返回 INTERNAL、不提交。
+        {
+            write_file_text(target, "OLD");
+            model::PageIR p = make_codepoint_page({'A'}, font_a);
+            ofd::StreamWriter w;
+            std::string error;
+            ofd::FontSubsetFn subset_fn = [](const model::EmbeddedFont&, const std::vector<int>&,
+                                             std::vector<uint8_t>&, std::string&) -> bool {
+                throw std::runtime_error("subset boom");
+            };
+            CHECK(w.begin(target.wstring(), doc_id, model::DocumentExtras{}, subset_fn, error));
+            CHECK(w.add_page(p, error));
+            std::vector<std::string> names;
+            uint64_t size = 0;
+            CHECK(!w.finish(names, size, error));
+            CHECK(w.last_error_code() == OFDIUM_ERR_INTERNAL);
+            CHECK(error.find("subset boom") != std::string::npos);
+            CHECK(read_file_text(target) == "OLD");
+            CHECK(count_ofdium_temps(work) == 0);
+        }
 
         fs::remove_all(work, ec);
         CHECK(!ec);

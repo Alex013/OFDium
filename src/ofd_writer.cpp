@@ -1,4 +1,5 @@
 #include "ofd_writer.h"
+#include "ofd_writer_internal.h"
 
 #include "model.h"
 #include "p0_fault.h"
@@ -10,10 +11,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -23,14 +26,35 @@ namespace {
 
 using namespace ofdium::model;
 
+// 写出器内部异常类型：把 ZIP32 上限、I/O 与内部数据错误映射为稳定错误码。
+// std::bad_alloc 不做包装，始终以原类型传播（OOM 不得被误报为 I/O 或内部错误）。
+class WriterLimitError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class WriterIoError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class WriterInvalidDataError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 std::string fmt_num(double v, int decimals = 4)
 {
     if (!std::isfinite(v)) {
-        throw std::runtime_error("non-finite geometry value in OFD output");
+        throw WriterInvalidDataError("non-finite geometry value in OFD output");
     }
     if (std::fabs(v) < 5e-7) v = 0.0;
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.*f", decimals, v);
+    const int n = std::snprintf(buf, sizeof(buf), "%.*f", decimals, v);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) {
+        // 极端有限值超出定点格式化缓冲：不得截断为错误坐标。
+        throw WriterInvalidDataError("geometry value out of range for OFD output");
+    }
     std::string s(buf);
     if (s.find('.') != std::string::npos) {
         while (!s.empty() && s.back() == '0') s.pop_back();
@@ -57,17 +81,123 @@ std::string xml_escape(const std::string& s)
     return out;
 }
 
-// 去掉 XML 1.0 不允许的控制字符后转义，用于 PDF 元数据/标题/URI。
+void append_utf8(std::string& out, uint32_t cp);
+
+// 严格解码一个 UTF-8 码点：结构非法按单字节失败推进；标量非法（过长编码、代理项、越界）跳过整个序列。
+bool decode_utf8(const std::string& s, size_t& i, uint32_t& cp)
+{
+    const unsigned char b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80) {
+        cp = b0;
+        ++i;
+        return true;
+    }
+    size_t len = 0;
+    uint32_t min_cp = 0;
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        len = 2;
+        cp = b0 & 0x1Fu;
+        min_cp = 0x80;
+    }
+    else if (b0 >= 0xE0 && b0 <= 0xEF) {
+        len = 3;
+        cp = b0 & 0x0Fu;
+        min_cp = 0x800;
+    }
+    else if (b0 >= 0xF0 && b0 <= 0xF4) {
+        len = 4;
+        cp = b0 & 0x07u;
+        min_cp = 0x10000;
+    }
+    else {
+        ++i;
+        return false;
+    }
+    if (i + len > s.size()) {
+        ++i;
+        return false;
+    }
+    for (size_t k = 1; k < len; ++k) {
+        const unsigned char bk = static_cast<unsigned char>(s[i + k]);
+        if ((bk & 0xC0u) != 0x80u) {
+            ++i;
+            return false;
+        }
+        cp = (cp << 6) | (bk & 0x3Fu);
+    }
+    if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        i += len;
+        return false;
+    }
+    i += len;
+    return true;
+}
+
+// XML 1.0 Char 产生式：允许 #x9/#xA/#xD、#x20-#xD7FF、#xE000-#xFFFD、#x10000-#x10FFFF。
+bool is_xml_char(uint32_t cp)
+{
+    return cp == 0x9u || cp == 0xAu || cp == 0xDu || (cp >= 0x20u && cp <= 0xD7FFu) ||
+           (cp >= 0xE000u && cp <= 0xFFFDu) || (cp >= 0x10000u && cp <= 0x10FFFFu);
+}
+
+// 清理并转义用于 XML 文本/属性的任意 UTF-8 字节串：
+// - 非法 UTF-8 字节/代理项以 '?' 替换；
+// - XML 1.0 不允许的控制字符/非字符（如 U+FFFE/U+FFFF）丢弃；
+// - XML 特殊字符只转义一次（& < > " '）。
 std::string xml_safe(const std::string& s)
 {
     std::string clean;
     clean.reserve(s.size());
-    for (const char ch : s) {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') continue;
-        clean.push_back(ch);
+    size_t i = 0;
+    while (i < s.size()) {
+        uint32_t cp = 0;
+        if (!decode_utf8(s, i, cp)) {
+            clean.push_back('?');
+            continue;
+        }
+        if (!is_xml_char(cp)) continue;
+        append_utf8(clean, cp);
     }
     return xml_escape(clean);
+}
+
+bool is_leap_year(int year)
+{
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
+int month_days(int year, int month)
+{
+    static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) return 0;
+    if (month == 2 && is_leap_year(year)) return 29;
+    return kDays[month - 1];
+}
+
+bool all_digits(const std::string& s, size_t pos, size_t count)
+{
+    if (s.size() < pos + count) return false;
+    for (size_t i = pos; i < pos + count; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+int parse_digits(const std::string& s, size_t pos, size_t count)
+{
+    int v = 0;
+    for (size_t i = 0; i < count; ++i) v = v * 10 + (s[pos + i] - '0');
+    return v;
+}
+
+// 校验公历日期并格式化为 xs:date 的 YYYY-MM-DD；非法返回空串。
+std::string format_valid_date(int year, int month, int day)
+{
+    if (year < 1 || year > 9999 || month < 1 || month > 12) return {};
+    if (day < 1 || day > month_days(year, month)) return {};
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
+    return std::string(buf);
 }
 
 std::string normalize_ofd_date(const std::string& raw)
@@ -75,19 +205,20 @@ std::string normalize_ofd_date(const std::string& raw)
     // PDF 日期形如 D:20240101120000+08'00'；OFD xs:date 需要 YYYY-MM-DD。
     size_t pos = 0;
     if (raw.size() >= 2 && (raw[0] == 'D' || raw[0] == 'd') && raw[1] == ':') pos = 2;
+    // 带连字符形式：YYYY-MM-DD（可带 D: 前缀；裸字符串仅允许 ISO 时间/空格后缀）。
     if (raw.size() >= pos + 10 && raw[pos + 4] == '-' && raw[pos + 7] == '-') {
-        const std::string candidate = raw.substr(pos, 10);
-        for (size_t i = 0; i < 10; ++i) {
-            if (i == 4 || i == 7) continue;
-            if (candidate[i] < '0' || candidate[i] > '9') return {};
+        if (!all_digits(raw, pos, 4) || !all_digits(raw, pos + 5, 2) || !all_digits(raw, pos + 8, 2)) return {};
+        if (pos == 0 && raw.size() > 10) {
+            const char next = raw[10];
+            if (next != 'T' && next != 't' && next != ' ') return {};
         }
-        return candidate;
+        return format_valid_date(parse_digits(raw, pos, 4), parse_digits(raw, pos + 5, 2),
+                                 parse_digits(raw, pos + 8, 2));
     }
-    if (raw.size() >= pos + 8) {
-        for (size_t i = 0; i < 8; ++i) {
-            if (raw[pos + i] < '0' || raw[pos + i] > '9') return {};
-        }
-        return raw.substr(pos, 4) + "-" + raw.substr(pos + 4, 2) + "-" + raw.substr(pos + 6, 2);
+    // 紧凑形式：YYYYMMDD（可带 D: 前缀，后可跟时间/时区）。
+    if (raw.size() >= pos + 8 && all_digits(raw, pos, 8)) {
+        return format_valid_date(parse_digits(raw, pos, 4), parse_digits(raw, pos + 4, 2),
+                                 parse_digits(raw, pos + 6, 2));
     }
     return {};
 }
@@ -139,14 +270,33 @@ std::string make_text_code(const TextOp& item)
     std::string out;
     for (const Glyph& g : item.glyphs) {
         const int cp = g.ucs;
-        if (cp <= 0 || cp == 0xFFFD || cp > 0x10FFFF) {
-            out += '?';
+        // 无效 Unicode 码点（负值、代理项、超出范围）与旧行为一致替换为 '?'。
+        if (cp <= 0 || cp == 0xFFFD || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            out.push_back('?');
             continue;
         }
-        if (cp == '&') out += "&amp;";
-        else if (cp == '<') out += "&lt;";
-        else if (cp == '>') out += "&gt;";
-        else if (cp < 0x20 && cp != '\t' && cp != '\n' && cp != '\r') {
+        // XML 特殊字符只做一次实体转义（本函数输出直接拼入 <ofd:TextCode> 文本）。
+        if (cp == '&') {
+            out += "&amp;";
+        }
+        else if (cp == '<') {
+            out += "&lt;";
+        }
+        else if (cp == '>') {
+            out += "&gt;";
+        }
+        else if (cp == 0x20) {
+            // 规范表 45 要求空格转义；空格属于 XML 字符范围，采用 XML 数字字符引用 &#x20;：
+            // XML 解析后仍是单个空格，与 TextCode 字符数/DeltaX 序列一一对应，且不会被
+            // 不理解 "\XXXX" 的阅读器显示成字面反斜杠序列。
+            out += "&#x20;";
+        }
+        else if (cp == '\\' || (cp < 0x20 && cp != '\t' && cp != '\n') ||
+                 cp == 0xFFFE || cp == 0xFFFF) {
+            // 规范表 45：不在 XML 编码字符范围内的字符采用 "\" 加四位十六进制数转义。
+            // - 字面反斜杠转义为 \005C：否则源文本 "\0020" 会被阅读器误解码为空格；
+            // - CR（U+000D）转义为 \000D：XML 1.0 换行归一化会把字面 CR 变成 LF；
+            // - TAB/LF 在 XML 文本内容中保持不变，直接写出。
             char esc[8];
             std::snprintf(esc, sizeof(esc), "\\%04X", cp);
             out += esc;
@@ -185,6 +335,9 @@ std::vector<DrawGlyph> collect_draw_glyphs(const TextOp& t)
         return out;
     }
     // 兼容未填充 clusters 的旧 IR：按 1:1 逐字符绘制。
+    if (t.glyphs.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw WriterLimitError("OFD glyph count limit exceeded");
+    }
     out.reserve(t.glyphs.size());
     for (size_t i = 0; i < t.glyphs.size(); ++i) {
         out.push_back(DrawGlyph{&t.glyphs[i], t.glyphs[i].gid, static_cast<int>(i), 1});
@@ -377,12 +530,23 @@ std::string clips_xml(const PageIR& page, int clip_set, const BoxMm& obj_box)
 
 // ---------- zlib raw DEFLATE 与 ZIP ----------
 
-std::vector<uint8_t> raw_deflate(const uint8_t* data, size_t size)
+// 仅在压缩结果严格小于输入时返回 true 并写出 out；否则返回 false（调用方改用 stored）。
+// 输出缓冲上限取输入大小，避免 deflateBound 在 32 位 uLong 上溢出，也避免压缩无收益时分配更大缓冲。
+bool raw_deflate_if_smaller(const uint8_t* data, size_t size, uint64_t max_entry_size, std::vector<uint8_t>& out)
 {
-    z_stream zs{};
-    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
-        throw std::runtime_error("zlib deflateInit2 failed");
+    out.clear();
+    if (size > max_entry_size) {
+        throw WriterLimitError("ZIP32 limit exceeded: entry uncompressed size");
     }
+    if (size == 0) return false;
+    if (size > static_cast<size_t>(std::numeric_limits<uInt>::max())) {
+        throw WriterLimitError("ZIP32 limit exceeded: deflate input size");
+    }
+    z_stream zs{};
+    const int init_rc =
+        deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
+    if (init_rc == Z_MEM_ERROR) throw std::bad_alloc{};
+    if (init_rc != Z_OK) throw std::runtime_error("zlib deflateInit2 failed");
     // M06：初始化成功后立即由 RAII 守卫接管 z_stream。后续输出缓冲分配、
     // 压缩失败或注入的 bad_alloc 都会调用 deflateEnd，避免 zlib 内部状态泄漏。
     struct DeflateGuard {
@@ -390,18 +554,28 @@ std::vector<uint8_t> raw_deflate(const uint8_t* data, size_t size)
         ~DeflateGuard() { deflateEnd(stream); }
     } guard{&zs};
     ::ofdium::testing::fault_point("writer.deflate");
-    std::vector<uint8_t> out;
-    out.resize(deflateBound(&zs, static_cast<uLong>(size)) + 16);
+    std::vector<uint8_t> buf(size);
     zs.next_in = const_cast<Bytef*>(data);
     zs.avail_in = static_cast<uInt>(size);
-    zs.next_out = out.data();
-    zs.avail_out = static_cast<uInt>(out.size());
-    const int rc = deflate(&zs, Z_FINISH);
-    if (rc != Z_STREAM_END) {
+    zs.next_out = buf.data();
+    zs.avail_out = static_cast<uInt>(buf.size());
+    for (;;) {
+        const int rc = deflate(&zs, Z_FINISH);
+        if (rc == Z_MEM_ERROR) throw std::bad_alloc{};
+        if (rc == Z_STREAM_END) {
+            if (zs.total_out < size) {
+                buf.resize(static_cast<size_t>(zs.total_out));
+                out.swap(buf);
+                return true;
+            }
+            return false;
+        }
+        if (rc == Z_OK || rc == Z_BUF_ERROR) {
+            if (zs.avail_out == 0) return false;  // 输出已达到输入大小，压缩无收益
+            if (rc == Z_OK) continue;
+        }
         throw std::runtime_error("zlib deflate failed");
     }
-    out.resize(zs.total_out);
-    return out;
 }
 
 uint32_t crc32_bytes(const uint8_t* data, size_t size)
@@ -436,9 +610,37 @@ struct ZipEntry {
     bool compress = true;
 };
 
-std::vector<uint8_t> build_zip(const std::vector<ZipEntry>& entries)
+// 将上限夹到 ZIP32（无 ZIP64 标记冲突）的硬上限，避免调用方传入更大值绕过检查。
+detail::Zip32Limits effective_zip_limits(const detail::Zip32Limits& in)
 {
-    std::vector<uint8_t> out;
+    detail::Zip32Limits l = in;
+    if (l.max_archive_size > 0xFFFFFFFFull) l.max_archive_size = 0xFFFFFFFFull;
+    if (l.max_entry_size > 0xFFFFFFFEull) l.max_entry_size = 0xFFFFFFFEull;
+    if (l.max_offset > 0xFFFFFFFEull) l.max_offset = 0xFFFFFFFEull;
+    if (l.max_entries > 0xFFFEu) l.max_entries = 0xFFFEu;
+    if (l.max_name_length > 0xFFFFu) l.max_name_length = 0xFFFFu;
+    return l;
+}
+
+void require_zip_limit(bool ok, const char* what)
+{
+    if (!ok) throw WriterLimitError(std::string("ZIP32 limit exceeded: ") + what);
+}
+
+void require_zip_add(uint64_t& acc, uint64_t amount, uint64_t limit, const char* what)
+{
+    if (amount > std::numeric_limits<uint64_t>::max() - acc || acc + amount > limit) {
+        throw WriterLimitError(std::string("ZIP32 limit exceeded: ") + what);
+    }
+    acc += amount;
+}
+
+std::vector<uint8_t> build_zip(const std::vector<ZipEntry>& entries, const detail::Zip32Limits& raw_limits)
+{
+    const detail::Zip32Limits limits = effective_zip_limits(raw_limits);
+    require_zip_limit(entries.size() <= limits.max_entries, "entry count");
+    const uint16_t dos_date = 0x0021;  // 1980-01-01
+    const uint16_t flags = 0x0800;     // UTF-8 文件名
     struct Central {
         std::string name;
         uint16_t method = 0;
@@ -447,46 +649,76 @@ std::vector<uint8_t> build_zip(const std::vector<ZipEntry>& entries)
         uint32_t uncompressed_size = 0;
         uint32_t offset = 0;
     };
-    std::vector<Central> centrals;
-    const uint16_t dos_date = 0x0021;  // 1980-01-01
-    const uint16_t flags = 0x0800;     // UTF-8 文件名
-
-    for (const ZipEntry& e : entries) {
-        Central c;
-        c.name = e.name;
+    struct Prepared {
+        const ZipEntry* entry = nullptr;
         std::vector<uint8_t> compressed;
-        const uint8_t* payload = e.data.data();
-        size_t payload_size = e.data.size();
-        c.uncompressed_size = static_cast<uint32_t>(e.data.size());
-        c.crc = crc32_bytes(e.data.data(), e.data.size());
+        const uint8_t* payload = nullptr;
+        size_t payload_size = 0;
+        Central central;
+    };
+    std::vector<Prepared> prepared;
+    prepared.reserve(entries.size());
+    uint64_t local_total = 0;
+    for (const ZipEntry& e : entries) {
+        require_zip_limit(!e.name.empty(), "entry name");
+        require_zip_limit(e.name.size() <= limits.max_name_length, "entry name length");
+        require_zip_limit(e.data.size() <= limits.max_entry_size, "entry uncompressed size");
+        Prepared p;
+        p.entry = &e;
+        p.central.name = e.name;
+        p.central.crc = crc32_bytes(e.data.data(), e.data.size());
+        p.central.uncompressed_size = static_cast<uint32_t>(e.data.size());  // 已验证 <= 0xFFFFFFFE
+        p.payload = e.data.data();
+        p.payload_size = e.data.size();
         if (e.compress && e.data.size() > 64) {
-            compressed = raw_deflate(e.data.data(), e.data.size());
-            if (compressed.size() < e.data.size()) {
-                c.method = 8;
-                payload = compressed.data();
-                payload_size = compressed.size();
+            if (raw_deflate_if_smaller(e.data.data(), e.data.size(), limits.max_entry_size, p.compressed)) {
+                p.central.method = 8;
+                p.payload = p.compressed.data();
+                p.payload_size = p.compressed.size();
             }
         }
-        c.csize = static_cast<uint32_t>(payload_size);
-        c.offset = static_cast<uint32_t>(out.size());
+        require_zip_limit(p.payload_size <= limits.max_entry_size, "entry compressed size");
+        require_zip_limit(p.payload_size <= 0xFFFFFFFEull, "entry compressed size");
+        const uint64_t offset = local_total;
+        require_zip_limit(offset <= limits.max_offset, "entry local header offset");
+        const uint64_t record = 30ull + e.name.size() + p.payload_size;
+        require_zip_add(local_total, record, limits.max_archive_size, "archive size");
+        p.central.csize = static_cast<uint32_t>(p.payload_size);
+        p.central.offset = static_cast<uint32_t>(offset);
+        prepared.push_back(std::move(p));
+    }
+    const uint64_t cd_offset = local_total;
+    require_zip_limit(cd_offset <= limits.max_offset, "central directory offset");
+    uint64_t cd_size = 0;
+    for (const Prepared& p : prepared) {
+        const uint64_t record = 46ull + p.central.name.size();
+        require_zip_add(cd_size, record, limits.max_offset, "central directory size");
+    }
+    uint64_t total = cd_offset;
+    require_zip_add(total, cd_size, limits.max_archive_size, "archive size");
+    require_zip_add(total, 22ull, limits.max_archive_size, "archive size");
+    require_zip_limit(cd_size <= 0xFFFFFFFEull && cd_offset <= 0xFFFFFFFEull, "central directory field");
+
+    std::vector<uint8_t> out;
+    out.reserve(static_cast<size_t>(total));
+    for (const Prepared& p : prepared) {
+        const ZipEntry& e = *p.entry;
         put32(out, 0x04034b50U);
         put16(out, 20);
         put16(out, flags);
-        put16(out, c.method);
+        put16(out, p.central.method);
         put16(out, 0);
         put16(out, dos_date);
-        put32(out, c.crc);
-        put32(out, c.csize);
-        put32(out, c.uncompressed_size);
-        put16(out, static_cast<uint16_t>(e.name.size()));
+        put32(out, p.central.crc);
+        put32(out, p.central.csize);
+        put32(out, p.central.uncompressed_size);
+        put16(out, static_cast<uint16_t>(p.central.name.size()));
         put16(out, 0);
         out.insert(out.end(), e.name.begin(), e.name.end());
-        out.insert(out.end(), payload, payload + payload_size);
-        centrals.push_back(std::move(c));
+        if (p.payload_size > 0) out.insert(out.end(), p.payload, p.payload + p.payload_size);
     }
-
-    const uint32_t cd_offset = static_cast<uint32_t>(out.size());
-    for (const Central& c : centrals) {
+    for (const Prepared& p : prepared) {
+        const Central& c = p.central;
         put32(out, 0x02014b50U);
         put16(out, 20);
         put16(out, 20);
@@ -506,14 +738,13 @@ std::vector<uint8_t> build_zip(const std::vector<ZipEntry>& entries)
         put32(out, c.offset);
         out.insert(out.end(), c.name.begin(), c.name.end());
     }
-    const uint32_t cd_size = static_cast<uint32_t>(out.size()) - cd_offset;
     put32(out, 0x06054b50U);
     put16(out, 0);
     put16(out, 0);
-    put16(out, static_cast<uint16_t>(centrals.size()));
-    put16(out, static_cast<uint16_t>(centrals.size()));
-    put32(out, cd_size);
-    put32(out, cd_offset);
+    put16(out, static_cast<uint16_t>(prepared.size()));
+    put16(out, static_cast<uint16_t>(prepared.size()));
+    put32(out, static_cast<uint32_t>(cd_size));
+    put32(out, static_cast<uint32_t>(cd_offset));
     put16(out, 0);
     return out;
 }
@@ -533,6 +764,7 @@ struct FontRes {
     std::string filename;
     std::shared_ptr<const EmbeddedFont> source;  // 嵌入字体源程序（子集化前；跨页共享）
     std::set<int> used_gids;                     // 文档内使用到的 GID（供收尾统一子集化）
+    bool subset_applied = false;                 // 收尾实际写出的字体程序是否为子集化结果
 };
 
 struct ImageRes {
@@ -557,7 +789,7 @@ public:
         ZipEntry e;
         e.name = std::move(name);
         const uint8_t* p = static_cast<const uint8_t*>(data);
-        e.data.assign(p, p + size);
+        if (size > 0) e.data.assign(p, p + size);
         e.compress = compress;
         entries.push_back(std::move(e));
     }
@@ -573,9 +805,18 @@ public:
     void add_page(const PageIR& page);
     void finish(const std::string& doc_id_hex, const DocumentExtras& extras);
     void check_page(const PageIR& page) { (void)page_xml(page); }
+    // 按实际字体资源查询是否以子集写出；无分配、不抛。
+    bool font_was_subset(const EmbeddedFont& font) const noexcept;
 
 private:
-    int alloc_id() { return next_id_++; }
+    int alloc_id()
+    {
+        // OFD ID 为 xs:unsignedInt；内部以 int 保存，达到 INT_MAX 前拒绝，避免有符号溢出/非法 ID。
+        if (next_id_ <= 0 || next_id_ >= std::numeric_limits<int>::max()) {
+            throw WriterLimitError("OFD object ID limit exceeded");
+        }
+        return next_id_++;
+    }
     int intern_font(const TextOp& text);
     int intern_image(const ImageOp& image);
     void note_font_gids(int font_id, const TextOp& text);
@@ -737,6 +978,9 @@ int Builder::intern_font(const TextOp& text)
         fr.serif = text.serif;
         fr.mono = text.mono;
         fr.embedded = true;
+        if (font_counter_ < 0 || font_counter_ >= std::numeric_limits<int>::max()) {
+            throw WriterLimitError("OFD font resource count limit exceeded");
+        }
         fr.filename = "font_" + std::to_string(font_counter_++) + (format == "otf" ? ".otf" : ".ttf");
         fr.source = text.embedded;
         fonts_.push_back(std::move(fr));
@@ -788,6 +1032,37 @@ void Builder::note_font_gids(int font_id, const TextOp& text)
     }
 }
 
+// 按实际字体资源查询子集结果：优先指针 -> 内容键 -> 资源 ID -> 字体记录；
+// 未登记指针时按去重键（format + PostScript/族名 + 字节）线性匹配，可处理同内容的不同对象。
+// 全程只读查找，无内存分配、不抛异常；同名不同字节的字体仍是不同资源。
+bool Builder::font_was_subset(const EmbeddedFont& font) const noexcept
+{
+    const auto key_it = font_ptr_keys_.find(&font);
+    if (key_it != font_ptr_keys_.end()) {
+        const auto id_it = font_index_.find(key_it->second);
+        if (id_it == font_index_.end()) return false;
+        const auto pos_it = font_positions_.find(id_it->second);
+        if (pos_it == font_positions_.end() || pos_it->second >= fonts_.size()) return false;
+        return fonts_[pos_it->second].subset_applied;
+    }
+    if (font.bytes.empty()) return false;
+    const std::string_view format = font.format == "otf" ? "otf" : "ttf";
+    const std::string_view ps = font.postscript_name.empty() ? std::string_view(font.family)
+                                                              : std::string_view(font.postscript_name);
+    for (const FontRes& fr : fonts_) {
+        if (!fr.embedded || !fr.source) continue;
+        const EmbeddedFont& src = *fr.source;
+        if (src.bytes.size() != font.bytes.size()) continue;
+        const std::string_view src_format = src.format == "otf" ? "otf" : "ttf";
+        const std::string_view src_ps = src.postscript_name.empty() ? std::string_view(src.family)
+                                                                     : std::string_view(src.postscript_name);
+        if (src_format != format || src_ps != ps) continue;
+        if (src.bytes != font.bytes) continue;
+        return fr.subset_applied;
+    }
+    return false;
+}
+
 int Builder::intern_image(const ImageOp& image)
 {
     const uint64_t h1 = fnv1a64(image.bytes.data(), image.bytes.size(), 1469598103934665603ULL);
@@ -800,6 +1075,9 @@ int Builder::intern_image(const ImageOp& image)
     ImageRes ir;
     ir.id = alloc_id();
     ir.format = image.format == "jpg" ? "jpg" : "png";
+    if (image_counter_ < 0 || image_counter_ >= std::numeric_limits<int>::max()) {
+        throw WriterLimitError("OFD image resource count limit exceeded");
+    }
     ir.filename = "image_" + std::to_string(image_counter_++) + (ir.format == "jpg" ? ".jpg" : ".png");
     // 图片资源首次出现即流式写出（不保留字节），DocumentRes 只记录资源元数据。
     emit(EntryKind::Image, "Doc_0/Res/" + ir.filename, image.bytes, false);
@@ -1031,6 +1309,9 @@ void Builder::finish(const std::string& doc_id_hex, const DocumentExtras& extras
         if (page_links_[i].empty()) continue;
         std::string axml = page_annot_xml(page_links_[i]);
         if (axml.empty()) continue;
+        if (i > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw WriterLimitError("OFD annotation page index overflow");
+        }
         annotation_page_indices_.push_back(static_cast<int>(i));
         emit(EntryKind::AnnotationFile, "Doc_0/Annotations/Page_" + std::to_string(i) + ".xml", axml, true);
     }
@@ -1080,12 +1361,12 @@ void Builder::finish(const std::string& doc_id_hex, const DocumentExtras& extras
     if (!fonts_.empty()) {
         std::string xml = std::string(kXmlHead) + "<ofd:Res " + kOfdNs + " BaseLoc=\"Res\"><ofd:Fonts>";
         for (const FontRes& f : fonts_) {
-            xml += "<ofd:Font ID=\"" + std::to_string(f.id) + "\" FontName=\"" + xml_escape(f.name) +
-                   "\" FamilyName=\"" + xml_escape(f.family) + "\" Charset=\"unicode\" Serif=\"" +
+            xml += "<ofd:Font ID=\"" + std::to_string(f.id) + "\" FontName=\"" + xml_safe(f.name) +
+                   "\" FamilyName=\"" + xml_safe(f.family) + "\" Charset=\"unicode\" Serif=\"" +
                    (f.serif ? "true" : "false") + "\" Bold=\"" + (f.bold ? "true" : "false") + "\" Italic=\"" +
                    (f.italic ? "true" : "false") + "\" FixedWidth=\"" + (f.mono ? "true" : "false") + "\"";
             if (f.embedded && !f.filename.empty()) {
-                xml += "><ofd:FontFile>" + xml_escape(f.filename) + "</ofd:FontFile></ofd:Font>";
+                xml += "><ofd:FontFile>" + xml_safe(f.filename) + "</ofd:FontFile></ofd:Font>";
             }
             else {
                 xml += "/>";
@@ -1100,7 +1381,7 @@ void Builder::finish(const std::string& doc_id_hex, const DocumentExtras& extras
                           " BaseLoc=\"Res\"><ofd:MultiMedias>";
         for (const ImageRes& img : images_) {
             xml += "<ofd:MultiMedia ID=\"" + std::to_string(img.id) + "\" Type=\"Image\" Format=\"" +
-                   (img.format == "jpg" ? "JPEG" : "PNG") + "\"><ofd:MediaFile>" + xml_escape(img.filename) +
+                   (img.format == "jpg" ? "JPEG" : "PNG") + "\"><ofd:MediaFile>" + xml_safe(img.filename) +
                    "</ofd:MediaFile></ofd:MultiMedia>";
         }
         xml += "</ofd:MultiMedias></ofd:Res>";
@@ -1114,18 +1395,16 @@ void Builder::finish(const std::string& doc_id_hex, const DocumentExtras& extras
         if (subset_fn_ && !font.used_gids.empty()) {
             std::vector<int> gids(font.used_gids.begin(), font.used_gids.end());
             std::string error;
-            try {
-                subset_ok = subset_fn_(*font.source, gids, program, error) && !program.empty();
-            }
-            catch (...) {
-                subset_ok = false;
-            }
+            // 不捕获子集回调的任何异常：bad_alloc 等 OOM 与意外异常必须向上传播，
+            // 只有回调正常返回 false（或未产出任何字节）才退回整字体。
+            subset_ok = subset_fn_(*font.source, gids, program, error) && !program.empty();
             if (subset_ok && subset_names_ != nullptr) {
                 const std::string name =
                     font.source->postscript_name.empty() ? font.source->family : font.source->postscript_name;
                 if (!name.empty()) subset_names_->push_back(name);
             }
         }
+        font.subset_applied = subset_ok;
         if (!subset_ok) program = font.source->bytes;
         if (!program.empty()) emit(EntryKind::Font, "Doc_0/Res/" + font.filename, program, true);
     }
@@ -1137,17 +1416,22 @@ class StreamSink : public BuildSink {
 public:
     ~StreamSink() override { close_spool(); }
 
+    void set_limits(const detail::Zip32Limits& limits) { limits_ = effective_zip_limits(limits); }
+
     void attach(platform::AtomicFileWriter* writer)
     {
         writer_ = writer;
         close_spool();
+        entries_.clear();
+        spool_pos_ = 0;
+        planned_archive_bytes_ = 22;  // EOCD 固定 22 字节（无注释）
         FILE* spool = nullptr;
 #ifdef _MSC_VER
         if (tmpfile_s(&spool) != 0) spool = nullptr;
 #else
         spool = std::tmpfile();
 #endif
-        if (spool == nullptr) throw std::runtime_error("cannot create temporary spool file");
+        if (spool == nullptr) throw WriterIoError("cannot create temporary spool file");
         // M07：spool 一取得就由局部守卫持有；注入点抛 bad_alloc 时关闭 spool 而不泄漏 FILE*。
         struct SpoolGuard {
             FILE* file;
@@ -1169,17 +1453,20 @@ public:
 
     void add(EntryKind kind, std::string name, const void* data, size_t size, bool compress) override
     {
-        if (spool_ == nullptr || writer_ == nullptr) throw std::runtime_error("stream spool is not open");
+        if (spool_ == nullptr || writer_ == nullptr) throw WriterIoError("stream spool is not open");
+        // 所有窄化/累加边界在写入 spool 前检查，超限直接拒绝，绝不写出截断字段。
+        require_zip_limit(entries_.size() < limits_.max_entries, "entry count");
+        require_zip_limit(!name.empty() && name.size() <= limits_.max_name_length, "entry name length");
+        require_zip_limit(size <= limits_.max_entry_size, "entry uncompressed size");
         const uint8_t* bytes = static_cast<const uint8_t*>(data);
         EntryMeta meta;
         meta.kind = kind;
         meta.name = std::move(name);
-        meta.uncompressed_size = static_cast<uint32_t>(size);
+        meta.uncompressed_size = static_cast<uint32_t>(size);  // 已验证 <= 0xFFFFFFFE
         meta.crc = crc32_bytes(bytes, size);
         std::vector<uint8_t> compressed;
         if (compress && size > 64) {
-            compressed = raw_deflate(bytes, size);
-            if (compressed.size() < size) {
+            if (raw_deflate_if_smaller(bytes, size, limits_.max_entry_size, compressed)) {
                 meta.method = 8;
                 meta.payload = compressed.data();
                 meta.payload_size = compressed.size();
@@ -1189,28 +1476,38 @@ public:
             meta.payload = bytes;
             meta.payload_size = size;
         }
+        require_zip_limit(meta.payload_size <= limits_.max_entry_size, "entry compressed size");
         meta.csize = static_cast<uint32_t>(meta.payload_size);
+        // 归档总字节数预检查：EOCD + 每条本地记录(30+name+payload) + 中央目录记录(46+name)。
+        // 该总和与条目最终排序无关，可在 add 阶段立即拒绝超限，避免继续写 spool。
+        uint64_t projected = planned_archive_bytes_;
+        require_zip_add(projected, 30ull + meta.name.size() + meta.payload_size, limits_.max_archive_size,
+                        "archive size");
+        require_zip_add(projected, 46ull + meta.name.size(), limits_.max_archive_size, "archive size");
+        planned_archive_bytes_ = projected;
+        if (meta.payload_size > std::numeric_limits<uint64_t>::max() - spool_pos_) {
+            throw WriterLimitError("ZIP32 limit exceeded: spool offset");
+        }
         meta.spool_offset = spool_pos_;
         if (meta.payload_size > 0) {
             // spool 实际写入前注入点：异常由 StreamWriter::add_page/finish 清理 spool 与输出临时文件。
             ::ofdium::testing::fault_point("writer.write");
             if (std::fwrite(meta.payload, 1, meta.payload_size, spool_) != meta.payload_size) {
-                throw std::runtime_error("write temporary spool file failed");
+                throw WriterIoError("write temporary spool file failed");
             }
             spool_pos_ += meta.payload_size;
-        }
-        if (meta.payload != bytes && meta.payload != compressed.data()) {
-            // 仅防御：payload 必为 bytes 或 compressed.data()。
         }
         entries_.push_back(std::move(meta));
     }
 
+    // 返回 false 仅表示实际 I/O 写入/读取失败（error 已填写）；
+    // ZIP32 上限超限抛 WriterLimitError，由 StreamWriter::finish 映射为 UNSUPPORTED_FEATURE。
     bool finalize(uint64_t& byte_size, std::string& error)
     {
         if (spool_ == nullptr || writer_ == nullptr) {
-            error = "stream sink is not initialized";
-            return false;
+            throw std::runtime_error("stream sink is not initialized");
         }
+        require_zip_limit(entries_.size() <= limits_.max_entries, "entry count");
         std::vector<const EntryMeta*> ordered;
         ordered.reserve(entries_.size());
         static const EntryKind kOrder[] = {EntryKind::FrontPre, EntryKind::AnnotationFile, EntryKind::FrontPost,
@@ -1220,20 +1517,43 @@ public:
                 if (e.kind == kind) ordered.push_back(&e);
             }
         }
-        std::vector<uint8_t> header;
-        const uint16_t dos_date = 0x0021;
-        const uint16_t flags = 0x0800;
-        uint64_t out_size = 0;
+        require_zip_limit(ordered.size() == entries_.size(), "entry order");
+
         std::vector<Central> centrals;
         centrals.reserve(ordered.size());
+        uint64_t local_bytes = 0;
+        uint64_t cd_bytes = 0;
         for (const EntryMeta* e : ordered) {
+            require_zip_limit(!e->name.empty() && e->name.size() <= limits_.max_name_length, "entry name length");
+            require_zip_limit(e->payload_size <= limits_.max_entry_size, "entry compressed size");
+            require_zip_limit(local_bytes <= limits_.max_offset, "entry local header offset");
             Central c;
             c.name = e->name;
             c.method = e->method;
             c.crc = e->crc;
             c.csize = e->csize;
             c.uncompressed_size = e->uncompressed_size;
-            c.offset = static_cast<uint32_t>(out_size);
+            c.offset = static_cast<uint32_t>(local_bytes);
+            const uint64_t local_record = 30ull + e->name.size() + e->payload_size;
+            require_zip_add(local_bytes, local_record, limits_.max_archive_size, "archive size");
+            const uint64_t cd_record = 46ull + e->name.size();
+            require_zip_add(cd_bytes, cd_record, limits_.max_offset, "central directory size");
+            centrals.push_back(std::move(c));
+        }
+        require_zip_limit(local_bytes <= limits_.max_offset, "central directory offset");
+        uint64_t total = local_bytes;
+        require_zip_add(total, cd_bytes, limits_.max_archive_size, "archive size");
+        require_zip_add(total, 22ull, limits_.max_archive_size, "archive size");
+        require_zip_limit(cd_bytes <= 0xFFFFFFFEull && local_bytes <= 0xFFFFFFFEull, "central directory field");
+        require_zip_limit(total == planned_archive_bytes_, "archive size");
+
+        std::vector<uint8_t> header;
+        const uint16_t dos_date = 0x0021;
+        const uint16_t flags = 0x0800;
+        uint64_t out_size = 0;
+        for (size_t i = 0; i < ordered.size(); ++i) {
+            const EntryMeta* e = ordered[i];
+            const Central& c = centrals[i];
             header.clear();
             put32(header, 0x04034b50U);
             put16(header, 20);
@@ -1252,10 +1572,13 @@ public:
             if (e->payload_size > 0) {
                 if (!copy_spool(e->spool_offset, e->payload_size, *writer_, out_size, error)) return false;
             }
-            centrals.push_back(std::move(c));
+            require_zip_limit(out_size <= limits_.max_archive_size, "archive size");
+            require_zip_limit(c.offset <= limits_.max_offset, "entry local header offset");
         }
-        const uint32_t cd_offset = static_cast<uint32_t>(out_size);
+        const uint32_t cd_offset = static_cast<uint32_t>(local_bytes);
+        require_zip_limit(out_size == local_bytes, "archive plan mismatch");
         std::vector<uint8_t> cd;
+        cd.reserve(static_cast<size_t>(cd_bytes));
         for (const Central& c : centrals) {
             put32(cd, 0x02014b50U);
             put16(cd, 20);
@@ -1276,6 +1599,7 @@ public:
             put32(cd, c.offset);
             cd.insert(cd.end(), c.name.begin(), c.name.end());
         }
+        require_zip_limit(cd.size() == cd_bytes, "central directory size");
         const uint32_t cd_size = static_cast<uint32_t>(cd.size());
         put32(cd, 0x06054b50U);
         put16(cd, 0);
@@ -1291,7 +1615,7 @@ public:
         return true;
     }
 
-    void close_spool()
+    void close_spool() noexcept
     {
         if (spool_ != nullptr) {
             std::fclose(spool_);
@@ -1323,6 +1647,9 @@ private:
     bool copy_spool(uint64_t offset, size_t size, platform::AtomicFileWriter& writer, uint64_t& out_size,
                     std::string& error)
     {
+        if (offset > static_cast<uint64_t>(std::numeric_limits<__int64>::max())) {
+            throw WriterLimitError("ZIP32 limit exceeded: spool offset");
+        }
         if (_fseeki64(spool_, static_cast<__int64>(offset), SEEK_SET) != 0) {
             error = "seek temporary spool file failed";
             return false;
@@ -1336,6 +1663,9 @@ private:
                 return false;
             }
             if (!writer.write(buf.data(), chunk, error)) return false;
+            if (out_size > std::numeric_limits<uint64_t>::max() - chunk) {
+                throw WriterLimitError("ZIP32 limit exceeded: archive size");
+            }
             out_size += chunk;
             remaining -= chunk;
         }
@@ -1345,28 +1675,109 @@ private:
     platform::AtomicFileWriter* writer_ = nullptr;
     FILE* spool_ = nullptr;
     uint64_t spool_pos_ = 0;
+    uint64_t planned_archive_bytes_ = 22;  // 已登记条目的最终归档字节数含 EOCD
+    detail::Zip32Limits limits_ = detail::default_zip32_limits();
     std::vector<EntryMeta> entries_;
 };
+
+}  // namespace
+
+namespace {
+
+// 异常 -> ABI 错误码映射；bad_alloc 已在各 catch 前置分支重新抛出，不进入此函数。
+ofdium_error_code classify_writer_exception(const std::exception& e) noexcept
+{
+    if (dynamic_cast<const WriterLimitError*>(&e) != nullptr) return OFDIUM_ERR_UNSUPPORTED_FEATURE;
+    if (dynamic_cast<const WriterIoError*>(&e) != nullptr) return OFDIUM_ERR_IO;
+    if (dynamic_cast<const std::length_error*>(&e) != nullptr) return OFDIUM_ERR_UNSUPPORTED_FEATURE;
+    return OFDIUM_ERR_INTERNAL;
+}
+
+void set_write_failure(WriteResult& result, ofdium_error_code code, const char* message)
+{
+    result.bytes.clear();
+    result.ok = false;
+    result.error_code = code;
+    result.error = message != nullptr ? message : "";
+}
+
+ofdium_error_code classify_build_exception(const std::exception& e) noexcept
+{
+    return classify_writer_exception(e);
+}
 
 }  // namespace
 
 WriteResult build_ofd(const std::vector<model::PageIR>& pages, const std::string& doc_id_hex,
                       const model::DocumentExtras& extras)
 {
+    return detail::build_ofd_with_limits(pages, doc_id_hex, extras, detail::default_zip32_limits());
+}
+
+namespace detail {
+
+WriteResult build_ofd_with_limits(const std::vector<model::PageIR>& pages, const std::string& doc_id_hex,
+                                  const model::DocumentExtras& extras, const Zip32Limits& limits_in)
+{
     WriteResult result;
     try {
+        const Zip32Limits limits = effective_zip_limits(limits_in);
         MemorySink sink;
         Builder builder(&sink, {}, nullptr);
         for (const PageIR& page : pages) builder.add_page(page);
         builder.finish(doc_id_hex, extras);
-        result.bytes = build_zip(sink.entries);
+        result.bytes = build_zip(sink.entries, limits);
         result.ok = true;
+        result.error_code = OFDIUM_OK;
+        result.error.clear();
+    }
+    catch (const std::bad_alloc&) {
+        result.bytes.clear();
+        result.ok = false;
+        result.error_code = OFDIUM_ERR_OUT_OF_MEMORY;
+        result.error = "out of memory";
     }
     catch (const std::exception& e) {
-        result.error = e.what();
+        set_write_failure(result, classify_build_exception(e), e.what());
     }
     return result;
 }
+
+WriteResult build_zip_for_testing(const std::vector<ZipInputEntry>& entries, const Zip32Limits& limits_in)
+{
+    WriteResult result;
+    try {
+        const Zip32Limits limits = effective_zip_limits(limits_in);
+        require_zip_limit(entries.size() <= limits.max_entries, "entry count");
+        std::vector<ZipEntry> zip_entries;
+        zip_entries.reserve(entries.size());
+        for (const ZipInputEntry& in : entries) {
+            require_zip_limit(!in.name.empty() && in.name.size() <= limits.max_name_length, "entry name length");
+            require_zip_limit(in.data.size() <= limits.max_entry_size, "entry uncompressed size");
+            ZipEntry e;
+            e.name = in.name;
+            e.data = in.data;
+            e.compress = in.compress;
+            zip_entries.push_back(std::move(e));
+        }
+        result.bytes = build_zip(zip_entries, limits);
+        result.ok = true;
+        result.error_code = OFDIUM_OK;
+        result.error.clear();
+    }
+    catch (const std::bad_alloc&) {
+        result.bytes.clear();
+        result.ok = false;
+        result.error_code = OFDIUM_ERR_OUT_OF_MEMORY;
+        result.error = "out of memory";
+    }
+    catch (const std::exception& e) {
+        set_write_failure(result, classify_build_exception(e), e.what());
+    }
+    return result;
+}
+
+}  // namespace detail
 
 bool preflight_page(const model::PageIR& page, std::string& error)
 {
@@ -1374,6 +1785,10 @@ bool preflight_page(const model::PageIR& page, std::string& error)
         Builder builder(nullptr, {}, nullptr);
         builder.check_page(page);
         return true;
+    }
+    catch (const std::bad_alloc&) {
+        // OOM 不得被吞成“页面写出失败”并误走回退；由管线/ABI 映射为 OUT_OF_MEMORY。
+        throw;
     }
     catch (const std::exception& e) {
         error = e.what();
@@ -1389,6 +1804,7 @@ struct StreamWriter::Impl {
     std::vector<std::string> subset_names;
     std::string doc_id;
     model::DocumentExtras extras;
+    ofdium_error_code last_error_code = OFDIUM_OK;
     bool active = false;
 };
 
@@ -1402,46 +1818,20 @@ StreamWriter::~StreamWriter()
 bool StreamWriter::begin(const std::wstring& output_path, const std::string& doc_id_hex,
                          const model::DocumentExtras& extras, FontSubsetFn subset_fn, std::string& error)
 {
-    abort();
-    if (!impl_->file.open(output_path, error)) return false;
-    try {
-        impl_->sink.attach(&impl_->file);
-        impl_->owned_builder = std::make_unique<Builder>(&impl_->sink, std::move(subset_fn), &impl_->subset_names);
-        impl_->builder = impl_->owned_builder.get();
-        impl_->doc_id = doc_id_hex;
-        impl_->extras = extras;
-        impl_->active = true;
-        return true;
-    }
-    catch (const std::bad_alloc&) {
-        // 清理 spool 与输出临时文件后向上传播，由 ABI 映射为 OUT_OF_MEMORY。
-        impl_->sink.close_spool();
-        impl_->file.abort();
-        impl_->builder = nullptr;
-        impl_->owned_builder.reset();
-        impl_->active = false;
-        throw;
-    }
-    catch (const std::exception& e) {
-        const char* what = e.what();
-        impl_->sink.close_spool();
-        impl_->file.abort();
-        impl_->builder = nullptr;
-        impl_->owned_builder.reset();
-        impl_->active = false;
-        error = what;
-        return false;
-    }
+    return detail::StreamWriterAccess::begin_with_limits(*this, output_path, doc_id_hex, extras, std::move(subset_fn),
+                                                         detail::default_zip32_limits(), error);
 }
 
 bool StreamWriter::add_page(const model::PageIR& page, std::string& error)
 {
     if (!impl_->active || impl_->builder == nullptr) {
+        impl_->last_error_code = OFDIUM_ERR_INTERNAL;
         error = "stream writer is not active";
         return false;
     }
     try {
         impl_->builder->add_page(page);
+        impl_->last_error_code = OFDIUM_OK;
         return true;
     }
     catch (const std::bad_alloc&) {
@@ -1449,8 +1839,10 @@ bool StreamWriter::add_page(const model::PageIR& page, std::string& error)
         throw;
     }
     catch (const std::exception& e) {
+        const ofdium_error_code code = classify_writer_exception(e);
         const char* what = e.what();
         abort();
+        impl_->last_error_code = code;
         error = what;
         return false;
     }
@@ -1459,6 +1851,7 @@ bool StreamWriter::add_page(const model::PageIR& page, std::string& error)
 bool StreamWriter::finish(std::vector<std::string>& subset_font_names, uint64_t& byte_size, std::string& error)
 {
     if (!impl_->active || impl_->builder == nullptr) {
+        impl_->last_error_code = OFDIUM_ERR_INTERNAL;
         error = "stream writer is not active";
         return false;
     }
@@ -1466,6 +1859,7 @@ bool StreamWriter::finish(std::vector<std::string>& subset_font_names, uint64_t&
         impl_->builder->finish(impl_->doc_id, impl_->extras);
         if (!impl_->sink.finalize(byte_size, error)) {
             abort();
+            impl_->last_error_code = OFDIUM_ERR_IO;
             return false;
         }
     }
@@ -1474,14 +1868,17 @@ bool StreamWriter::finish(std::vector<std::string>& subset_font_names, uint64_t&
         throw;
     }
     catch (const std::exception& e) {
+        const ofdium_error_code code = classify_writer_exception(e);
         const char* what = e.what();
         abort();
+        impl_->last_error_code = code;
         error = what;
         return false;
     }
     try {
         if (!impl_->file.commit(error)) {
             abort();
+            impl_->last_error_code = OFDIUM_ERR_IO;
             return false;
         }
     }
@@ -1489,14 +1886,28 @@ bool StreamWriter::finish(std::vector<std::string>& subset_font_names, uint64_t&
         abort();
         throw;
     }
+    // 以下步骤均不分配、不抛：提交成功后不得因任何异常把成功反转成失败。
     impl_->active = false;
+    impl_->last_error_code = OFDIUM_OK;
     // swap 不分配、不抛：避免提交成功后因复制字体名列表 OOM 而误报失败。
     subset_font_names.swap(impl_->subset_names);
     impl_->sink.close_spool();
     return true;
 }
 
-void StreamWriter::abort()
+ofdium_error_code StreamWriter::last_error_code() const noexcept
+{
+    if (!impl_) return OFDIUM_ERR_INTERNAL;
+    return impl_->last_error_code;
+}
+
+bool StreamWriter::font_was_subset(const model::EmbeddedFont& font) const noexcept
+{
+    if (!impl_ || impl_->builder == nullptr) return false;
+    return impl_->builder->font_was_subset(font);
+}
+
+void StreamWriter::abort() noexcept
 {
     if (impl_ == nullptr) return;
     impl_->sink.close_spool();
@@ -1504,6 +1915,49 @@ void StreamWriter::abort()
     impl_->active = false;
     impl_->builder = nullptr;
     impl_->owned_builder.reset();
+    // 注意：不清空 last_error_code，失败分类须在 abort/析构后仍可读取。
 }
+
+namespace detail {
+
+bool StreamWriterAccess::begin_with_limits(StreamWriter& writer, const std::wstring& output_path,
+                                           const std::string& doc_id_hex, const model::DocumentExtras& extras,
+                                           FontSubsetFn subset_fn, const Zip32Limits& limits, std::string& error)
+{
+    StreamWriter::Impl& impl = *writer.impl_;
+    writer.abort();
+    impl.subset_names.clear();
+    impl.last_error_code = OFDIUM_OK;
+    if (!impl.file.open(output_path, error)) {
+        impl.last_error_code = OFDIUM_ERR_IO;
+        return false;
+    }
+    try {
+        impl.sink.set_limits(limits);
+        impl.sink.attach(&impl.file);
+        impl.owned_builder = std::make_unique<Builder>(&impl.sink, std::move(subset_fn), &impl.subset_names);
+        impl.builder = impl.owned_builder.get();
+        impl.doc_id = doc_id_hex;
+        impl.extras = extras;
+        impl.active = true;
+        impl.last_error_code = OFDIUM_OK;
+        return true;
+    }
+    catch (const std::bad_alloc&) {
+        // 清理 spool 与输出临时文件后向上传播，由 ABI 映射为 OUT_OF_MEMORY。
+        writer.abort();
+        throw;
+    }
+    catch (const std::exception& e) {
+        const ofdium_error_code code = classify_writer_exception(e);
+        const char* what = e.what();
+        writer.abort();
+        impl.last_error_code = code;
+        error = what;
+        return false;
+    }
+}
+
+}  // namespace detail
 
 }  // namespace ofdium::ofd

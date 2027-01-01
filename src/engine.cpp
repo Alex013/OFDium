@@ -4,6 +4,7 @@
 #include "p0_fault.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,9 +42,108 @@ void copy_caught_message(fz_context* ctx, char* buf, size_t capacity) noexcept
     }
 }
 
+// MuPDF 错误采样：仅在 fz_catch 内调用，只写 POD，不分配、不抛（保持 longjmp 安全）。
+struct CaughtMuPdfError {
+    int code = FZ_ERROR_NONE;
+    int sys_errno = 0;
+    char message[512] = {};
+};
+
+void fill_caught(fz_context* ctx, CaughtMuPdfError& out) noexcept
+{
+    out.code = fz_caught(ctx);
+    // fz_caught_errno 仅在 SYSTEM 错误下有效，其余类型强读属于未定义行为。
+    out.sys_errno = (out.code == FZ_ERROR_SYSTEM) ? fz_caught_errno(ctx) : 0;
+    copy_caught_message(ctx, out.message, sizeof(out.message));
+}
+
+const char* mupdf_error_type_name(int code) noexcept
+{
+    switch (code) {
+        case FZ_ERROR_SYSTEM: return "system";
+        case FZ_ERROR_LIBRARY: return "library";
+        case FZ_ERROR_ARGUMENT: return "argument";
+        case FZ_ERROR_LIMIT: return "limit";
+        case FZ_ERROR_UNSUPPORTED: return "unsupported";
+        case FZ_ERROR_FORMAT: return "format";
+        case FZ_ERROR_SYNTAX: return "syntax";
+        case FZ_ERROR_TRYLATER: return "try-later";
+        case FZ_ERROR_ABORT: return "abort";
+        case FZ_ERROR_GENERIC: return "generic";
+        default: return "unknown";
+    }
+}
+
+// 受限前缀匹配（忽略前导空白与 ASCII 大小写）：仅在缺少结构化错误码/errno 时用于区分 OOM，
+// 避免把包含 "out of memory" 字样的路径或正文误判为分配失败。
+bool starts_with_ascii_ci(const char* text, const char* prefix) noexcept
+{
+    if (text == nullptr || prefix == nullptr || *prefix == '\0') return false;
+    while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n') ++text;
+    const auto lower = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    while (*prefix != '\0') {
+        if (lower(*text) != lower(*prefix)) return false;
+        ++text;
+        ++prefix;
+    }
+    return true;
+}
+
+bool message_indicates_oom(const char* message) noexcept
+{
+    return starts_with_ascii_ci(message, "out of memory") || starts_with_ascii_ci(message, "cannot allocate") ||
+           starts_with_ascii_ci(message, "failed to allocate") || starts_with_ascii_ci(message, "unable to allocate") ||
+           starts_with_ascii_ci(message, "memory allocation") || starts_with_ascii_ci(message, "not enough memory");
+}
+
+// 生成可读的 MuPDF 错误细节："[MuPDF format] <message>"；在 fz_catch 之外调用，可分配。
+std::string caught_detail(const CaughtMuPdfError& caught)
+{
+    std::string detail;
+    if (caught.code != FZ_ERROR_NONE) {
+        detail = "[MuPDF ";
+        detail += mupdf_error_type_name(caught.code);
+        if (caught.code == FZ_ERROR_SYSTEM && caught.sys_errno != 0) {
+            detail += " errno=";
+            detail += std::to_string(caught.sys_errno);
+        }
+        detail += "] ";
+    }
+    if (caught.message[0] != '\0') detail += caught.message;
+    return detail;
+}
+
 }  // namespace
 
 namespace detail {
+
+ofdium::ofdium_error_code map_mupdf_error(int mupdf_error, int system_errno, const char* message,
+                                          ofdium::ofdium_error_code fallback) noexcept
+{
+    // 结构化错误码/errno 始终优先；消息前缀提示只在二者都缺失时兜底：
+    //  - SYSTEM + errno==ENOMEM → OOM；SYSTEM + 其他 errno → I/O；
+    //  - SYSTEM + errno==0 时才用前缀提示区分 OOM 与 syscall I/O；
+    //  - NONE（捕获层仅回传文本）时才用前缀提示识别 OOM，否则保持 fallback。
+    switch (mupdf_error) {
+        case FZ_ERROR_SYSTEM:
+            if (system_errno == ENOMEM) return OFDIUM_ERR_OUT_OF_MEMORY;
+            if (system_errno != 0) return OFDIUM_ERR_IO;
+            return message_indicates_oom(message) ? OFDIUM_ERR_OUT_OF_MEMORY : OFDIUM_ERR_IO;
+        case FZ_ERROR_FORMAT:
+        case FZ_ERROR_SYNTAX:
+            return OFDIUM_ERR_OPEN_PDF;
+        case FZ_ERROR_LIMIT:
+            return OFDIUM_ERR_BUDGET_EXCEEDED;
+        case FZ_ERROR_UNSUPPORTED:
+            return OFDIUM_ERR_UNSUPPORTED_INPUT;
+        case FZ_ERROR_NONE:
+            return message_indicates_oom(message) ? OFDIUM_ERR_OUT_OF_MEMORY : fallback;
+        default:
+            return fallback;
+    }
+}
 
 namespace {
 
@@ -151,26 +251,32 @@ namespace {
 using PageOwner = detail::FzOwner<fz_page, fz_drop_page>;
 
 // 窄函数：仅在内部使用 fz_try/fz_catch 并返回原始指针；setjmp 与 FzOwner 分离。
-// 失败时返回 nullptr，并在 caught 中写入 MuPDF 错误文本（不分配、不抛）。
-fz_page* load_page_raw(fz_context* ctx, fz_document* doc, int page_index, char* caught, size_t caught_size)
+// 失败时返回 nullptr，并在 caught 中写入 MuPDF 错误码/errno/文本（不分配、不抛）。
+fz_page* load_page_raw(fz_context* ctx, fz_document* doc, int page_index, CaughtMuPdfError& caught)
 {
     fz_page* page = nullptr;
     fz_var(page);
-    if (caught != nullptr && caught_size > 0) caught[0] = '\0';
+    caught = CaughtMuPdfError{};
     fz_try(ctx) {
         page = fz_load_page(ctx, doc, page_index);
     }
     fz_catch(ctx) {
-        copy_caught_message(ctx, caught, caught_size);
+        fill_caught(ctx, caught);
         page = nullptr;
     }
     return page;
 }
 
-std::string page_load_error_message(const char* caught)
+std::string page_load_error_message(const CaughtMuPdfError& caught, int page_index)
 {
-    return std::string("cannot load page: ") +
-           (caught != nullptr && caught[0] != '\0' ? std::string(caught) : std::string("failed to load PDF page"));
+    std::string detail = caught_detail(caught);
+    if (detail.empty()) detail = "failed to load PDF page";
+    return "cannot load page: " + detail + " (page=" + std::to_string(page_index) + ")";
+}
+
+ofdium::ofdium_error_code page_load_error_code(const CaughtMuPdfError& caught)
+{
+    return detail::map_mupdf_error(caught.code, caught.sys_errno, caught.message, OFDIUM_ERR_OPEN_PDF);
 }
 
 }  // namespace
@@ -201,7 +307,7 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
         fz_set_warning_callback(impl->ctx, detail::mupdf_message_cb, &impl->log);
         fz_set_error_callback(impl->ctx, detail::mupdf_message_cb, &impl->log);
 
-        char caught[512] = {};
+        CaughtMuPdfError caught;
         int handlers_ok = 0;
         fz_var(handlers_ok);
         fz_try(impl->ctx) {
@@ -209,12 +315,14 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
             handlers_ok = 1;
         }
         fz_catch(impl->ctx) {
-            copy_caught_message(impl->ctx, caught, sizeof(caught));
+            fill_caught(impl->ctx, caught);
         }
         if (handlers_ok == 0) {
-            error = EngineError{OFDIUM_ERR_INTERNAL,
-                                std::string("cannot initialize MuPDF handlers") +
-                                    (caught[0] != '\0' ? std::string(": ") + caught : std::string())};
+            const ofdium::ofdium_error_code code =
+                detail::map_mupdf_error(caught.code, caught.sys_errno, caught.message, OFDIUM_ERR_INTERNAL);
+            const std::string detail = caught_detail(caught);
+            error = EngineError{code, std::string("cannot initialize MuPDF handlers") +
+                                           (detail.empty() ? std::string() : ": " + detail)};
             return nullptr;
         }
 
@@ -222,21 +330,25 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
         // fz_catch 内只调用不分配、不抛的 snprintf 文本复制。
         fz_stream* stream = nullptr;
         fz_var(stream);
-        caught[0] = '\0';
+        caught = CaughtMuPdfError{};
         fz_try(impl->ctx) {
             stream = fz_open_file_w(impl->ctx, path.c_str());
         }
         fz_catch(impl->ctx) {
-            copy_caught_message(impl->ctx, caught, sizeof(caught));
+            fill_caught(impl->ctx, caught);
         }
         if (stream == nullptr) {
-            error = EngineError{OFDIUM_ERR_IO, "cannot open PDF file: " + std::string(caught)};
+            const ofdium::ofdium_error_code code =
+                detail::map_mupdf_error(caught.code, caught.sys_errno, caught.message, OFDIUM_ERR_IO);
+            std::string detail = caught_detail(caught);
+            if (detail.empty()) detail = "cannot open file";
+            error = EngineError{code, "cannot open PDF file: " + detail};
             return nullptr;
         }
 
         fz_document* doc = nullptr;
         fz_var(doc);
-        caught[0] = '\0';
+        caught = CaughtMuPdfError{};
         fz_try(impl->ctx) {
             doc = fz_open_document_with_stream(impl->ctx, "application/pdf", stream);
         }
@@ -247,17 +359,25 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
             }
         }
         fz_catch(impl->ctx) {
-            copy_caught_message(impl->ctx, caught, sizeof(caught));
+            fill_caught(impl->ctx, caught);
         }
         if (doc == nullptr) {
-            error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot parse PDF document: " + std::string(caught)};
+            const ofdium::ofdium_error_code code =
+                detail::map_mupdf_error(caught.code, caught.sys_errno, caught.message, OFDIUM_ERR_OPEN_PDF);
+            std::string detail = caught_detail(caught);
+            if (detail.empty()) detail = "failed to open PDF document";
+            error = EngineError{code, "cannot parse PDF document: " + detail};
             return nullptr;
         }
         impl->doc = doc;
 
         // 加密标志：只要 PDF trailer 有 /Encrypt 即为 true（owner 口令无密码打开也算）。
+        // 非 OOM 的检测失败保持既有“encrypted=false 并继续”语义；OOM 必须显式向上映射。
         int encrypted_flag = 0;
+        int encrypted_failed = 0;
         fz_var(encrypted_flag);
+        fz_var(encrypted_failed);
+        caught = CaughtMuPdfError{};
         fz_try(impl->ctx) {
             pdf_document* pdf = pdf_specifics(impl->ctx, impl->doc);
             if (pdf != nullptr) {
@@ -267,7 +387,15 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
             }
         }
         fz_catch(impl->ctx) {
+            fill_caught(impl->ctx, caught);
             encrypted_flag = 0;
+            encrypted_failed = 1;
+        }
+        if (encrypted_failed != 0 &&
+            detail::map_mupdf_error(caught.code, caught.sys_errno, caught.message, OFDIUM_ERR_OPEN_PDF) ==
+                OFDIUM_ERR_OUT_OF_MEMORY) {
+            error = EngineError{OFDIUM_ERR_OUT_OF_MEMORY, "out of memory while inspecting PDF encryption"};
+            return nullptr;
         }
         const bool encrypted = encrypted_flag != 0;
 
@@ -275,18 +403,20 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
         int needs_password_ok = 0;
         fz_var(needs_password);
         fz_var(needs_password_ok);
-        caught[0] = '\0';
+        caught = CaughtMuPdfError{};
         fz_try(impl->ctx) {
             needs_password = fz_needs_password(impl->ctx, impl->doc);
             needs_password_ok = 1;
         }
         fz_catch(impl->ctx) {
-            copy_caught_message(impl->ctx, caught, sizeof(caught));
+            fill_caught(impl->ctx, caught);
         }
         if (needs_password_ok == 0) {
-            error = EngineError{OFDIUM_ERR_OPEN_PDF,
-                                std::string("cannot inspect PDF encryption") +
-                                    (caught[0] != '\0' ? std::string(": ") + caught : std::string())};
+            const ofdium::ofdium_error_code code =
+                detail::map_mupdf_error(caught.code, caught.sys_errno, caught.message, OFDIUM_ERR_OPEN_PDF);
+            const std::string detail = caught_detail(caught);
+            error = EngineError{code, std::string("cannot inspect PDF encryption") +
+                                           (detail.empty() ? std::string() : ": " + detail)};
             return nullptr;
         }
 
@@ -296,34 +426,52 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
                 return nullptr;
             }
             int auth_ok = 0;
+            int auth_failed = 0;
             fz_var(auth_ok);
-            caught[0] = '\0';
+            fz_var(auth_failed);
+            caught = CaughtMuPdfError{};
             fz_try(impl->ctx) {
                 auth_ok = fz_authenticate_password(impl->ctx, impl->doc, password.c_str());
             }
             fz_catch(impl->ctx) {
-                copy_caught_message(impl->ctx, caught, sizeof(caught));
+                fill_caught(impl->ctx, caught);
                 auth_ok = 0;
+                auth_failed = 1;
             }
             if (auth_ok == 0) {
-                error = EngineError{OFDIUM_ERR_WRONG_PASSWORD, "PDF password is incorrect"};
+                if (auth_failed != 0) {
+                    const ofdium::ofdium_error_code code = detail::map_mupdf_error(
+                        caught.code, caught.sys_errno, caught.message, OFDIUM_ERR_WRONG_PASSWORD);
+                    const std::string detail = caught_detail(caught);
+                    error = EngineError{code, std::string("cannot authenticate PDF password") +
+                                                   (detail.empty() ? std::string() : ": " + detail)};
+                }
+                else {
+                    error = EngineError{OFDIUM_ERR_WRONG_PASSWORD, "PDF password is incorrect"};
+                }
                 return nullptr;
             }
         }
 
         int pages = 0;
         fz_var(pages);
-        caught[0] = '\0';
+        caught = CaughtMuPdfError{};
         fz_try(impl->ctx) {
             pages = fz_count_pages(impl->ctx, impl->doc);
         }
         fz_catch(impl->ctx) {
-            copy_caught_message(impl->ctx, caught, sizeof(caught));
+            fill_caught(impl->ctx, caught);
         }
         if (pages <= 0) {
-            error = EngineError{OFDIUM_ERR_OPEN_PDF,
-                                caught[0] != '\0' ? "cannot count PDF pages: " + std::string(caught)
-                                                  : std::string("PDF has no pages")};
+            const std::string detail = caught_detail(caught);
+            if (!detail.empty()) {
+                const ofdium::ofdium_error_code code =
+                    detail::map_mupdf_error(caught.code, caught.sys_errno, caught.message, OFDIUM_ERR_OPEN_PDF);
+                error = EngineError{code, "cannot count PDF pages: " + detail};
+            }
+            else {
+                error = EngineError{OFDIUM_ERR_OPEN_PDF, "PDF has no pages"};
+            }
             return nullptr;
         }
         impl->info.page_count = pages;
@@ -352,6 +500,7 @@ std::string lookup_meta_string(fz_context* ctx, fz_document* doc, const char* ke
     std::vector<char> buf(2048, 0);
     int needed = -1;
     int ok = 0;
+    CaughtMuPdfError caught;
     fz_var(needed);
     fz_var(ok);
     fz_try(ctx) {
@@ -359,33 +508,101 @@ std::string lookup_meta_string(fz_context* ctx, fz_document* doc, const char* ke
         ok = needed >= 0 ? 1 : 0;
     }
     fz_catch(ctx) {
+        fill_caught(ctx, caught);
         ok = 0;
     }
-    if (ok == 0 || needed <= 0) return {};
+    if (ok == 0) {
+        // OOM 不在元数据读取中静默降级；其余错误保持“可选元数据缺失”语义。
+        if (detail::map_mupdf_error(caught.code, caught.sys_errno, caught.message, OFDIUM_ERR_OPEN_PDF) ==
+            OFDIUM_ERR_OUT_OF_MEMORY) {
+            throw std::bad_alloc{};
+        }
+        return {};
+    }
+    if (needed <= 0) return {};
     if (static_cast<size_t>(needed) >= buf.size()) {
         // buf.assign 在 fz_try 之外分配；失败按 bad_alloc 传播，MuPDF 状态栈干净。
         buf.assign(static_cast<size_t>(needed) + 1, 0);
         ok = 0;
+        caught = CaughtMuPdfError{};
         fz_try(ctx) {
             needed = fz_lookup_metadata(ctx, doc, key, buf.data(), static_cast<int>(buf.size()));
             ok = needed >= 0 ? 1 : 0;
         }
         fz_catch(ctx) {
+            fill_caught(ctx, caught);
             ok = 0;
         }
-        if (ok == 0) return {};
+        if (ok == 0) {
+            if (detail::map_mupdf_error(caught.code, caught.sys_errno, caught.message, OFDIUM_ERR_OPEN_PDF) ==
+                OFDIUM_ERR_OUT_OF_MEMORY) {
+                throw std::bad_alloc{};
+            }
+            return {};
+        }
     }
     size_t len = 0;
     while (len < buf.size() && buf[len] != '\0') ++len;
     return std::string(buf.data(), len);
 }
 
-void append_outline_nodes(fz_context* ctx, fz_document* doc, int page_count, const fz_outline* node,
-                          std::vector<model::OutlineNode>& out, int depth)
+// 书签遍历诊断：上限截断、内部跳转解析失败均显式计数并汇总，不再静默丢弃。
+struct OutlineDiagnostics {
+    std::vector<std::string>* sink = nullptr;
+    size_t visited = 0;
+    size_t depth_truncated = 0;
+    bool node_limit_hit = false;
+    size_t resolve_failed = 0;
+    std::string first_resolve_error;
+
+    void add(std::string message)
+    {
+        if (sink != nullptr) sink->push_back(std::move(message));
+    }
+};
+
+// 窄函数：仅在 fz_try 中解析书签内部跳转；失败时采样错误码/errno/文本（不分配、不抛）。
+bool resolve_outline_link_raw(fz_context* ctx, fz_document* doc, const char* uri, fz_location& loc,
+                              CaughtMuPdfError& caught) noexcept
 {
-    if (depth > 32) return;
-    int count = 0;
-    for (const fz_outline* cur = node; cur != nullptr && count < 20000; cur = cur->next, ++count) {
+    bool ok = false;
+    fz_location result{-1, -1};
+    float x = 0.0f;
+    float y = 0.0f;
+    fz_var(ok);
+    fz_var(result);
+    fz_var(x);
+    fz_var(y);
+    caught = CaughtMuPdfError{};
+    fz_try(ctx) {
+        result = fz_resolve_link(ctx, doc, uri, &x, &y);
+        ok = true;
+    }
+    fz_catch(ctx) {
+        fill_caught(ctx, caught);
+        result.page = -1;
+        result.chapter = -1;
+        ok = false;
+    }
+    loc = result;
+    return ok;
+}
+
+void append_outline_nodes(fz_context* ctx, fz_document* doc, int page_count, const fz_outline* node,
+                          std::vector<model::OutlineNode>& out, int depth, OutlineDiagnostics& diag)
+{
+    if (node == nullptr) return;
+    if (depth > detail::kMaxOutlineDepth) {
+        ++diag.depth_truncated;
+        return;
+    }
+    for (const fz_outline* cur = node; cur != nullptr; cur = cur->next) {
+        if (diag.node_limit_hit) return;
+        if (diag.visited >= detail::kMaxOutlineNodes) {
+            diag.node_limit_hit = true;
+            return;
+        }
+        ++diag.visited;
         model::OutlineNode item;
         item.title = cur->title != nullptr ? cur->title : "";
         const std::string uri = cur->uri != nullptr ? cur->uri : "";
@@ -396,15 +613,16 @@ void append_outline_nodes(fz_context* ctx, fz_document* doc, int page_count, con
         else if (!uri.empty()) {
             if (uri[0] == '#') {
                 fz_location loc{-1, -1};
-                float x = 0.0f;
-                float y = 0.0f;
-                fz_var(loc);
-                fz_var(x);
-                fz_var(y);
-                fz_try(ctx) {
-                    loc = fz_resolve_link(ctx, doc, uri.c_str(), &x, &y);
-                }
-                fz_catch(ctx) {
+                CaughtMuPdfError link_caught;
+                if (!resolve_outline_link_raw(ctx, doc, uri.c_str(), loc, link_caught)) {
+                    const ofdium::ofdium_error_code code = detail::map_mupdf_error(
+                        link_caught.code, link_caught.sys_errno, link_caught.message, OFDIUM_ERR_OPEN_PDF);
+                    if (code == OFDIUM_ERR_OUT_OF_MEMORY) throw std::bad_alloc{};
+                    ++diag.resolve_failed;
+                    if (diag.first_resolve_error.empty()) {
+                        diag.first_resolve_error = caught_detail(link_caught);
+                        if (diag.first_resolve_error.empty()) diag.first_resolve_error = "unknown MuPDF error";
+                    }
                     loc.page = -1;
                 }
                 if (loc.page >= 0 && loc.page < page_count) {
@@ -418,12 +636,19 @@ void append_outline_nodes(fz_context* ctx, fz_document* doc, int page_count, con
             }
         }
         if (cur->down != nullptr) {
-            append_outline_nodes(ctx, doc, page_count, cur->down, item.children, depth + 1);
+            if (depth >= detail::kMaxOutlineDepth) {
+                // 达到深度上限：不进入子树，显式计数并输出诊断。
+                ++diag.depth_truncated;
+            }
+            else {
+                append_outline_nodes(ctx, doc, page_count, cur->down, item.children, depth + 1, diag);
+            }
         }
         // 保留有动作的节点；无动作但有子节点的分组标题也保留。
         if (item.has_goto || item.has_uri || !item.children.empty()) {
             out.push_back(std::move(item));
         }
+        if (diag.node_limit_hit) return;
     }
 }
 
@@ -449,16 +674,23 @@ std::vector<std::string> Document::take_mupdf_messages()
     return detail::drain_mupdf_messages(impl_->log);
 }
 
-std::vector<model::OutlineNode> Document::outline() const
+std::vector<model::OutlineNode> Document::outline(std::vector<std::string>* warnings) const
 {
     std::vector<model::OutlineNode> out;
+    OutlineDiagnostics diag;
+    diag.sink = warnings;
     fz_context* ctx = impl_->ctx;
     fz_outline* raw = nullptr;
+    int load_failed = 0;
+    CaughtMuPdfError load_caught;
     fz_var(raw);
+    fz_var(load_failed);
     fz_try(ctx) {
         raw = fz_load_outline(ctx, impl_->doc);
     }
     fz_catch(ctx) {
+        fill_caught(ctx, load_caught);
+        load_failed = 1;
         raw = nullptr;
     }
     // 获取保护：fz_try 已结束，守卫在 setjmp 之外构造；后续任何 C++ 异常（含
@@ -466,8 +698,28 @@ std::vector<model::OutlineNode> Document::outline() const
     detail::FzOwner<fz_outline, fz_drop_outline> root{ctx, raw};
     raw = nullptr;
     ::ofdium::testing::fault_point("engine.outline");
-    if (root.get() != nullptr) {
-        append_outline_nodes(ctx, impl_->doc, impl_->info.page_count, root.get(), out, 0);
+    if (load_failed != 0) {
+        const ofdium::ofdium_error_code code = detail::map_mupdf_error(
+            load_caught.code, load_caught.sys_errno, load_caught.message, OFDIUM_ERR_OPEN_PDF);
+        if (code == OFDIUM_ERR_OUT_OF_MEMORY) throw std::bad_alloc{};
+        std::string detail = caught_detail(load_caught);
+        if (detail.empty()) detail = "unknown MuPDF error";
+        diag.add("outline load failed: " + detail);
+    }
+    else if (root.get() != nullptr) {
+        append_outline_nodes(ctx, impl_->doc, impl_->info.page_count, root.get(), out, 0, diag);
+        if (diag.node_limit_hit) {
+            diag.add("outline truncated: node limit " + std::to_string(detail::kMaxOutlineNodes) +
+                     " reached; remaining bookmarks omitted");
+        }
+        if (diag.depth_truncated > 0) {
+            diag.add("outline truncated: depth limit " + std::to_string(detail::kMaxOutlineDepth) + " exceeded; " +
+                     std::to_string(diag.depth_truncated) + " subtree(s) omitted");
+        }
+        if (diag.resolve_failed > 0) {
+            diag.add("outline link resolution failed for " + std::to_string(diag.resolve_failed) +
+                     " bookmark(s): " + diag.first_resolve_error);
+        }
     }
     return out;
 }
@@ -475,28 +727,30 @@ std::vector<model::OutlineNode> Document::outline() const
 bool Document::page_box_pt(int page_index, double box[4], EngineError& error) const
 {
     fz_context* ctx = impl_->ctx;
-    char msg[512] = {};
-    PageOwner page{ctx, load_page_raw(ctx, impl_->doc, page_index, msg, sizeof(msg))};
+    CaughtMuPdfError load_caught;
+    PageOwner page{ctx, load_page_raw(ctx, impl_->doc, page_index, load_caught)};
     if (!page) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF, page_load_error_message(msg)};
+        error = EngineError{page_load_error_code(load_caught), page_load_error_message(load_caught, page_index)};
         return false;
     }
     fz_rect r{};
     fz_var(r);
     int bound_ok = 0;
     fz_var(bound_ok);
-    char caught[512] = {};
+    CaughtMuPdfError bound_caught;
     fz_try(ctx) {
         r = fz_bound_page(ctx, page.get());
         bound_ok = 1;
     }
     fz_catch(ctx) {
-        copy_caught_message(ctx, caught, sizeof(caught));
+        fill_caught(ctx, bound_caught);
     }
     if (bound_ok == 0) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF,
-                            "cannot bound page: " +
-                                (caught[0] != '\0' ? std::string(caught) : std::string("unknown MuPDF error"))};
+        const ofdium::ofdium_error_code code = detail::map_mupdf_error(
+            bound_caught.code, bound_caught.sys_errno, bound_caught.message, OFDIUM_ERR_OPEN_PDF);
+        std::string detail = caught_detail(bound_caught);
+        if (detail.empty()) detail = "unknown MuPDF error";
+        error = EngineError{code, "cannot bound page: " + detail + " (page=" + std::to_string(page_index) + ")"};
         return false;
     }
     const double w = static_cast<double>(r.x1) - static_cast<double>(r.x0);
@@ -516,10 +770,10 @@ bool Document::capture_page(int page_index, model::PageIR& out, EngineError& err
                             ofdium_font_policy font_policy, uint32_t max_ops_per_page) const
 {
     fz_context* ctx = impl_->ctx;
-    char load_msg[512] = {};
-    PageOwner page{ctx, load_page_raw(ctx, impl_->doc, page_index, load_msg, sizeof(load_msg))};
+    CaughtMuPdfError load_caught;
+    PageOwner page{ctx, load_page_raw(ctx, impl_->doc, page_index, load_caught)};
     if (!page) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF, page_load_error_message(load_msg)};
+        error = EngineError{page_load_error_code(load_caught), page_load_error_message(load_caught, page_index)};
         return false;
     }
     std::string capture_msg;
@@ -528,20 +782,63 @@ bool Document::capture_page(int page_index, model::PageIR& out, EngineError& err
     try {
         if (!detail::capture_page_impl(ctx, page.get(), out, capture_msg, font_policy, max_ops_per_page,
                                        impl_->cache)) {
-            error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot capture page: " + capture_msg};
+            // 捕获层返回文本而非 MuPDF 错误码：至少把其中的 OOM 提示映射为 OUT_OF_MEMORY，
+            // 其余保持既有 OPEN_PDF 语义并附加页序号诊断。
+            const ofdium::ofdium_error_code code =
+                detail::map_mupdf_error(FZ_ERROR_NONE, 0, capture_msg.c_str(), OFDIUM_ERR_OPEN_PDF);
+            error = EngineError{code, "cannot capture page: " + capture_msg + " (page=" +
+                                           std::to_string(page_index) + ")"};
             return false;
         }
     }
     catch (const std::bad_alloc&) {
-        error = EngineError{OFDIUM_ERR_OUT_OF_MEMORY, "out of memory while capturing page"};
+        error = EngineError{OFDIUM_ERR_OUT_OF_MEMORY,
+                            "out of memory while capturing page (page=" + std::to_string(page_index) + ")"};
         return false;
     }
     catch (const std::exception& e) {
-        error = EngineError{OFDIUM_ERR_INTERNAL, std::string("cannot capture page: ") + e.what()};
+        error = EngineError{OFDIUM_ERR_INTERNAL, std::string("cannot capture page: ") + e.what() + " (page=" +
+                                                       std::to_string(page_index) + ")"};
         return false;
     }
     catch (...) {
-        error = EngineError{OFDIUM_ERR_INTERNAL, "cannot capture page: internal error"};
+        error = EngineError{OFDIUM_ERR_INTERNAL,
+                            "cannot capture page: internal error (page=" + std::to_string(page_index) + ")"};
+        return false;
+    }
+    return true;
+}
+
+bool Document::capture_links(int page_index, model::PageIR& out, EngineError& error) const
+{
+    fz_context* ctx = impl_->ctx;
+    CaughtMuPdfError load_caught;
+    PageOwner page{ctx, load_page_raw(ctx, impl_->doc, page_index, load_caught)};
+    if (!page) {
+        error = EngineError{page_load_error_code(load_caught), page_load_error_message(load_caught, page_index)};
+        return false;
+    }
+    // 仅调用捕获助手的链接提取；非 OOM 的链接告警由助手写入 out.warnings，
+    // 页面加载失败/OOM/未预期异常在此转换为 EngineError 并返回 false。
+    try {
+        detail::capture_links_impl(ctx, page.get(), out);
+    }
+    catch (const std::bad_alloc&) {
+        error = EngineError{OFDIUM_ERR_OUT_OF_MEMORY,
+                            "out of memory while loading page links (page=" + std::to_string(page_index) + ")"};
+        return false;
+    }
+    catch (const std::exception& e) {
+        const ofdium::ofdium_error_code code =
+            detail::map_mupdf_error(FZ_ERROR_NONE, 0, e.what(), OFDIUM_ERR_INTERNAL);
+        error = EngineError{code, std::string(code == OFDIUM_ERR_OUT_OF_MEMORY ? "out of memory while loading page links: "
+                                                                                : "cannot load page links: ") +
+                                     e.what() + " (page=" + std::to_string(page_index) + ")"};
+        return false;
+    }
+    catch (...) {
+        error = EngineError{OFDIUM_ERR_INTERNAL,
+                            "cannot load page links: internal error (page=" + std::to_string(page_index) + ")"};
         return false;
     }
     return true;
@@ -551,10 +848,10 @@ namespace {
 
 // 渲染窄函数：MuPDF fz_try/fz_always/fz_catch 全部收敛在此，只操作平凡类型。
 // 成功时返回 fz_buffer 原始指针（所有权交给调用方用 FzOwner 持有）与像素尺寸；
-// 失败时返回 false 并写入 caught 文本，同时释放已分配的资源。
+// 失败时返回 false 并采样 MuPDF 错误码/errno/文本，同时释放已分配的资源。
 bool render_page_to_buffer(fz_context* ctx, fz_page* page, int dpi, ofdium_raster_format format,
                            int jpeg_quality, fz_buffer*& out_buf, unsigned char*& out_data, size_t& out_len,
-                           int& out_w, int& out_h, char* caught, size_t caught_size)
+                           int& out_w, int& out_h, CaughtMuPdfError& caught)
 {
     fz_pixmap* pix = nullptr;
     fz_device* dev = nullptr;
@@ -570,7 +867,7 @@ bool render_page_to_buffer(fz_context* ctx, fz_page* page, int dpi, ofdium_raste
     fz_var(len);
     fz_var(w);
     fz_var(h);
-    if (caught != nullptr && caught_size > 0) caught[0] = '\0';
+    caught = CaughtMuPdfError{};
     fz_try(ctx) {
         const fz_rect bounds = fz_bound_page(ctx, page);
         const float zoom = static_cast<float>(dpi) / 72.0f;
@@ -604,7 +901,8 @@ bool render_page_to_buffer(fz_context* ctx, fz_page* page, int dpi, ofdium_raste
         }
     }
     fz_catch(ctx) {
-        copy_caught_message(ctx, caught, caught_size);
+        // 必须在任何嵌套 fz_try 之前采样原始错误码/errno/文本（嵌套 catch 会覆盖错误栈）。
+        fill_caught(ctx, caught);
         if (dev != nullptr) {
             // 异常路径的 device 尚未 close：fz_do_catch 已弹出当前 try 状态，可安全使用
             // 独立 fz_try 关闭（fz_close_device 在 always 中禁用设备），避免
@@ -640,10 +938,10 @@ bool Document::render_page(int page_index, int dpi, ofdium_raster_format format,
                            model::RenderedImage& out, EngineError& error) const
 {
     fz_context* ctx = impl_->ctx;
-    char load_msg[512] = {};
-    PageOwner page{ctx, load_page_raw(ctx, impl_->doc, page_index, load_msg, sizeof(load_msg))};
+    CaughtMuPdfError load_caught;
+    PageOwner page{ctx, load_page_raw(ctx, impl_->doc, page_index, load_caught)};
     if (!page) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF, page_load_error_message(load_msg)};
+        error = EngineError{page_load_error_code(load_caught), page_load_error_message(load_caught, page_index)};
         return false;
     }
 
@@ -652,19 +950,25 @@ bool Document::render_page(int page_index, int dpi, ofdium_raster_format format,
     size_t raw_len = 0;
     int w = 0;
     int h = 0;
-    char caught[512] = {};
+    CaughtMuPdfError render_caught;
     const bool rendered = render_page_to_buffer(ctx, page.get(), dpi, format, jpeg_quality, raw_buf, raw_data,
-                                               raw_len, w, h, caught, sizeof(caught));
+                                               raw_len, w, h, render_caught);
     // 渲染窄函数已返回（无活动 setjmp），此时在 fz_try 之外接管 buffer。
     detail::FzOwner<fz_buffer, fz_drop_buffer> buf{ctx, raw_buf};
+    const std::string where = " (page=" + std::to_string(page_index) + ", dpi=" + std::to_string(dpi) +
+                              ", format=" + (format == OFDIUM_RASTER_JPEG ? std::string("jpeg") : std::string("png")) +
+                              ")";
     if (!rendered || !buf) {
-        error = EngineError{OFDIUM_ERR_INTERNAL,
-                            caught[0] != '\0' ? "page render failed: " + std::string(caught)
-                                              : std::string("page render produced empty image")};
+        // 回退/RASTER 渲染失败：显式携带页号、DPI、格式与 MuPDF 错误分类，错误码按 MuPDF 异常归类。
+        const ofdium::ofdium_error_code code = detail::map_mupdf_error(
+            render_caught.code, render_caught.sys_errno, render_caught.message, OFDIUM_ERR_INTERNAL);
+        std::string detail = caught_detail(render_caught);
+        if (detail.empty()) detail = "MuPDF returned no image";
+        error = EngineError{code, "page render failed" + where + ": " + detail};
         return false;
     }
     if (raw_data == nullptr || raw_len == 0) {
-        error = EngineError{OFDIUM_ERR_INTERNAL, "page render produced empty image"};
+        error = EngineError{OFDIUM_ERR_INTERNAL, "page render produced empty image" + where};
         return false;
     }
 

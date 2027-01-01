@@ -102,3 +102,20 @@ target_compile_options(ofdium_test_memory PRIVATE /W4 /WX /EHsc /permissive- /ut
 target_link_libraries(ofdium_test_memory PRIVATE OFDium psapi)
 add_test(NAME ofdium.memory COMMAND ofdium_test_memory WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 ofdium_copy_asan_runtime(ofdium_test_memory)
+
+# P1 黑盒契约回归：通过真实 DLL（ctypes）与 CLI 校验报告/结构/失败/取消/回退与自有特征样本。
+# 仅依赖 Python 标准库；工作目录放在当前构建目录下的独立子目录，不改动仓库其他位置。
+if(OFDIUM_PYTHON)
+    add_test(NAME ofdium.p1_contract
+        COMMAND "${OFDIUM_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/test_p1_contract.py"
+                --dll "$<TARGET_FILE:OFDium>"
+                --cli "$<TARGET_FILE:ofdium-cli>"
+                --data-dir "${CMAKE_CURRENT_SOURCE_DIR}/data"
+                --work-dir "${CMAKE_CURRENT_BINARY_DIR}/ofdium_p1_contract_tmp")
+endif()
+
+# 视觉度量门禁自测：Python -B 禁止写入 __pycache__，不改变既有测试注册。
+if(OFDIUM_PYTHON)
+    add_test(NAME ofdium.metrics_gate
+        COMMAND "${OFDIUM_PYTHON}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_metrics_gate.py")
+endif()

@@ -207,3 +207,12 @@ build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
 #### P4 渐变补充（D-41）
 
 - 新增 `radial_shading_eccentric.pdf`（径向渐变经旋转 30° + x 方向 1.5 倍非均匀缩放）：OFD 输出 `RadialShd Eccentricity="0.745356" Angle="150"` 且全矢量；zc310 渲染与 PDF 差异 **0.48% / MAE 0.49**（符合 PDF）；OFDRW 2.5.5 忽略椭圆参数差异 63.86% / MAE 21.45，记为参考渲染器局限。
+
+## 安全与质量治理 P1 回归（2027-01-01）
+
+本节以独立提交 `2a5a78b` 为安全治理 P0，对应 D-49～52，不替代前文产品阶段的历史结果。
+
+- MSVC v143 x64：Debug、Release、ASan 各通过 11/11 项 CTest；每种配置含 24 项 DLL 黑盒、24 项门禁用例及 351 项捕获检查。Debug 与 Release 的 `ofdium_test_memory --full` 均通过，额外并发复测各 480/480，句柄均为 59 → 59，工作目录清理成功。Debug CRT 净增 0 块、0 字节；预编译 SDK 不属于完整插桩范围。
+- Release，AUTO、150 DPI、通道阈值 16，XSD 与 zc310 strict 通过。固定 30 份、32 页对照 `out/metrics_phaseB/summary.json`，两阅读器的 `diff_ratio`、`mae` 共 128 项与基线相同。新增 7 份动态样本、7 页对照 P0 同机渲染，28 项中 20 项不变、8 项改善、0 项退化。两组均实际执行门禁，结果分别位于本机 `build/p1-final-fixed/summary.json`、`build/p1-final-shapes/summary.json`。
+- 非等比描边差异像素比（OFDRW / zc310）由 1.35% / 1.36% 降至 0.58% / 0.00%（四舍五入），斜切文字由 1.90% / 2.11% 降至 0.51% / 0.61%。不能据此认定所有阅读器均已达到低绝对误差：复合偶奇裁剪的 OFDRW 差异仍为 15.31%，普通渐变对照的 zc310 差异仍为 76.82%。
+- ABI v1 的 6 个导出保持不变；以上为本机回归结果，不是正式发布或覆盖全部 PDF 特性的保证。

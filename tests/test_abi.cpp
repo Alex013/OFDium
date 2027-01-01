@@ -8,12 +8,14 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -153,6 +155,209 @@ bool is_valid_utf8(const std::string& s)
         i += len;
     }
     return true;
+}
+
+
+struct LogEntry {
+    int level = 0;
+    std::string message;
+};
+
+struct LogCapture {
+    bool throw_std = false;
+    bool throw_non_std = false;
+    int calls = 0;
+    std::string joined;
+    std::vector<std::string> messages;
+    std::vector<LogEntry> entries;
+
+    bool has_at_level(ofdium_log_level level, const char* needle) const
+    {
+        for (const LogEntry& e : entries) {
+            if (e.level == static_cast<int>(level) && needle != nullptr &&
+                e.message.find(needle) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int count_at_level(ofdium_log_level level) const
+    {
+        int n = 0;
+        for (const LogEntry& e : entries) {
+            if (e.level == static_cast<int>(level)) ++n;
+        }
+        return n;
+    }
+};
+
+void OFDIUM_CALL log_capture_cb(ofdium_log_level level, const char* message, void* user)
+{
+    auto* log = static_cast<LogCapture*>(user);
+    if (log == nullptr) return;
+    ++log->calls;
+    if (message != nullptr) {
+        log->entries.push_back(LogEntry{static_cast<int>(level), message});
+        log->messages.emplace_back(message);
+        if (!log->joined.empty()) log->joined += "; ";
+        log->joined += message;
+    }
+    // 故意让异常穿越 C 回调边界，验证库内全部日志调用点都已隔离。
+    if (log->throw_std) throw std::runtime_error("log callback failure");
+    if (log->throw_non_std) throw 20260101;
+}
+
+struct ProgressThrowState {
+    int throw_stage = -1;
+    bool throw_non_std = false;
+    int calls = 0;
+};
+
+int OFDIUM_CALL progress_throw_cb(const ofdium_progress* p, void* user)
+{
+    auto* state = static_cast<ProgressThrowState*>(user);
+    if (p == nullptr || state == nullptr) return 1;
+    ++state->calls;
+    if (static_cast<int>(p->stage) == state->throw_stage) {
+        if (state->throw_non_std) throw 20260102;
+        throw std::runtime_error("progress callback failure");
+    }
+    return 0;
+}
+
+struct PageCancelState {
+    uint32_t cancel_index = 0;
+    int calls = 0;
+    bool cancelled = false;
+};
+
+int OFDIUM_CALL page_cancel_cb(const ofdium_progress* p, void* user)
+{
+    auto* state = static_cast<PageCancelState*>(user);
+    if (p == nullptr || state == nullptr) return 1;
+    ++state->calls;
+    if (p->stage == OFDIUM_STAGE_CONVERTING && p->page_index == state->cancel_index) {
+        state->cancelled = true;
+        return 1;
+    }
+    return 0;
+}
+
+std::string pdf_num(double v)
+{
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.3f", v);
+    std::string s(buf);
+    while (s.size() > 1 && s.back() == '0') s.pop_back();
+    if (!s.empty() && s.back() == '.') s.pop_back();
+    return s;
+}
+
+struct SimplePdfPage {
+    double width = 200.0;
+    double height = 200.0;
+    std::string content;
+    std::string uri;
+    double link_rect[4] = {10.0, 10.0, 80.0, 40.0};
+};
+
+// 生成最小合法 PDF（含正确 xref），用于构造大页面/多图元/链接组合的回归样本。
+std::string build_simple_pdf(const std::vector<SimplePdfPage>& pages)
+{
+    struct Entry {
+        int id;
+        std::string body;
+    };
+    std::vector<Entry> entries;
+    std::vector<int> page_ids(pages.size(), 0);
+    std::vector<int> content_ids(pages.size(), 0);
+    std::vector<int> annot_ids(pages.size(), 0);
+    int next = 3;
+    for (size_t i = 0; i < pages.size(); ++i) {
+        page_ids[i] = next++;
+        content_ids[i] = next++;
+        if (!pages[i].uri.empty()) annot_ids[i] = next++;
+    }
+    std::string kids;
+    for (size_t i = 0; i < page_ids.size(); ++i) {
+        if (i > 0) kids += " ";
+        kids += std::to_string(page_ids[i]) + " 0 R";
+    }
+    entries.push_back({1, "<< /Type /Catalog /Pages 2 0 R >>"});
+    entries.push_back({2, "<< /Type /Pages /Count " + std::to_string(pages.size()) + " /Kids [" + kids + "] >>"});
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const SimplePdfPage& p = pages[i];
+        std::string annots;
+        if (annot_ids[i] != 0) annots = " /Annots [" + std::to_string(annot_ids[i]) + " 0 R]";
+        entries.push_back({page_ids[i], "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + pdf_num(p.width) + " " +
+                                           pdf_num(p.height) + "] /Resources << >> /Contents " +
+                                           std::to_string(content_ids[i]) + " 0 R" + annots + " >>"});
+        entries.push_back({content_ids[i], "<< /Length " + std::to_string(p.content.size() + 1) +
+                                                " >>\nstream\n" + p.content + "\nendstream"});
+        if (annot_ids[i] != 0) {
+            entries.push_back({annot_ids[i], "<< /Type /Annot /Subtype /Link /Rect [" + pdf_num(p.link_rect[0]) + " " +
+                                                pdf_num(p.link_rect[1]) + " " + pdf_num(p.link_rect[2]) + " " +
+                                                pdf_num(p.link_rect[3]) + "] /Border [0 0 0] /A << /S /URI /URI (" +
+                                                p.uri + ") >> >>"});
+        }
+    }
+    std::string out = "%PDF-1.7\n";
+    std::vector<size_t> offsets(static_cast<size_t>(next), 0);
+    for (const Entry& e : entries) {
+        offsets[static_cast<size_t>(e.id)] = out.size();
+        out += std::to_string(e.id) + " 0 obj\n" + e.body + "\nendobj\n";
+    }
+    const size_t xref_off = out.size();
+    out += "xref\n0 " + std::to_string(next) + "\n";
+    out += "0000000000 65535 f \n";
+    for (int id = 1; id < next; ++id) {
+        char line[32];
+        std::snprintf(line, sizeof(line), "%010zu 00000 n \n", offsets[static_cast<size_t>(id)]);
+        out += line;
+    }
+    out += "trailer\n<< /Size " + std::to_string(next) + " /Root 1 0 R >>\nstartxref\n" +
+           std::to_string(xref_off) + "\n%%EOF\n";
+    return out;
+}
+
+
+std::string build_test_pdf(double w1, double h1, const char* c1, const char* u1 = "",
+                           double w2 = 0.0, double h2 = 0.0, const char* c2 = nullptr, const char* u2 = "")
+{
+    std::vector<SimplePdfPage> pages;
+    SimplePdfPage p1;
+    p1.width = w1;
+    p1.height = h1;
+    p1.content = c1 != nullptr ? c1 : "";
+    p1.uri = u1 != nullptr ? u1 : "";
+    pages.push_back(p1);
+    if (w2 > 0.0 && h2 > 0.0) {
+        SimplePdfPage p2;
+        p2.width = w2;
+        p2.height = h2;
+        p2.content = c2 != nullptr ? c2 : "";
+        p2.uri = u2 != nullptr ? u2 : "";
+        pages.push_back(p2);
+    }
+    return build_simple_pdf(pages);
+}
+
+// OFD 由本库 ZIP 写出：条目名在本地文件头中明文存储，可直接在原始字节中确认条目存在。
+bool zip_has_entry(const std::filesystem::path& path, const std::string& name)
+{
+    const std::vector<uint8_t> bytes = read_bytes(path);
+    return std::search(bytes.begin(), bytes.end(), name.begin(), name.end()) != bytes.end();
+}
+
+int count_ofdium_temp_files(const std::filesystem::path& dir)
+{
+    int count = 0;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().string().find(".ofdium.") != std::string::npos) ++count;
+    }
+    return count;
 }
 
 }  // namespace
@@ -413,6 +618,9 @@ int main()
         CHECK(vr.find("\"PATTERN\"") != std::string::npos);
         CHECK(vr.find("\"grade\": \"D\"") != std::string::npos);
         CHECK(vr.find("\"grade_counts\": { \"A\": 0, \"B\": 0, \"C\": 0, \"D\": 1 }") != std::string::npos);
+        // D-52：D 级失败页只计 pages_total、等级与原因，不计入三种产出模式。
+        CHECK(vr.find("\"pages_total\": 1, \"pages_vector\": 0") != std::string::npos);
+        CHECK(vr.find("\"pages_raster_fallback\": 0, \"pages_raster_forced\": 0") != std::string::npos);
     }
 
     // 5.1) 旋转页面/旋转文字/旋转图片走矢量（P2）。
@@ -518,6 +726,10 @@ int main()
             CHECK(vr.find("\"error\": \"UNSUPPORTED_FEATURE\"") != std::string::npos);
             CHECK(vr.find("\"" + std::string(reason) + "\"") != std::string::npos);
             CHECK(vr.find("\"grade\": \"D\"") != std::string::npos);
+            // D-52：D 级触发页保留原因与等级，但不计入三种产出模式计数。
+            CHECK(vr.find("\"pages_total\": 1, \"pages_vector\": 0") != std::string::npos);
+            CHECK(vr.find("\"pages_raster_fallback\": 0, \"pages_raster_forced\": 0") != std::string::npos);
+            CHECK(vr.find("\"grade_counts\": { \"A\": 0, \"B\": 0, \"C\": 0, \"D\": 1 }") != std::string::npos);
         };
         expect_auto_fallback("clip_degenerate", "COMPLEX_CLIP");
         expect_auto_fallback("stroke_shading_clip", "STROKE_CLIP");
@@ -892,6 +1104,497 @@ int main()
         std::memset(ok_buf, 'Z', sizeof(ok_buf));
         CHECK(convert(simple, work / "s08_ok.ofd", &good, nullptr, ok_buf, sizeof(ok_buf)) == OFDIUM_OK);
         CHECK(ok_buf[0] == '\0');
+    }
+
+
+    // 13) P1 R-01：报告写失败、日志/进度回调异常不得反转已提交的成功状态。
+    {
+        const std::filesystem::path dir = work / "r01";
+        std::filesystem::create_directories(dir);
+        ofdium_options opt;
+        ofdium_options_init(&opt);
+
+        // 报告路径被同名目录占用：报告写失败，但 OFD 已提交且返回 OK，日志告警。
+        {
+            const std::filesystem::path out = dir / "report_dir.ofd";
+            const std::filesystem::path report = report_for(out);
+            std::filesystem::create_directories(report);
+            LogCapture log;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_log = log_capture_cb;
+            cb.user_data = &log;
+            char err[512] = {0};
+            CHECK(convert(simple, out, &opt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(err[0] == '\0');
+            CHECK(starts_with_pk(out));
+            CHECK(log.calls > 0);
+            CHECK(log.joined.find("failed to write report") != std::string::npos);
+            CHECK(log.has_at_level(OFDIUM_LOG_WARNING, "failed to write report"));
+            CHECK(count_ofdium_temp_files(dir) == 0);
+        }
+
+        // 报告写失败 + 日志回调抛异常（std 与非 std）：仍返回 OK 且输出完整。
+        for (int variant = 0; variant < 2; ++variant) {
+            const std::filesystem::path out =
+                dir / (variant == 0 ? "report_dir_throw.ofd" : "report_dir_throw_ns.ofd");
+            const std::filesystem::path report = report_for(out);
+            std::filesystem::create_directories(report);
+            LogCapture log;
+            log.throw_std = variant == 0;
+            log.throw_non_std = variant != 0;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_log = log_capture_cb;
+            cb.user_data = &log;
+            char err[512] = {0};
+            CHECK(convert(simple, out, &opt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(err[0] == '\0');
+            CHECK(starts_with_pk(out));
+            CHECK(log.calls > 0);
+        }
+
+        // 成功路径上的日志回调抛异常（std / 非 std）：异常不得穿越回调，结果仍 OK。
+        for (int variant = 0; variant < 2; ++variant) {
+            const std::filesystem::path out =
+                dir / (variant == 0 ? "log_throw.ofd" : "log_throw_ns.ofd");
+            LogCapture log;
+            log.throw_std = variant == 0;
+            log.throw_non_std = variant != 0;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_log = log_capture_cb;
+            cb.user_data = &log;
+            char err[512] = {0};
+            CHECK(convert(simple, out, &opt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(err[0] == '\0');
+            CHECK(starts_with_pk(out));
+            CHECK(log.calls > 0);
+            CHECK(read_text(report_for(out)).find("\"error\": \"OK\"") != std::string::npos);
+        }
+
+        // 提交后 WRITING_REPORT 阶段：进度回调返回非 0 或抛异常（std / 非 std）都不得反转成功。
+        {
+            CancelState cancel_state;
+            cancel_state.cancel_stage = static_cast<int>(OFDIUM_STAGE_WRITING_REPORT);
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_progress = progress_cb;
+            cb.user_data = &cancel_state;
+            const std::filesystem::path out = dir / "write_report_cancel.ofd";
+            char err[512] = {0};
+            CHECK(convert(simple, out, &opt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(err[0] == '\0');
+            CHECK(cancel_state.cancelled);
+            CHECK(starts_with_pk(out));
+            CHECK(std::filesystem::exists(report_for(out)));
+        }
+        for (int variant = 0; variant < 2; ++variant) {
+            ProgressThrowState state;
+            state.throw_stage = static_cast<int>(OFDIUM_STAGE_WRITING_REPORT);
+            state.throw_non_std = variant != 0;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_progress = progress_throw_cb;
+            cb.user_data = &state;
+            const std::filesystem::path out =
+                dir / (variant == 0 ? "write_report_throw.ofd" : "write_report_throw_ns.ofd");
+            char err[512] = {0};
+            CHECK(convert(simple, out, &opt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(err[0] == '\0');
+            CHECK(state.calls > 0);
+            CHECK(starts_with_pk(out));
+            CHECK(read_text(report_for(out)).find("\"error\": \"OK\"") != std::string::npos);
+        }
+
+        // 提交前 CONVERTING 进度回调抛异常：视为取消，目标保持原状、报告记录 CANCELLED。
+        for (int variant = 0; variant < 2; ++variant) {
+            ProgressThrowState state;
+            state.throw_stage = static_cast<int>(OFDIUM_STAGE_CONVERTING);
+            state.throw_non_std = variant != 0;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_progress = progress_throw_cb;
+            cb.user_data = &state;
+            const std::filesystem::path out =
+                dir / (variant == 0 ? "convert_throw.ofd" : "convert_throw_ns.ofd");
+            write_text(out, "KEEP-ME");
+            char err[512] = {0};
+            CHECK(convert(simple, out, &opt, &cb, err, sizeof(err)) == OFDIUM_ERR_CANCELLED);
+            CHECK(read_text(out) == "KEEP-ME");
+            CHECK(read_text(report_for(out)).find("\"error\": \"CANCELLED\"") != std::string::npos);
+            CHECK(count_ofdium_temp_files(dir) == 0);
+        }
+
+        // 失败路径上的日志回调抛异常：返回真实失败码（不被改成 INTERNAL），报告仍正确。
+        {
+            const std::filesystem::path pattern = data_dir() / "pattern_fill.pdf";
+            ofdium_options vopt;
+            ofdium_options_init(&vopt);
+            vopt.mode = OFDIUM_MODE_VECTOR_ONLY;
+            for (int variant = 0; variant < 2; ++variant) {
+                LogCapture log;
+                log.throw_std = variant == 0;
+                log.throw_non_std = variant != 0;
+                ofdium_callbacks cb;
+                ofdium_callbacks_init(&cb);
+                cb.on_log = log_capture_cb;
+                cb.user_data = &log;
+                const std::filesystem::path out =
+                    dir / (variant == 0 ? "vector_log_throw.ofd" : "vector_log_throw_ns.ofd");
+                char err[512] = {0};
+                CHECK(convert(pattern, out, &vopt, &cb, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
+                CHECK(log.calls > 0);
+                CHECK(!std::filesystem::exists(out));
+                CHECK(read_text(report_for(out)).find("\"error\": \"UNSUPPORTED_FEATURE\"") != std::string::npos);
+            }
+        }
+    }
+
+    // 14) P1 R-03：精确区分解析、预算、I/O 等错误码，并给出回退失败诊断。
+    {
+        const std::filesystem::path dir = work / "r03";
+        std::filesystem::create_directories(dir);
+        char err[512] = {0};
+
+        // 损坏/非法 PDF：OPEN_PDF（不得归为 INTERNAL），仍写侧车报告。
+        const std::filesystem::path malformed = dir / "malformed.pdf";
+        write_text(malformed, "%PDF-1.7\nthis is not a valid pdf\n");
+        const std::filesystem::path mout = dir / "malformed.ofd";
+        CHECK(convert(malformed, mout, nullptr, nullptr, err, sizeof(err)) == OFDIUM_ERR_OPEN_PDF);
+        CHECK(err[0] != '\0');
+        CHECK(!std::filesystem::exists(mout));
+        CHECK(read_text(report_for(mout)).find("\"error\": \"OPEN_PDF\"") != std::string::npos);
+
+        // 强制 RASTER 大页 + 最小像素预算：BUDGET_EXCEEDED + RASTER_RENDER_FAILED 诊断。
+        const std::filesystem::path big = dir / "big_raster.pdf";
+        write_text(big, build_test_pdf(2000.0, 2000.0, "0 0 20 20 re f"));
+        ofdium_options ropt;
+        ofdium_options_init(&ropt);
+        ropt.mode = OFDIUM_MODE_RASTER;
+        ropt.fallback_dpi = 300;
+        ropt.max_raster_pixels = 1000000;
+        LogCapture rlog;
+        ofdium_callbacks rcb;
+        ofdium_callbacks_init(&rcb);
+        rcb.on_log = log_capture_cb;
+        rcb.user_data = &rlog;
+        const std::filesystem::path rout = dir / "big_raster.ofd";
+        CHECK(convert(big, rout, &ropt, &rcb, err, sizeof(err)) == OFDIUM_ERR_BUDGET_EXCEEDED);
+        CHECK(!std::filesystem::exists(rout));
+        const std::string rr = read_text(report_for(rout));
+        CHECK(rr.find("\"error\": \"BUDGET_EXCEEDED\"") != std::string::npos);
+        CHECK(rr.find("RASTER_RENDER_FAILED") != std::string::npos);
+        CHECK(rr.find("\"page\": 1") != std::string::npos);
+        CHECK(rlog.joined.find("RASTER_RENDER_FAILED") != std::string::npos);
+
+        // VECTOR_ONLY 超图元预算：BUDGET_EXCEEDED（不是 UNSUPPORTED_FEATURE）。
+        const std::filesystem::path tworect = dir / "two_rect.pdf";
+        write_text(tworect, build_test_pdf(200.0, 200.0, "0 0 20 20 re f\n30 30 20 20 re f"));
+        ofdium_options vopt;
+        ofdium_options_init(&vopt);
+        vopt.mode = OFDIUM_MODE_VECTOR_ONLY;
+        vopt.max_ops_per_page = 1;
+        LogCapture vlog;
+        ofdium_callbacks vcb;
+        ofdium_callbacks_init(&vcb);
+        vcb.on_log = log_capture_cb;
+        vcb.user_data = &vlog;
+        const std::filesystem::path vout = dir / "two_rect_vector.ofd";
+        CHECK(convert(tworect, vout, &vopt, &vcb, err, sizeof(err)) == OFDIUM_ERR_BUDGET_EXCEEDED);
+        CHECK(!std::filesystem::exists(vout));
+        const std::string vr = read_text(report_for(vout));
+        CHECK(vr.find("\"error\": \"BUDGET_EXCEEDED\"") != std::string::npos);
+        CHECK(vr.find("PAGE_BUDGET_EXCEEDED") != std::string::npos);
+        CHECK(vlog.joined.find("PAGE_BUDGET_EXCEEDED") != std::string::npos);
+        // D-52：VECTOR_ONLY 失败页为 D 级，计入 pages_total/grade/reason，不计入产出模式。
+        CHECK(vr.find("\"pages_total\": 1, \"pages_vector\": 0") != std::string::npos);
+        CHECK(vr.find("\"pages_raster_fallback\": 0, \"pages_raster_forced\": 0") != std::string::npos);
+        CHECK(vr.find("\"grade\": \"D\"") != std::string::npos);
+        CHECK(vr.find("\"grade_counts\": { \"A\": 0, \"B\": 0, \"C\": 0, \"D\": 1 }") != std::string::npos);
+    }
+
+    // 15) P1 R-04：所有回退/告警都有原因码、日志回调与报告记录。
+    {
+        const std::filesystem::path dir = work / "r04";
+        std::filesystem::create_directories(dir);
+        char err[512] = {0};
+        ofdium_options opt;
+        ofdium_options_init(&opt);
+
+        // AUTO 回退页：原因码进入报告，同时通过日志回调输出。
+        {
+            LogCapture log;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_log = log_capture_cb;
+            cb.user_data = &log;
+            const std::filesystem::path out = dir / "pattern_auto_log.ofd";
+            CHECK(convert(data_dir() / "pattern_fill.pdf", out, &opt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            const std::string r = read_text(report_for(out));
+            CHECK(r.find("\"PATTERN\": 1") != std::string::npos);
+            CHECK(log.joined.find("PATTERN") != std::string::npos);
+            CHECK(log.has_at_level(OFDIUM_LOG_WARNING, "PATTERN"));
+        }
+        // 捕获期告警 COLOR_CONVERTED：日志 + 报告。
+        {
+            LogCapture log;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_log = log_capture_cb;
+            cb.user_data = &log;
+            const std::filesystem::path out = dir / "cmyk_log.ofd";
+            CHECK(convert(data_dir() / "cmyk.pdf", out, &opt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(read_text(report_for(out)).find("COLOR_CONVERTED") != std::string::npos);
+            CHECK(log.joined.find("COLOR_CONVERTED") != std::string::npos);
+            CHECK(log.has_at_level(OFDIUM_LOG_WARNING, "COLOR_CONVERTED"));
+        }
+        // 字体系统引用告警：日志 + 报告。
+        {
+            LogCapture log;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_log = log_capture_cb;
+            cb.user_data = &log;
+            const std::filesystem::path out = dir / "simple_font_log.ofd";
+            CHECK(convert(simple, out, &opt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(read_text(report_for(out)).find("FONT_SYSTEM_REFERENCE") != std::string::npos);
+            CHECK(log.joined.find("FONT_SYSTEM_REFERENCE") != std::string::npos);
+            // 信息级记录：日志为 INFO、不得作为 WARNING（报告 warnings 仍保留该记录）。
+            CHECK(log.has_at_level(OFDIUM_LOG_INFO, "FONT_SYSTEM_REFERENCE"));
+            CHECK(!log.has_at_level(OFDIUM_LOG_WARNING, "FONT_SYSTEM_REFERENCE"));
+            CHECK(log.count_at_level(OFDIUM_LOG_WARNING) == 0);
+        }
+        // RASTER_DPI_CLAMPED：日志 + 报告。
+        {
+            ofdium_options copt;
+            ofdium_options_init(&copt);
+            copt.mode = OFDIUM_MODE_RASTER;
+            copt.fallback_dpi = 300;
+            copt.max_raster_pixels = 1000000;
+            LogCapture log;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_log = log_capture_cb;
+            cb.user_data = &log;
+            const std::filesystem::path out = dir / "clamp_log.ofd";
+            CHECK(convert(simple, out, &copt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(read_text(report_for(out)).find("RASTER_DPI_CLAMPED") != std::string::npos);
+            CHECK(log.joined.find("RASTER_DPI_CLAMPED") != std::string::npos);
+            CHECK(log.has_at_level(OFDIUM_LOG_INFO, "RASTER_DPI_CLAMPED"));
+            CHECK(!log.has_at_level(OFDIUM_LOG_WARNING, "RASTER_DPI_CLAMPED"));
+            CHECK(log.count_at_level(OFDIUM_LOG_WARNING) == 0);
+        }
+        // VECTOR_ONLY 失败页：原因码进入报告与日志。
+        {
+            ofdium_options vopt;
+            ofdium_options_init(&vopt);
+            vopt.mode = OFDIUM_MODE_VECTOR_ONLY;
+            LogCapture log;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_log = log_capture_cb;
+            cb.user_data = &log;
+            const std::filesystem::path out = dir / "pattern_vector_log.ofd";
+            CHECK(convert(data_dir() / "pattern_fill.pdf", out, &vopt, &cb, err, sizeof(err)) ==
+                  OFDIUM_ERR_UNSUPPORTED_FEATURE);
+            const std::string vr = read_text(report_for(out));
+            CHECK(vr.find("\"PATTERN\"") != std::string::npos);
+            CHECK(vr.find("\"pages_total\": 1, \"pages_vector\": 0") != std::string::npos);
+            CHECK(vr.find("\"pages_raster_fallback\": 0, \"pages_raster_forced\": 0") != std::string::npos);
+            CHECK(log.joined.find("PATTERN") != std::string::npos);
+            CHECK(log.has_at_level(OFDIUM_LOG_ERROR, "PATTERN"));
+        }
+    }
+
+    // 16) P1 V-06：强制 RASTER 与 AUTO 回退保留链接；书签截断显式诊断。
+    {
+        const std::filesystem::path dir = work / "v06";
+        std::filesystem::create_directories(dir);
+        char err[512] = {0};
+
+        // structure.pdf 强制 RASTER：两页链接注释均保留。
+        {
+            ofdium_options ropt;
+            ofdium_options_init(&ropt);
+            ropt.mode = OFDIUM_MODE_RASTER;
+            ropt.fallback_dpi = 72;
+            const std::filesystem::path out = dir / "structure_raster.ofd";
+            CHECK(convert(data_dir() / "structure.pdf", out, &ropt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(starts_with_pk(out));
+            CHECK(zip_has_entry(out, "Doc_0/Annotations/Page_0.xml"));
+            CHECK(zip_has_entry(out, "Doc_0/Annotations/Page_1.xml"));
+            CHECK(read_text(report_for(out)).find("\"pages_raster_forced\": 2") != std::string::npos);
+        }
+
+        // 带 URI 链接的页面：矢量、强制 RASTER、AUTO 回退三种输出都保留链接注释。
+        const std::filesystem::path linked = dir / "linked.pdf";
+        write_text(linked, build_test_pdf(200.0, 200.0, "0 0 20 20 re f\n30 30 20 20 re f", "https://example.com/ofdium-link"));
+        {
+            ofdium_options opt;
+            ofdium_options_init(&opt);
+            const std::filesystem::path out = dir / "linked_vector.ofd";
+            CHECK(convert(linked, out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(read_text(report_for(out)).find("\"mode\": \"vector\"") != std::string::npos);
+            CHECK(zip_has_entry(out, "Doc_0/Annotations/Page_0.xml"));
+        }
+        {
+            ofdium_options ropt;
+            ofdium_options_init(&ropt);
+            ropt.mode = OFDIUM_MODE_RASTER;
+            ropt.fallback_dpi = 72;
+            const std::filesystem::path out = dir / "linked_raster.ofd";
+            CHECK(convert(linked, out, &ropt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(starts_with_pk(out));
+            CHECK(zip_has_entry(out, "Doc_0/Annotations/Page_0.xml"));
+        }
+        {
+            ofdium_options fopt;
+            ofdium_options_init(&fopt);
+            fopt.max_ops_per_page = 1;
+            LogCapture log;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_log = log_capture_cb;
+            cb.user_data = &log;
+            const std::filesystem::path out = dir / "linked_fallback.ofd";
+            CHECK(convert(linked, out, &fopt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            const std::string r = read_text(report_for(out));
+            CHECK(r.find("\"mode\": \"raster_fallback\"") != std::string::npos);
+            CHECK(r.find("PAGE_BUDGET_EXCEEDED") != std::string::npos);
+            CHECK(zip_has_entry(out, "Doc_0/Annotations/Page_0.xml"));
+            CHECK(log.joined.find("PAGE_BUDGET_EXCEEDED") != std::string::npos);
+        }
+
+        // 书签截断：仅输出第 2 页时第 1 页书签被过滤，必须显式诊断（报告告警 + 日志）。
+        {
+            ofdium_options opt;
+            ofdium_options_init(&opt);
+            opt.first_page = 2;
+            opt.last_page = 2;
+            LogCapture log;
+            ofdium_callbacks cb;
+            ofdium_callbacks_init(&cb);
+            cb.on_log = log_capture_cb;
+            cb.user_data = &log;
+            const std::filesystem::path out = dir / "structure_p2_diag.ofd";
+            CHECK(convert(data_dir() / "structure.pdf", out, &opt, &cb, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(starts_with_pk(out));
+            const std::string r = read_text(report_for(out));
+            CHECK(r.find("MUPDF_WARNING") != std::string::npos);
+            CHECK(r.find("outline") != std::string::npos);
+            CHECK(log.joined.find("outline") != std::string::npos);
+        }
+        // 完整页范围无书签截断：不应产生 outline 诊断。
+        {
+            ofdium_options opt;
+            ofdium_options_init(&opt);
+            const std::filesystem::path out = dir / "structure_full.ofd";
+            CHECK(convert(data_dir() / "structure.pdf", out, &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+            CHECK(read_text(report_for(out)).find("outline") == std::string::npos);
+        }
+    }
+
+    // 17) P1 R-05：失败页统计、回退失败诊断、字体子集化报告准确。
+    {
+        const std::filesystem::path dir = work / "r05";
+        std::filesystem::create_directories(dir);
+        char err[512] = {0};
+
+        // 两页：第 1 页成功（1 图元）；第 2 页 2 图元超图元预算 -> AUTO 回退，但大页面超像素预算 -> 失败。
+        const std::filesystem::path pdf = dir / "partial_fail.pdf";
+        write_text(pdf, build_test_pdf(200.0, 200.0, "0 0 20 20 re f", "", 2000.0, 2000.0, "0 0 20 20 re f\n30 30 20 20 re f"));
+        ofdium_options opt;
+        ofdium_options_init(&opt);
+        opt.max_ops_per_page = 1;
+        opt.max_raster_pixels = 1000000;
+        opt.fallback_dpi = 300;
+        LogCapture log;
+        ofdium_callbacks cb;
+        ofdium_callbacks_init(&cb);
+        cb.on_log = log_capture_cb;
+        cb.user_data = &log;
+        const std::filesystem::path out = dir / "partial_fail.ofd";
+        write_text(out, "KEEP-ORIGINAL");
+        CHECK(convert(pdf, out, &opt, &cb, err, sizeof(err)) == OFDIUM_ERR_BUDGET_EXCEEDED);
+        CHECK(read_text(out) == "KEEP-ORIGINAL");
+        CHECK(err[0] != '\0');
+        CHECK(count_ofdium_temp_files(dir) == 0);
+        const std::string r = read_text(report_for(out));
+        CHECK(r.find("\"error\": \"BUDGET_EXCEEDED\"") != std::string::npos);
+        // 失败页（第 2 页）未完成，不进入 pages；第 1 页正常计入。
+        CHECK(r.find("\"pages_total\": 1, \"pages_vector\": 1") != std::string::npos);
+        CHECK(r.find("\"pages_raster_fallback\": 0") != std::string::npos);
+        CHECK(r.find("\"pages_written\": 0") != std::string::npos);
+        CHECK(r.find("\"byte_size\": 0") != std::string::npos);
+        CHECK(r.find("\"source_page\": 1") != std::string::npos);
+        CHECK(r.find("\"source_page\": 2") == std::string::npos);
+        // 回退原因与回退失败诊断均进入报告与日志。
+        CHECK(r.find("PAGE_BUDGET_EXCEEDED") != std::string::npos);
+        CHECK(r.find("RASTER_RENDER_FAILED") != std::string::npos);
+        CHECK(r.find("\"page\": 2") != std::string::npos);
+        CHECK(log.joined.find("PAGE_BUDGET_EXCEEDED") != std::string::npos);
+        CHECK(log.joined.find("RASTER_RENDER_FAILED") != std::string::npos);
+        CHECK(log.has_at_level(OFDIUM_LOG_WARNING, "PAGE_BUDGET_EXCEEDED"));
+        CHECK(log.has_at_level(OFDIUM_LOG_ERROR, "RASTER_RENDER_FAILED"));
+
+        // 取消发生在第 2 页开始：第 1 页已完成并计入 pages，第 2 页未完成不计入。
+        {
+            PageCancelState state;
+            state.cancel_index = 1;
+            ofdium_callbacks ccb;
+            ofdium_callbacks_init(&ccb);
+            ccb.on_progress = page_cancel_cb;
+            ccb.user_data = &state;
+            ofdium_options copt;
+            ofdium_options_init(&copt);
+            const std::filesystem::path cout = dir / "cancel_page2.ofd";
+            CHECK(convert(simple, cout, &copt, &ccb, err, sizeof(err)) == OFDIUM_ERR_CANCELLED);
+            CHECK(state.cancelled);
+            CHECK(!std::filesystem::exists(cout));
+            const std::string cr = read_text(report_for(cout));
+            CHECK(cr.find("\"error\": \"CANCELLED\"") != std::string::npos);
+            CHECK(cr.find("\"pages_total\": 1, \"pages_vector\": 1") != std::string::npos);
+            CHECK(cr.find("\"pages_written\": 0") != std::string::npos);
+        }
+
+        // 字体子集化成功：报告 subset=true，日志不得将其描述为程序不可用或保留整字体。
+        {
+            LogCapture flog;
+            ofdium_callbacks fcb;
+            ofdium_callbacks_init(&fcb);
+            fcb.on_log = log_capture_cb;
+            fcb.user_data = &flog;
+            ofdium_options fopt;
+            ofdium_options_init(&fopt);
+            const std::filesystem::path fout = dir / "embedded_subset.ofd";
+            CHECK(convert(data_dir() / "embedded_font.pdf", fout, &fopt, &fcb, err, sizeof(err)) == OFDIUM_OK);
+            const std::string fr = read_text(report_for(fout));
+            CHECK(fr.find("\"strategy\": \"embedded\"") != std::string::npos);
+            CHECK(fr.find("\"subset\": true") != std::string::npos);
+            CHECK(fr.find("FONT_SUBSET_FAILED") == std::string::npos);
+            CHECK(flog.joined.find("FONT_PROGRAM_UNUSABLE") == std::string::npos);
+            CHECK(flog.joined.find("FONT_SUBSET_FAILED") == std::string::npos);
+            CHECK(flog.joined.find("full program") == std::string::npos);
+            CHECK(flog.count_at_level(OFDIUM_LOG_WARNING) == 0);
+        }
+        // 嵌入程序不可用（裸 CFF）：报告 system_reference + subset=false，日志与报告记录 FONT_PROGRAM_UNUSABLE。
+        {
+            LogCapture ulog;
+            ofdium_callbacks ucb;
+            ofdium_callbacks_init(&ucb);
+            ucb.on_log = log_capture_cb;
+            ucb.user_data = &ulog;
+            ofdium_options uopt;
+            ofdium_options_init(&uopt);
+            const std::filesystem::path uout = dir / "cff_raw_log.ofd";
+            CHECK(convert(data_dir() / "cff_raw.pdf", uout, &uopt, &ucb, err, sizeof(err)) == OFDIUM_OK);
+            const std::string ur = read_text(report_for(uout));
+            CHECK(ur.find("\"strategy\": \"system_reference\", \"subset\": false") != std::string::npos);
+            CHECK(ur.find("FONT_PROGRAM_UNUSABLE") != std::string::npos);
+            CHECK(ulog.joined.find("FONT_PROGRAM_UNUSABLE") != std::string::npos);
+            CHECK(ulog.has_at_level(OFDIUM_LOG_WARNING, "FONT_PROGRAM_UNUSABLE"));
+        }
     }
 
     std::filesystem::remove_all(work, ec);
