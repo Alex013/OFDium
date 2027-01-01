@@ -192,6 +192,35 @@ int source_image_dpi_hint(const PageIR& page)
     return static_cast<int>(rounded);
 }
 
+// D-53：销毁容器元素并归还堆容量。clear() 只析构元素、保留缓冲，整页回退时仍会常驻。
+template <typename T>
+void release_vector(std::vector<T>& values) noexcept
+{
+    std::vector<T>().swap(values);
+}
+
+// 自动回退渲染前丢弃已失效的矢量绘制载荷：路径、文字、图片、渐变、绘制顺序与裁剪快照。
+// 只释放绘图数据与容量；链接、告警、回退原因、扫描标记与计数仍留在 PageIR 供报告/写出。
+// 不触碰文档级字体共享缓存：TextOp 中的 shared_ptr 只递减页面引用计数，缓存自身仍持有字体。
+void release_vector_payload(PageIR& page) noexcept
+{
+    release_vector(page.paths);
+    release_vector(page.texts);
+    release_vector(page.images);
+    release_vector(page.shadings);
+    release_vector(page.z_order);
+    release_vector(page.clip_sets);
+}
+
+// 预渲染观测值：矢量载荷容器的元素数与容量之和；全部释放后必须为 0。
+uint64_t vector_payload_residue(const PageIR& page) noexcept
+{
+    return static_cast<uint64_t>(page.paths.size() + page.paths.capacity() + page.texts.size() +
+                                 page.texts.capacity() + page.images.size() + page.images.capacity() +
+                                 page.shadings.size() + page.shadings.capacity() + page.z_order.size() +
+                                 page.z_order.capacity() + page.clip_sets.size() + page.clip_sets.capacity());
+}
+
 struct BudgetedRender {
     RenderedImage image;
     int dpi = 0;
@@ -854,6 +883,13 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
         log_fallback_reasons(callbacks, source_page_no, captured.fallback_reasons, OFDIUM_LOG_WARNING,
                              "full-page raster fallback required", vector_write_detail);
 
+        // D-53：渲染前释放失效矢量载荷（含容量），避免回退渲染期间整页路径/文字/图片/裁剪快照常驻。
+        // desired_dpi、链接、诊断与扫描件参数已提取或保留在 captured 中；渲染失败仍可写回退诊断。
+        // 链接随后整体移动到回退页，不复制整页 IR；文档字体缓存与提交后报告路径不受影响。
+        release_vector_payload(captured);
+        ::ofdium::testing::observe_point("pipeline.auto_pre_render_ir", vector_payload_residue(captured));
+        ::ofdium::testing::fault_point("pipeline.auto_pre_render");
+
         BudgetedRender rendered;
         ofdium_error_code render_code = OFDIUM_ERR_INTERNAL;
         std::string render_msg;
@@ -873,7 +909,7 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
         fallback_page.box_pt[3] = box_pt[3];
         fallback_page.width_mm = w_pt * kMmPerPt;
         fallback_page.height_mm = h_pt * kMmPerPt;
-        fallback_page.links = captured.links;
+        fallback_page.links = std::move(captured.links);
         make_full_page_image(fallback_page, std::move(rendered.image));
 
         ReportPage rp = make_report_page(out_idx, source_page_no, "raster_fallback", captured.scan_page,

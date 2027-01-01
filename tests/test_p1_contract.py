@@ -123,6 +123,24 @@ def need_eq(actual, expected, message: str) -> None:
         raise ContractError(f"{message}: expected {expected!r}, got {actual!r}")
 
 
+def public_header_version() -> tuple[str, str, int, int, int]:
+    """解析公开头文件版本宏，校验数值宏与 VERSION_STRING 一致（D-55 单一版本源）。"""
+    header = (REPO_ROOT / "include" / "ofdium" / "ofdium.h").read_text(encoding="utf-8")
+    abi_m = re.search(r"#define\s+OFDIUM_ABI_VERSION\s+(\d+)u?", header)
+    ver_m = re.search(r'#define\s+OFDIUM_VERSION_STRING\s+"([^"]+)"', header)
+    need(abi_m is not None, "OFDIUM_ABI_VERSION macro not found in public header")
+    need(ver_m is not None, "OFDIUM_VERSION_STRING macro not found in public header")
+    numeric: list[int] = []
+    for part in ("MAJOR", "MINOR", "PATCH"):
+        part_m = re.search(rf"#define\s+OFDIUM_VERSION_{part}\s+(\d+)u?", header)
+        need(part_m is not None, f"OFDIUM_VERSION_{part} macro not found in public header")
+        numeric.append(int(part_m.group(1)))
+    version = ver_m.group(1)
+    numeric_version = ".".join(str(v) for v in numeric)
+    need_eq(version, numeric_version, "OFDIUM_VERSION_STRING must match numeric macros")
+    return version, abi_m.group(1), numeric[0], numeric[1], numeric[2]
+
+
 # ---------------------------------------------------------------------------
 # C ABI 结构（布局按 docs/05 §2.2 冻结表；x64 下 56/32/12 字节）。
 # ---------------------------------------------------------------------------
@@ -246,6 +264,11 @@ class OfdiumDll:
         self.lib.ofdium_convert_file.restype = ctypes.c_int
         self.abi_version = int(self.lib.ofdium_abi_version())
         self.version = self.lib.ofdium_version_string().decode("utf-8")
+        header_version, header_abi, _, _, _ = public_header_version()
+        need_eq(header_version, "0.2.1", "D-55 public header version must align with Git tag v0.2.1")
+        need_eq(header_abi, "1", "D-55 ABI stays v1")
+        need_eq(self.version, header_version, "ofdium_version_string() must match public header")
+        need_eq(self.abi_version, int(header_abi), "ofdium_abi_version() must match public header")
         need_eq(ctypes.sizeof(OfdiumOptions), 56, "sizeof(ofdium_options) ABI")
         need_eq(ctypes.sizeof(OfdiumCallbacks), 32, "sizeof(ofdium_callbacks) ABI")
         need_eq(ctypes.sizeof(OfdiumProgress), 12, "sizeof(ofdium_progress) ABI")
@@ -873,7 +896,8 @@ def check_structure_metadata(pkg: OfdPackage) -> None:
     need_eq(pkg.info["mod_date"], "2024-06-07", "DocInfo ModDate")
     need_eq(pkg.info["keywords"], ["OFD", "PDF", "测试"], "DocInfo Keywords")
     need_eq(pkg.info["creator"], "OFDium", "DocInfo Creator")
-    need_eq(pkg.info["creator_version"], "0.1.0", "DocInfo CreatorVersion")
+    header_version, _, _, _, _ = public_header_version()
+    need_eq(pkg.info["creator_version"], header_version, "DocInfo CreatorVersion must match public header")
 
 
 def check_structure_full(pkg: OfdPackage) -> None:
@@ -1284,8 +1308,12 @@ def check_vector_only_consistency(ctx: Context, base_case: str, pdf: Path, auto_
 
 @case("abi_basics")
 def test_abi_basics(ctx: Context):
+    version, abi, major, minor, patch = public_header_version()
+    need_eq((major, minor, patch), (0, 2, 1), "D-55 numeric version macros")
+    need_eq(version, "0.2.1", "D-55 OFDIUM_VERSION_STRING")
+    need_eq(abi, "1", "D-55 OFDIUM_ABI_VERSION")
     need_eq(ctx.dll.abi_version, 1, "OFDIUM_ABI_VERSION")
-    need(ctx.dll.version != "", "version string must not be empty")
+    need_eq(ctx.dll.version, version, "ofdium_version_string() must match public header")
     for code, name in ERROR_NAMES.items():
         need_eq(ctx.dll.error_string(code), name, f"ofdium_error_string({code})")
     need_eq(ctx.dll.error_string(99), "UNKNOWN", "ofdium_error_string(invalid)")

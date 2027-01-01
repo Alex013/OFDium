@@ -148,14 +148,43 @@ constexpr size_t kClipMaxTotalPoints = 4096;  // 全部轮廓总点数上限（�
 constexpr size_t kClipMaxContours = 256;      // 偶奇裁剪轮廓数上限（计算前限制）
 constexpr int kClipMaxFlattenDepth = 16;
 
+enum class ClipNormalizeStatus { Ok, InvalidGeometry, BudgetExceeded };
+
+// 统一扣减接口：units 超过剩余预算时立即短路并清零剩余；已执行部分的扣减不回退。
+inline bool clip_consume_work(size_t& remaining, uint64_t units) noexcept
+{
+    if (units > static_cast<uint64_t>(remaining)) {
+        remaining = 0;
+        return false;
+    }
+    remaining -= static_cast<size_t>(units);
+    return true;
+}
+
 inline bool same_point(const FlatPoint& a, const FlatPoint& b, double eps = 1e-9) noexcept
 {
     return std::fabs(a.x - b.x) <= eps && std::fabs(a.y - b.y) <= eps;
 }
 
-inline void flatten_cubic_recursive(std::vector<FlatPoint>& poly, const FlatPoint& p0, const FlatPoint& p1,
-                                    const FlatPoint& p2, const FlatPoint& p3, int depth)
+// 追加展开点：先检查点数上限并预付 1 单位工作；触顶返回 BudgetExceeded，不再静默 push 近似点。
+inline ClipNormalizeStatus append_flat_point(std::vector<FlatPoint>& poly, const FlatPoint& p,
+                                             size_t& work_remaining)
 {
+    if (!poly.empty() && same_point(poly.back(), p)) return ClipNormalizeStatus::Ok;
+    if (poly.size() >= kClipMaxPoints) return ClipNormalizeStatus::BudgetExceeded;
+    if (!clip_consume_work(work_remaining, 1)) return ClipNormalizeStatus::BudgetExceeded;
+    poly.push_back(p);
+    return ClipNormalizeStatus::Ok;
+}
+
+// 三次贝塞尔展开：每层递归与每个输出点预先计费并立即短路。
+// 只有真正平坦（flat）才允许追加终点；深度耗尽仍未平坦、触点数上限或工作预算不足
+// 均返回 BudgetExceeded（内部预算，由调用方走 PAGE_BUDGET_EXCEEDED，不得近似成功）。
+inline ClipNormalizeStatus flatten_cubic_recursive(std::vector<FlatPoint>& poly, const FlatPoint& p0,
+                                                   const FlatPoint& p1, const FlatPoint& p2,
+                                                   const FlatPoint& p3, int depth, size_t& work_remaining)
+{
+    if (!clip_consume_work(work_remaining, 1)) return ClipNormalizeStatus::BudgetExceeded;
     const double dx = p3.x - p0.x;
     const double dy = p3.y - p0.y;
     const double len = std::hypot(dx, dy);
@@ -169,67 +198,91 @@ inline void flatten_cubic_recursive(std::vector<FlatPoint>& poly, const FlatPoin
         flat = std::hypot(p1.x - p0.x, p1.y - p0.y) <= kClipFlatnessMm &&
                std::hypot(p2.x - p0.x, p2.y - p0.y) <= kClipFlatnessMm;
     }
-    if (flat || depth >= kClipMaxFlattenDepth || poly.size() >= kClipMaxPoints) {
-        if (poly.empty() || !same_point(poly.back(), p3)) poly.push_back(p3);
-        return;
-    }
+    if (flat) return append_flat_point(poly, p3, work_remaining);
+    if (depth >= kClipMaxFlattenDepth) return ClipNormalizeStatus::BudgetExceeded;
+    if (poly.size() >= kClipMaxPoints) return ClipNormalizeStatus::BudgetExceeded;
+
     const FlatPoint q0{p0.x + 0.5 * (p1.x - p0.x), p0.y + 0.5 * (p1.y - p0.y)};
     const FlatPoint q1{p1.x + 0.5 * (p2.x - p1.x), p1.y + 0.5 * (p2.y - p1.y)};
     const FlatPoint q2{p2.x + 0.5 * (p3.x - p2.x), p2.y + 0.5 * (p3.y - p2.y)};
     const FlatPoint r0{q0.x + 0.5 * (q1.x - q0.x), q0.y + 0.5 * (q1.y - q0.y)};
     const FlatPoint r1{q1.x + 0.5 * (q2.x - q1.x), q1.y + 0.5 * (q2.y - q1.y)};
     const FlatPoint s{r0.x + 0.5 * (r1.x - r0.x), r0.y + 0.5 * (r1.y - r0.y)};
-    flatten_cubic_recursive(poly, p0, q0, r0, s, depth + 1);
-    flatten_cubic_recursive(poly, s, r1, q2, p3, depth + 1);
+    const ClipNormalizeStatus left =
+        flatten_cubic_recursive(poly, p0, q0, r0, s, depth + 1, work_remaining);
+    if (left != ClipNormalizeStatus::Ok) return left;
+    return flatten_cubic_recursive(poly, s, r1, q2, p3, depth + 1, work_remaining);
 }
 
-inline bool parse_clip_contours(const std::vector<model::PathCmd>& cmds, std::vector<ClipContour>& out)
+// 带预算的轮廓解析：逐命令、逐点、逐展开递归计费并在首次越限时立即短路；
+// 轮廓数/点数上限与工作预算不足统一归为 BudgetExceeded，真实几何/命令非法归为
+// InvalidGeometry。失败时此前已执行步骤的预算扣减保留（失败也计费）。
+inline ClipNormalizeStatus parse_clip_contours_checked(const std::vector<model::PathCmd>& cmds,
+                                                       std::vector<ClipContour>& out,
+                                                       size_t& work_remaining)
 {
     out.clear();
     size_t total_points = 0;
     for (const model::PathCmd& c : cmds) {
+        // 每条命令先计费：预算不足立即短路，已扣减工作不复原。
+        if (!clip_consume_work(work_remaining, 1)) return ClipNormalizeStatus::BudgetExceeded;
         if (c.op == 'M') {
-            // 计算（自交/相交/包含/反向）前先限制轮廓数，避免超大多子路径裁剪拖垮 CPU/内存。
-            if (out.size() >= kClipMaxContours) return false;
+            // 计算（自交/相交/包含/反向）前先限制轮廓数，越限属于内部预算而非几何失败。
+            if (out.size() >= kClipMaxContours) return ClipNormalizeStatus::BudgetExceeded;
+            if (total_points >= kClipMaxTotalPoints) return ClipNormalizeStatus::BudgetExceeded;
+            if (!clip_consume_work(work_remaining, 1)) return ClipNormalizeStatus::BudgetExceeded;
             ClipContour contour;
             contour.cmds.push_back(c);
             contour.poly.push_back(FlatPoint{c.p[0], c.p[1]});
             ++total_points;
-            if (total_points > kClipMaxTotalPoints) return false;
             out.push_back(std::move(contour));
         }
         else if (c.op == 'L' || c.op == 'B') {
-            if (out.empty()) return false;
+            if (out.empty()) return ClipNormalizeStatus::InvalidGeometry;
             ClipContour& cur = out.back();
             cur.cmds.push_back(c);
             if (c.op == 'L') {
                 const FlatPoint p{c.p[0], c.p[1]};
                 if (cur.poly.empty() || !same_point(cur.poly.back(), p)) {
+                    if (cur.poly.size() >= kClipMaxPoints || total_points >= kClipMaxTotalPoints) {
+                        return ClipNormalizeStatus::BudgetExceeded;
+                    }
+                    if (!clip_consume_work(work_remaining, 1)) return ClipNormalizeStatus::BudgetExceeded;
                     cur.poly.push_back(p);
                     ++total_points;
                 }
             }
             else {
-                if (cur.poly.empty()) return false;
+                if (cur.poly.empty()) return ClipNormalizeStatus::InvalidGeometry;
                 const FlatPoint prev = cur.poly.back();
                 const FlatPoint p1{c.p[0], c.p[1]};
                 const FlatPoint p2{c.p[2], c.p[3]};
                 const FlatPoint p3{c.p[4], c.p[5]};
                 const size_t before = cur.poly.size();
-                flatten_cubic_recursive(cur.poly, prev, p1, p2, p3, 0);
-                total_points += cur.poly.size() - before;
+                const ClipNormalizeStatus flat_status =
+                    flatten_cubic_recursive(cur.poly, prev, p1, p2, p3, 0, work_remaining);
+                if (flat_status != ClipNormalizeStatus::Ok) return flat_status;
+                const size_t added = cur.poly.size() - before;
+                // 展开点数费用已由 flatten 逐点扣除；此处只做总点数上限分类。
+                if (added > kClipMaxTotalPoints - total_points) return ClipNormalizeStatus::BudgetExceeded;
+                total_points += added;
             }
-            if (cur.poly.size() > kClipMaxPoints || total_points > kClipMaxTotalPoints) return false;
+            if (cur.poly.size() > kClipMaxPoints) return ClipNormalizeStatus::BudgetExceeded;
         }
         else if (c.op == 'C') {
-            if (out.empty()) return false;
+            if (out.empty()) return ClipNormalizeStatus::InvalidGeometry;
             out.back().closed = true;
             out.back().cmds.push_back(c);
         }
         else {
-            return false;
+            return ClipNormalizeStatus::InvalidGeometry;
         }
     }
+    if (out.empty()) return ClipNormalizeStatus::InvalidGeometry;
+    // 面积计算逐轮廓/逐点预付费，失败同样保留已扣减工作。
+    size_t point_count = 0;
+    for (const ClipContour& cnt : out) point_count += cnt.poly.size();
+    if (!clip_consume_work(work_remaining, point_count)) return ClipNormalizeStatus::BudgetExceeded;
     for (ClipContour& cnt : out) {
         while (cnt.poly.size() > 1 && same_point(cnt.poly.front(), cnt.poly.back())) {
             cnt.poly.pop_back();
@@ -245,7 +298,13 @@ inline bool parse_clip_contours(const std::vector<model::PathCmd>& cmds, std::ve
         }
         cnt.area2 = area2;
     }
-    return !out.empty();
+    return ClipNormalizeStatus::Ok;
+}
+
+inline bool parse_clip_contours(const std::vector<model::PathCmd>& cmds, std::vector<ClipContour>& out)
+{
+    size_t unlimited = std::numeric_limits<size_t>::max();
+    return parse_clip_contours_checked(cmds, out, unlimited) == ClipNormalizeStatus::Ok;
 }
 
 inline std::vector<model::PathCmd> reverse_contour(const ClipContour& c)
@@ -456,10 +515,21 @@ inline PointLocation locate_point_in_contour(const FlatPoint& p, const ClipConto
     return inside ? PointLocation::Inside : PointLocation::Outside;
 }
 
-inline bool normalize_even_odd_clip(std::vector<model::PathCmd>& cmds)
+// 带预算的偶奇裁剪归一化：work_remaining 为调用方剩余工作量，按确定性单位扣减
+// （逐命令/逐点/展平递归/轮廓自交检查 n^2/轮廓对 bbox 与线段对比较/包含判定）。预算不足或
+// 内部上限（轮廓数、点数、深度耗尽未平坦）返回 BudgetExceeded；真实几何非法返回 InvalidGeometry。
+inline ClipNormalizeStatus normalize_even_odd_clip_checked(std::vector<model::PathCmd>& cmds,
+                                                            size_t& work_remaining)
 {
+    // 统一扣减入口：与 clip_consume_work 同义，供后续几何步骤局部使用。
+    auto consume = [&work_remaining](uint64_t units) noexcept -> bool {
+        return clip_consume_work(work_remaining, units);
+    };
+
+    // 解析/展平由 checked 版本逐命令、逐点、逐递归计费，失败也保留已扣减工作。
     std::vector<ClipContour> contours;
-    if (!parse_clip_contours(cmds, contours)) return false;
+    const ClipNormalizeStatus parse_status = parse_clip_contours_checked(cmds, contours, work_remaining);
+    if (parse_status != ClipNormalizeStatus::Ok) return parse_status;
 
     // 先对全部有面积的轮廓做自交/折返检查；自交轮廓即使总面积为 0（如对称 8 字）
     // 也不能按面积符号简单定向，必须显式失败。
@@ -468,17 +538,24 @@ inline bool normalize_even_odd_clip(std::vector<model::PathCmd>& cmds)
     for (size_t i = 0; i < contours.size(); ++i) {
         ClipContour& c = contours[i];
         if (c.poly.size() < 3) continue;
-        if (!contour_is_simple(c)) return false;
+        // contour_is_simple 为 O(n^2) 线段对检查，先按最坏规模计费再执行。
+        const uint64_t n = static_cast<uint64_t>(c.poly.size());
+        if (!consume(n * n)) return ClipNormalizeStatus::BudgetExceeded;
+        if (!contour_is_simple(c)) return ClipNormalizeStatus::InvalidGeometry;
         if (std::fabs(c.area2) <= kAreaEps) continue;
         active.push_back(i);
     }
-    if (active.empty()) return false;
+    if (active.empty()) return ClipNormalizeStatus::InvalidGeometry;
 
     // 任意两个有效轮廓不得相交或接触，否则包含关系不是“全部在内或全部在外”。
     for (size_t ai = 0; ai < active.size(); ++ai) {
         const ClipContour& a = contours[active[ai]];
         for (size_t bi = ai + 1; bi < active.size(); ++bi) {
             const ClipContour& b = contours[active[bi]];
+            const uint64_t na = static_cast<uint64_t>(a.poly.size());
+            const uint64_t nb = static_cast<uint64_t>(b.poly.size());
+            // bbox 计算与（可能执行的）线段对比较均先计费，避免超预算长循环。
+            if (!consume(na + nb)) return ClipNormalizeStatus::BudgetExceeded;
             double abox[4] = {a.poly[0].x, a.poly[0].y, a.poly[0].x, a.poly[0].y};
             double bbox[4] = {b.poly[0].x, b.poly[0].y, b.poly[0].x, b.poly[0].y};
             for (const FlatPoint& p : a.poly) {
@@ -497,13 +574,16 @@ inline bool normalize_even_odd_clip(std::vector<model::PathCmd>& cmds)
                 bbox[3] < abox[1] - 1e-9) {
                 continue;
             }
+            if (!consume(na * nb)) return ClipNormalizeStatus::BudgetExceeded;
             for (size_t i = 0; i < a.poly.size(); ++i) {
                 const FlatPoint& a0 = a.poly[i];
                 const FlatPoint& a1 = a.poly[(i + 1) % a.poly.size()];
                 for (size_t j = 0; j < b.poly.size(); ++j) {
                     const FlatPoint& b0 = b.poly[j];
                     const FlatPoint& b1 = b.poly[(j + 1) % b.poly.size()];
-                    if (segments_intersect_or_touch(a0, a1, b0, b1)) return false;
+                    if (segments_intersect_or_touch(a0, a1, b0, b1)) {
+                        return ClipNormalizeStatus::InvalidGeometry;
+                    }
                 }
             }
         }
@@ -515,22 +595,37 @@ inline bool normalize_even_odd_clip(std::vector<model::PathCmd>& cmds)
         int depth = 0;
         for (size_t other : active) {
             if (other == idx) continue;
+            // 每次包含判定 O(other.poly.size())，逐次计费。
+            if (!consume(static_cast<uint64_t>(contours[other].poly.size()))) {
+                return ClipNormalizeStatus::BudgetExceeded;
+            }
             const PointLocation loc0 = locate_point_in_contour(c.poly.front(), contours[other]);
-            if (loc0 == PointLocation::Boundary) return false;
+            if (loc0 == PointLocation::Boundary) return ClipNormalizeStatus::InvalidGeometry;
             if (c.poly.size() > 1) {
+                if (!consume(static_cast<uint64_t>(contours[other].poly.size()))) {
+                    return ClipNormalizeStatus::BudgetExceeded;
+                }
                 const PointLocation loc1 = locate_point_in_contour(c.poly[1], contours[other]);
-                if (loc1 == PointLocation::Boundary) return false;
-                if (loc0 != loc1) return false;
+                if (loc1 == PointLocation::Boundary) return ClipNormalizeStatus::InvalidGeometry;
+                if (loc0 != loc1) return ClipNormalizeStatus::InvalidGeometry;
             }
             if (loc0 == PointLocation::Inside) ++depth;
         }
         const bool reverse = c.area2 > 0.0 ? (depth % 2 == 1) : (depth % 2 == 0);
+        if (!consume(static_cast<uint64_t>(c.cmds.size()))) return ClipNormalizeStatus::BudgetExceeded;
         const std::vector<model::PathCmd> piece = reverse ? reverse_contour(c) : c.cmds;
         normalized.insert(normalized.end(), piece.begin(), piece.end());
     }
-    if (normalized.empty()) return false;
+    if (normalized.empty()) return ClipNormalizeStatus::InvalidGeometry;
     cmds = std::move(normalized);
-    return true;
+    return ClipNormalizeStatus::Ok;
+}
+
+// 兼容既有调用：不设工作量上限，仅返回是否归一化成功。
+inline bool normalize_even_odd_clip(std::vector<model::PathCmd>& cmds)
+{
+    size_t unlimited = std::numeric_limits<size_t>::max();
+    return normalize_even_odd_clip_checked(cmds, unlimited) == ClipNormalizeStatus::Ok;
 }
 
 }  // namespace ofdium::engine::detail

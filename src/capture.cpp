@@ -1,6 +1,7 @@
 // MuPDF 自定义设备：把页面绘制事件归一化为与引擎无关的 model::PageIR。
 #include "capture_internal.h"
 
+#include "capture_clip.h"
 #include "capture_safe.h"
 #include "fz_owner.h"
 #include "model.h"
@@ -49,11 +50,18 @@ struct CaptureFailure {
     char message[256] = {};
 };
 
+// 裁剪栈帧：对应 MuPDF 的一次 clip 压栈；prev_node 记录压栈前共享节点索引用于 O(1) 弹栈恢复。
+// 软图片蒙版仅由当前栈帧持有，出栈即释放 shared_ptr 并归还累计字节。
+struct ClipFrame {
+    int prev_node = -1;
+    bool supported = false;
+    std::shared_ptr<SoftMask> mask;
+};
+
 // 非平凡 C++ 状态放在独立对象里，不放进由 MuPDF calloc 分配的 CaptureDevice。
 struct CaptureState {
-    std::vector<ClipPath> clip_stack;
-    std::vector<bool> clip_supported;
-    std::vector<std::shared_ptr<SoftMask>> clip_masks;  // 与 clip_supported 对齐；软图片掩码裁剪
+    std::vector<ClipFrame> clip_stack;
+    ClipBudget clip_budget;
     std::map<std::string, CapturedFontInfo> fonts;
     CaptureFailure failure;
 };
@@ -152,20 +160,72 @@ double mm_y(const CaptureDevice* dev, double y)
     return (y - dev->origin_y) * kMmPerPt;
 }
 
-void update_clip_snapshot(CaptureDevice* dev)
+// 裁剪预算超限：沿用 PageIR::budget_exceeded 与稳定回退码 PAGE_BUDGET_EXCEEDED，
+// 并附可诊断 warning。此函数不加 noexcept：诊断写入的分配失败应作为真实 OOM
+// 由 run_device_callback 记录为 BadAlloc 并最终抛 bad_alloc，不得降级为普通错误。
+void mark_clip_budget_exceeded(CaptureDevice* dev, const char* detail)
 {
-    if (dev->state->clip_stack.empty()) {
-        dev->current_clip_set = -1;
-        return;
+    if (dev == nullptr || dev->page == nullptr) return;
+    PageIR& page = *dev->page;
+    if (page.budget_exceeded) return;
+    page.budget_exceeded = true;
+    page.add_fallback(reason::kPageBudgetExceeded);
+    page.add_warning(reason::kPageBudgetExceeded, detail != nullptr ? detail : "clip budget exceeded");
+}
+
+// 计算当前有效裁剪链（从根到 clip_set）的路径命令总数；饱和到上限，防止中间值溢出。
+// 节点约定 parent < 当前索引；遇到损坏/成环链立即停止，避免无限循环。
+size_t clip_chain_cmds(const PageIR& page, int clip_set) noexcept
+{
+    size_t total = 0;
+    int cur = clip_set;
+    size_t steps = 0;
+    while (cur >= 0 && static_cast<size_t>(cur) < page.clip_sets.size() && steps < kMaxClipNodesPerPage) {
+        const ClipNode& node = page.clip_sets[static_cast<size_t>(cur)];
+        const size_t n = node.path.cmds.size();
+        if (total >= kMaxClipEffectiveCmdsPerPage || n > kMaxClipEffectiveCmdsPerPage - total) {
+            return kMaxClipEffectiveCmdsPerPage;
+        }
+        total += n;
+        if (node.parent >= cur) break;
+        cur = node.parent;
+        ++steps;
     }
-    dev->page->clip_sets.push_back(dev->state->clip_stack);
-    dev->current_clip_set = static_cast<int>(dev->page->clip_sets.size()) - 1;
+    return total;
+}
+
+// 逐图元记账：每个写出图元按当前有效裁剪链命令总数累计，限制单页 XML 的 Clips 展开规模。
+// 未处于裁剪中时不计费；返回 false 表示已标记预算超限回退，调用方不得继续记录该图元。
+bool account_clip_reference(CaptureDevice* dev)
+{
+    if (dev == nullptr || dev->page == nullptr) return false;
+    if (dev->page->budget_exceeded) return false;
+    if (dev->current_clip_set < 0) return true;
+    const size_t chain = clip_chain_cmds(*dev->page, dev->current_clip_set);
+    if (!dev->state->clip_budget.consume_clip_reference(chain)) {
+        mark_clip_budget_exceeded(dev, "effective clip chain command budget exceeded");
+        return false;
+    }
+    return true;
 }
 
 // 偶奇裁剪归一化实现位于 capture_geometry.h（纯几何、可单元测试）。
 
 void push_supported_clip(CaptureDevice* dev, std::vector<PathCmd>&& cmds, const double bbox[4], bool even_odd)
 {
+    CaptureState& st = *dev->state;
+    PageIR& page = *dev->page;
+    if (page.budget_exceeded) return;
+    if (!st.clip_budget.check_depth(st.clip_stack.size())) {
+        mark_clip_budget_exceeded(dev, "clip stack depth limit 256 exceeded");
+        return;
+    }
+    // 仅登记共享节点（命令数已在遍历时统一计费一次，避免成功路径双扣）；
+    // 父索引共享避免深层/重复压栈的平方复制。
+    if (!st.clip_budget.try_count_node()) {
+        mark_clip_budget_exceeded(dev, "clip node budget exceeded");
+        return;
+    }
     ClipPath cp;
     cp.cmds = std::move(cmds);
     cp.even_odd = even_odd;
@@ -173,37 +233,66 @@ void push_supported_clip(CaptureDevice* dev, std::vector<PathCmd>&& cmds, const 
     cp.bbox[1] = bbox[1];
     cp.bbox[2] = bbox[2];
     cp.bbox[3] = bbox[3];
-    dev->state->clip_stack.push_back(std::move(cp));
-    dev->state->clip_supported.push_back(true);
-    dev->state->clip_masks.push_back(nullptr);
-    dev->page->counts.clips++;
-    update_clip_snapshot(dev);
+    ClipNode node;
+    node.parent = dev->current_clip_set;
+    node.path = std::move(cp);
+    page.clip_sets.push_back(std::move(node));
+    const int index = static_cast<int>(page.clip_sets.size()) - 1;
+    ClipFrame frame;
+    frame.prev_node = dev->current_clip_set;
+    frame.supported = true;
+    st.clip_stack.push_back(std::move(frame));
+    dev->current_clip_set = index;
+    page.counts.clips++;
 }
 
 void push_unsupported_clip(CaptureDevice* dev, const char* reason, bool stroke, bool text, bool image)
 {
-    dev->state->clip_supported.push_back(false);
-    dev->state->clip_masks.push_back(nullptr);
-    dev->page->counts.clips++;
-    if (stroke) dev->page->counts.stroke_clips++;
-    if (text) dev->page->counts.text_clips++;
-    if (image) dev->page->counts.image_clips++;
-    dev->page->add_fallback(reason);
+    CaptureState& st = *dev->state;
+    PageIR& page = *dev->page;
+    if (page.budget_exceeded) return;
+    if (!st.clip_budget.check_depth(st.clip_stack.size())) {
+        mark_clip_budget_exceeded(dev, "clip stack depth limit 256 exceeded");
+        return;
+    }
+    ClipFrame frame;
+    frame.prev_node = dev->current_clip_set;
+    frame.supported = false;
+    st.clip_stack.push_back(std::move(frame));
+    page.counts.clips++;
+    if (stroke) page.counts.stroke_clips++;
+    if (text) page.counts.text_clips++;
+    if (image) page.counts.image_clips++;
+    page.add_fallback(reason);
+}
+
+// 软图片蒙版裁剪：登记一个不改变共享裁剪节点的栈帧，并持有蒙版直至弹栈归还。
+void push_mask_clip(CaptureDevice* dev, std::shared_ptr<SoftMask> mask)
+{
+    CaptureState& st = *dev->state;
+    PageIR& page = *dev->page;
+    ClipFrame frame;
+    frame.prev_node = dev->current_clip_set;
+    frame.supported = false;
+    frame.mask = std::move(mask);
+    st.clip_stack.push_back(std::move(frame));
+    page.counts.clips++;
+    page.counts.image_clips++;
 }
 
 std::vector<std::shared_ptr<SoftMask>> active_soft_masks(const CaptureDevice* dev)
 {
     std::vector<std::shared_ptr<SoftMask>> out;
-    for (const auto& m : dev->state->clip_masks) {
-        if (m != nullptr) out.push_back(m);
+    for (const ClipFrame& frame : dev->state->clip_stack) {
+        if (frame.mask != nullptr) out.push_back(frame.mask);
     }
     return out;
 }
 
 bool has_active_soft_mask(const CaptureDevice* dev) noexcept
 {
-    for (const auto& m : dev->state->clip_masks) {
-        if (m != nullptr) return true;
+    for (const ClipFrame& frame : dev->state->clip_stack) {
+        if (frame.mask != nullptr) return true;
     }
     return false;
 }
@@ -304,6 +393,8 @@ struct PathWalkCtx {
     fz_matrix ctm;
     const CaptureDevice* dev;
     std::vector<PathCmd>* cmds;
+    size_t max_cmds = 0;  // 0 不限制；裁剪路径用剩余预算限制累计命令分配
+    bool limit_exceeded = false;
     bool failed = false;
     char error[192] = {};
 };
@@ -315,6 +406,10 @@ fz_point page_point(float x, float y, fz_matrix ctm)
 
 void push_cmd(PathWalkCtx* w, char op, int n, const fz_point* pts, int npts)
 {
+    if (w->max_cmds != 0 && w->cmds->size() >= w->max_cmds) {
+        w->limit_exceeded = true;
+        return;
+    }
     PathCmd c;
     c.op = op;
     c.n = n;
@@ -329,7 +424,7 @@ void push_cmd(PathWalkCtx* w, char op, int n, const fz_point* pts, int npts)
 template <typename Fn>
 void run_walk_callback(PathWalkCtx* w, Fn&& fn) noexcept
 {
-    if (w == nullptr || w->cmds == nullptr || w->failed) return;
+    if (w == nullptr || w->cmds == nullptr || w->failed || w->limit_exceeded) return;
     try {
         fn();
     }
@@ -386,12 +481,14 @@ void walk_closepath(fz_context*, void* arg) noexcept
 
 // 失败时 error 写入 MuPDF 错误或 walker C++ 异常消息；返回 false 由调用方显式传播。
 bool walk_path_to_mm(fz_context* ctx, const CaptureDevice* dev, const fz_path* path, fz_matrix ctm,
-                     std::vector<PathCmd>& out, char* error, size_t error_cap)
+                     std::vector<PathCmd>& out, char* error, size_t error_cap, size_t max_cmds = 0,
+                     bool* limit_exceeded = nullptr)
 {
     PathWalkCtx wc{};
     wc.ctm = ctm;
     wc.dev = dev;
     wc.cmds = &out;
+    wc.max_cmds = max_cmds;
     fz_path_walker walker{};
     walker.moveto = walk_moveto;
     walker.lineto = walk_lineto;
@@ -406,6 +503,7 @@ bool walk_path_to_mm(fz_context* ctx, const CaptureDevice* dev, const fz_path* p
         copy_error_text(error, error_cap, wc.error);
         return false;
     }
+    if (limit_exceeded != nullptr) *limit_exceeded = wc.limit_exceeded;
     return true;
 }
 
@@ -425,9 +523,10 @@ void record_path(fz_context* ctx, CaptureDevice* dev, const fz_path* path, bool 
                          "non-similarity stroke transform cannot be represented by scalar LineWidth");
         return;
     }
-    if (!active_soft_masks(dev).empty()) {
+    if (has_active_soft_mask(dev)) {
         page.add_fallback(reason::kImageClip);
     }
+    if (!account_clip_reference(dev)) return;
     PathOp item;
     item.clip_set = dev->current_clip_set;
     item.fill = fill;
@@ -857,7 +956,7 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
 {
     PageIR& page = *dev->page;
     if (page.budget_exceeded) return;
-    if (!active_soft_masks(dev).empty()) {
+    if (has_active_soft_mask(dev)) {
         page.add_fallback(reason::kImageClip);
     }
     Rgb rgb;
@@ -870,6 +969,8 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         if (span->len <= 0 || span->font == nullptr) {
             continue;
         }
+        // 每个 span 至多产生一个 TextOp（或轮廓化 PathOp），先按有效裁剪链命令数记账。
+        if (!account_clip_reference(dev)) return;
         const char* fz_name = nullptr;
         char name_err[192] = {};
         const SafeCall name_call = safe_font_name(ctx, span->font, &fz_name, name_err, sizeof(name_err));
@@ -1225,6 +1326,8 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
         }
     }
 
+    // 图像解码/分配前先按有效裁剪链命令数记账，避免大裁剪被大量图像重复展开。
+    if (!account_clip_reference(dev)) return;
     bool passthrough = false;
     char err[256] = {};
     fz_compressed_buffer* cb = nullptr;
@@ -1540,13 +1643,52 @@ void cb_clip_path(fz_context* ctx, fz_device* dev_, const fz_path* path, int eve
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     run_device_callback(dev, "clip_path", [&]() {
+        PageIR& page = *dev->page;
+        // 预算超限后忽略所有裁剪事件，不触碰栈；后续 pop 也不会误弹有效外层栈帧。
+        if (page.budget_exceeded) return;
         dev->clip_depth++;
+        CaptureState& st = *dev->state;
+        if (!st.clip_budget.try_count_clip_attempt()) {
+            mark_clip_budget_exceeded(dev, "clip event budget exceeded");
+            return;
+        }
+        // 在路径遍历与归一化前先检查深度、节点数和命令预算，避免超限后继续昂贵工作。
+        if (!st.clip_budget.check_depth(st.clip_stack.size())) {
+            mark_clip_budget_exceeded(dev, "clip stack depth limit 256 exceeded");
+            return;
+        }
+        if (st.clip_budget.nodes >= kMaxClipNodesPerPage) {
+            st.clip_budget.exceeded = true;
+            mark_clip_budget_exceeded(dev, "clip node budget exceeded");
+            return;
+        }
+        const size_t remaining_cmds = st.clip_budget.remaining_path_cmds();
+        if (remaining_cmds == 0) {
+            st.clip_budget.exceeded = true;
+            mark_clip_budget_exceeded(dev, "clip path command budget exceeded");
+            return;
+        }
 
         std::vector<PathCmd> cmds;
         char err[256] = {};
-        if (!walk_path_to_mm(ctx, dev, path, ctm, cmds, err, sizeof(err))) {
+        bool walk_limit = false;
+        if (!walk_path_to_mm(ctx, dev, path, ctm, cmds, err, sizeof(err), remaining_cmds, &walk_limit)) {
+            // 失败也计费：遍历已产出的命令仍计入页累计路径预算。
+            st.clip_budget.consume_path_cmds(cmds.size());
             set_failure(dev, err[0] != '\0' ? err : "failed to walk clip path");
             push_unsupported_clip(dev, reason::kComplexClip, false, false, false);
+            return;
+        }
+        if (walk_limit) {
+            // 触达剩余命令预算：已产出部分照常计费后停止记录，显式整页预算回退（不输出截断裁剪区）。
+            st.clip_budget.consume_path_cmds(cmds.size());
+            st.clip_budget.exceeded = true;
+            mark_clip_budget_exceeded(dev, "clip path command budget exceeded");
+            return;
+        }
+        // 路径命令无论后续合法、几何非法或失败都统一在此计费一次；成功节点不重复计费。
+        if (!st.clip_budget.consume_path_cmds(cmds.size())) {
+            mark_clip_budget_exceeded(dev, "clip path command budget exceeded");
             return;
         }
         fz_rect r{};
@@ -1558,7 +1700,17 @@ void cb_clip_path(fz_context* ctx, fz_device* dev_, const fz_path* path, int eve
         }
         bool normalized = true;
         const bool even_odd = even_odd_in != 0;
-        if (even_odd) normalized = normalize_even_odd_clip(cmds);
+        if (even_odd) {
+            size_t remaining_work = st.clip_budget.remaining_expand_work();
+            const ClipNormalizeStatus status = normalize_even_odd_clip_checked(cmds, remaining_work);
+            st.clip_budget.expand_work_used = kMaxClipExpandWorkPerPage - remaining_work;
+            if (status == ClipNormalizeStatus::BudgetExceeded) {
+                st.clip_budget.exceeded = true;
+                mark_clip_budget_exceeded(dev, "clip expansion work budget exceeded");
+                return;
+            }
+            normalized = status == ClipNormalizeStatus::Ok;
+        }
         if (normalized && !cmds.empty() && rect_valid(r)) {
             double bbox[4];
             rect_to_mm(dev, r, bbox);
@@ -1577,7 +1729,12 @@ void cb_clip_stroke_path(fz_context* ctx, fz_device* dev_, const fz_path*, const
     (void)ctx;
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     run_device_callback(dev, "clip_stroke_path", [&]() {
+        if (dev->page->budget_exceeded) return;
         dev->clip_depth++;
+        if (!dev->state->clip_budget.try_count_clip_attempt()) {
+            mark_clip_budget_exceeded(dev, "clip event budget exceeded");
+            return;
+        }
         push_unsupported_clip(dev, reason::kStrokeClip, true, false, false);
     });
 }
@@ -1603,7 +1760,27 @@ void cb_stroke_text(fz_context* ctx, fz_device* dev_, const fz_text* text, const
 // 文字裁剪：把每个字形轮廓转换为 Path 子路径，合并为一个逐路径裁剪区。
 void clip_text_to_path(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_matrix ctm, bool stroke_clip)
 {
+    PageIR& page = *dev->page;
+    if (page.budget_exceeded) return;
+    CaptureState& st = *dev->state;
+    if (st.clip_budget.nodes >= kMaxClipNodesPerPage) {
+        st.clip_budget.exceeded = true;
+        mark_clip_budget_exceeded(dev, "clip node budget exceeded");
+        return;
+    }
+    const size_t remaining_cmds = st.clip_budget.remaining_path_cmds();
+    if (remaining_cmds == 0) {
+        st.clip_budget.exceeded = true;
+        mark_clip_budget_exceeded(dev, "clip path command budget exceeded");
+        return;
+    }
     std::vector<PathCmd> cmds;
+    // 文字裁剪的路径命令在离开本函数时统一计费一次（成功/几何无效/失败均计费）。
+    auto charge_cmds = [&]() -> bool {
+        if (st.clip_budget.consume_path_cmds(cmds.size())) return true;
+        mark_clip_budget_exceeded(dev, "clip path command budget exceeded");
+        return false;
+    };
     double bbox[4] = {0, 0, 0, 0};
     bool have_bbox = false;
     bool outline_error = false;
@@ -1612,6 +1789,13 @@ void clip_text_to_path(fz_context* ctx, CaptureDevice* dev, const fz_text* text,
         for (int i = 0; i < span->len; ++i) {
             const fz_text_item& gi = span->items[i];
             if (gi.gid < 0) continue;
+            if (cmds.size() >= remaining_cmds) {
+                // 字符轮廓展开前先检查命令预算，避免超长文字裁剪无界累加；已达上限也计费。
+                charge_cmds();
+                st.clip_budget.exceeded = true;
+                mark_clip_budget_exceeded(dev, "clip path command budget exceeded");
+                return;
+            }
             fz_matrix tm = span->trm;
             tm.e = gi.x;
             tm.f = gi.y;
@@ -1644,8 +1828,17 @@ void clip_text_to_path(fz_context* ctx, CaptureDevice* dev, const fz_text* text,
             union_bbox(bbox, have_bbox, gb);
             const size_t before = cmds.size();
             char walk_err[192] = {};
-            if (!walk_path_to_mm(ctx, dev, glyph_path, fz_identity, cmds, walk_err, sizeof(walk_err))) {
+            bool glyph_walk_limit = false;
+            if (!walk_path_to_mm(ctx, dev, glyph_path, fz_identity, cmds, walk_err, sizeof(walk_err), remaining_cmds,
+                                 &glyph_walk_limit)) {
+                charge_cmds();
                 set_failure(dev, walk_err[0] != '\0' ? walk_err : "failed to walk glyph clip path");
+                return;
+            }
+            if (glyph_walk_limit) {
+                charge_cmds();
+                st.clip_budget.exceeded = true;
+                mark_clip_budget_exceeded(dev, "clip path command budget exceeded");
                 return;
             }
             if (cmds.size() == before) {
@@ -1654,6 +1847,7 @@ void clip_text_to_path(fz_context* ctx, CaptureDevice* dev, const fz_text* text,
         }
     }
     if (outline_error) {
+        if (!charge_cmds()) return;
         if (stroke_clip) {
             push_unsupported_clip(dev, reason::kStrokeClip, true, true, false);
         }
@@ -1662,6 +1856,7 @@ void clip_text_to_path(fz_context* ctx, CaptureDevice* dev, const fz_text* text,
         }
         return;
     }
+    if (!charge_cmds()) return;
     if (!stroke_clip && have_bbox && !cmds.empty()) {
         push_supported_clip(dev, std::move(cmds), bbox, false);
     }
@@ -1677,7 +1872,17 @@ void cb_clip_text(fz_context* ctx, fz_device* dev_, const fz_text* text, fz_matr
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     run_device_callback(dev, "clip_text", [&]() {
+        if (dev->page->budget_exceeded) return;
         dev->clip_depth++;
+        if (!dev->state->clip_budget.try_count_clip_attempt()) {
+            mark_clip_budget_exceeded(dev, "clip event budget exceeded");
+            return;
+        }
+        // 深度超限时不再展开字形轮廓，且不压入栈帧；后续 pop 因 budget_exceeded 被忽略。
+        if (!dev->state->clip_budget.check_depth(dev->state->clip_stack.size())) {
+            mark_clip_budget_exceeded(dev, "clip stack depth limit 256 exceeded");
+            return;
+        }
         clip_text_to_path(ctx, dev, text, ctm, false);
     });
 }
@@ -1687,7 +1892,16 @@ void cb_clip_stroke_text(fz_context* ctx, fz_device* dev_, const fz_text* text, 
 {
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     run_device_callback(dev, "clip_stroke_text", [&]() {
+        if (dev->page->budget_exceeded) return;
         dev->clip_depth++;
+        if (!dev->state->clip_budget.try_count_clip_attempt()) {
+            mark_clip_budget_exceeded(dev, "clip event budget exceeded");
+            return;
+        }
+        if (!dev->state->clip_budget.check_depth(dev->state->clip_stack.size())) {
+            mark_clip_budget_exceeded(dev, "clip stack depth limit 256 exceeded");
+            return;
+        }
         clip_text_to_path(ctx, dev, text, ctm, true);
     });
 }
@@ -1841,6 +2055,7 @@ void cb_fill_shade(fz_context* ctx, fz_device* dev_, fz_shade* shade, fz_matrix 
         }
         grad.extend = (shade->u.l_or_r.extend[0] ? 1 : 0) | (shade->u.l_or_r.extend[1] ? 2 : 0);
 
+        if (!account_clip_reference(dev)) return;
         // 从 MuPDF 的 256 级函数采样表取若干色标（17 个足够平滑，避免 XML 过大）。
         const int stops = 17;
         fz_colorspace* rgb_cs = dev->rgb;
@@ -1884,6 +2099,7 @@ void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     run_device_callback(dev, "fill_image_mask", [&]() {
         PageIR& page = *dev->page;
+        if (page.budget_exceeded) return;
         page.counts.image_masks++;
         if (has_active_soft_mask(dev)) {
             // 模板图自身作为颜色蒙版叠加在软图片蒙版之上，无法烘焙为单一 PNG，显式回退。
@@ -1899,6 +2115,7 @@ void cb_fill_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
         if (!colorspace_is_direct(dev, cs)) {
             page.add_warning(reason::kColorConverted, "stencil mask color space converted to RGB");
         }
+        if (!account_clip_reference(dev)) return;
 
         char err[256] = {};
         fz_pixmap* mask_raw = nullptr;
@@ -2061,9 +2278,30 @@ void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
     run_device_callback(dev, "clip_image_mask", [&]() {
         // 软图片掩码（如 PDF 图像 SMask）不能直接写为 OFD Clips：把透明度烘焙进后续图片 PNG。
         // 若后续出现路径/文字图元，则无法逐像素裁剪，整页回退 IMAGE_CLIP。
+        PageIR& page = *dev->page;
+        if (page.budget_exceeded) return;
         dev->clip_depth++;
+        CaptureState& st = *dev->state;
+        if (!st.clip_budget.try_count_clip_attempt()) {
+            mark_clip_budget_exceeded(dev, "clip event budget exceeded");
+            return;
+        }
+        if (!st.clip_budget.check_depth(st.clip_stack.size())) {
+            mark_clip_budget_exceeded(dev, "clip stack depth limit 256 exceeded");
+            return;
+        }
         if (img == nullptr) {
             push_unsupported_clip(dev, reason::kImageClip, false, false, true);
+            return;
+        }
+        // 昂贵解码/分配前先校验尺寸、w*h 溢出与活跃蒙版累计字节预算。
+        uint64_t need_bytes = 0;
+        if (!soft_mask_dimensions_valid(img->w, img->h, need_bytes)) {
+            push_unsupported_clip(dev, reason::kImageClip, false, false, true);
+            return;
+        }
+        if (!st.clip_budget.mask_fits(need_bytes)) {
+            mark_clip_budget_exceeded(dev, "active soft mask byte budget exceeded");
             return;
         }
         // 记录蒙版自身 CTM（单位正方形 -> 页面毫米）与 scissor；后续图片按页面坐标逆映射采样，
@@ -2091,10 +2329,30 @@ void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
         }
         FzOwner<fz_pixmap, fz_drop_pixmap> pix_guard(ctx, pix_raw);
         fz_pixmap* pix = pix_guard.get();
-        if (pix == nullptr || pix->w <= 0 || pix->h <= 0 || pix->w > 4096 || pix->h > 4096) {
+        if (pix == nullptr) {
             push_unsupported_clip(dev, reason::kImageClip, false, false, true);
             return;
         }
+        uint64_t actual_bytes = 0;
+        if (!soft_mask_dimensions_valid(pix->w, pix->h, actual_bytes)) {
+            push_unsupported_clip(dev, reason::kImageClip, false, false, true);
+            return;
+        }
+        // 解码后按实际尺寸登记活跃字节；后续任何失败/异常由此 RAII 归还，成功压栈后 commit。
+        if (!st.clip_budget.reserve_mask(actual_bytes)) {
+            mark_clip_budget_exceeded(dev, "active soft mask byte budget exceeded");
+            return;
+        }
+        struct MaskByteReservation {
+            ClipBudget* budget = nullptr;
+            size_t bytes = 0;
+            ~MaskByteReservation()
+            {
+                if (budget != nullptr && bytes != 0) budget->release_mask(bytes);
+            }
+            void commit() noexcept { bytes = 0; }
+        } reservation{&st.clip_budget, static_cast<size_t>(actual_bytes)};
+
         // 蒙版像素图已获取并受守卫保护后再注入图像故障点。
         ::ofdium::testing::fault_point("capture.image");
         const int n = pix->n;
@@ -2128,7 +2386,8 @@ void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
             mask->scissor[3] = std::max(sy0, sy1);
             mask->has_scissor = true;
         }
-        mask->alpha.resize(static_cast<size_t>(pix->w) * static_cast<size_t>(pix->h));
+        // 尺寸已在 soft_mask_dimensions_valid 中校验且字节已登记，此处 w*h 不会溢出。
+        mask->alpha.resize(static_cast<size_t>(actual_bytes));
         for (int y = 0; y < pix->h; ++y) {
             const unsigned char* row = samples + static_cast<size_t>(y) * static_cast<size_t>(pix->stride);
             for (int x = 0; x < pix->w; ++x) {
@@ -2150,10 +2409,8 @@ void cb_clip_image_mask(fz_context* ctx, fz_device* dev_, fz_image* img, fz_matr
         }
         pix_guard.reset();
 
-        dev->state->clip_supported.push_back(false);
-        dev->state->clip_masks.push_back(std::move(mask));
-        dev->page->counts.clips++;
-        dev->page->counts.image_clips++;
+        push_mask_clip(dev, std::move(mask));
+        reservation.commit();
     });
 }
 
@@ -2162,18 +2419,25 @@ void cb_pop_clip(fz_context* ctx, fz_device* dev_)
     (void)ctx;
     auto* dev = reinterpret_cast<CaptureDevice*>(dev_);
     run_device_callback(dev, "pop_clip", [&]() {
+        // 预算超限（含超深栈拒绝压栈）后 pop 直接忽略：不弹出任何已压入的有效栈帧，
+        // 避免把外层有效裁剪误退掉；页面已按 PAGE_BUDGET_EXCEEDED 整页回退。
+        if (dev->page->budget_exceeded) return;
         if (dev->clip_depth > 0) dev->clip_depth--;
-        if (!dev->state->clip_supported.empty()) {
-            const bool supported = dev->state->clip_supported.back();
-            dev->state->clip_supported.pop_back();
-            if (!dev->state->clip_masks.empty()) {
-                dev->state->clip_masks.pop_back();
-            }
-            if (supported && !dev->state->clip_stack.empty()) {
-                dev->state->clip_stack.pop_back();
-                update_clip_snapshot(dev);
-            }
+        CaptureState& st = *dev->state;
+        if (st.clip_stack.empty()) {
+            dev->current_clip_set = -1;
+            return;
         }
+        ClipFrame frame = std::move(st.clip_stack.back());
+        st.clip_stack.pop_back();
+        if (frame.mask != nullptr) {
+            // 出栈归还：释放本层蒙版 shared_ptr 并归还活跃字节预算。
+            const size_t bytes = static_cast<size_t>(frame.mask->w) * static_cast<size_t>(frame.mask->h);
+            st.clip_budget.release_mask(bytes);
+            frame.mask.reset();
+        }
+        // O(1) 恢复到压栈前节点（支持裁剪帧为外层节点；不支持的裁剪/蒙版帧保持同一节点）。
+        dev->current_clip_set = frame.prev_node;
     });
 }
 

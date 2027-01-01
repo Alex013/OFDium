@@ -200,6 +200,12 @@ python -B tools/ofdium_metrics.py --cli build/release/bin/Release/ofdium-cli.exe
 
 默认转换器只取当前 Release，旧版对照只能显式指定 `--cli`。基线须事先留存，不能用当前结果覆盖。验收查看退出码、`gate.executed=true` 和 `gate.status=passed`；`not_executed` 不代表视觉通过。`ofdium.metrics_gate` 覆盖门禁逻辑，不能代替完整样本复测。
 
+### 11.2 治理 P2 的完整验收
+
+- 各构建预设配置时附加 `-DOFDIUM_REQUIRE_FULL_DEPS=ON`。Python、`lxml.etree` 或 XSD 缺失不得静默略过；视觉工具或参考数据不全造成的门禁自测跳过，在完整验收中视为失败。另行执行 11.1 的逐页比较。
+- `ofdium.p2_cli` 验证参数、口令处理、退出码及实际输出；`ofdium.deploy` 只用于可部署的非 ASan 发布配置，验证版本、运行库、安装与压缩包及拒绝覆盖行为。
+- 性能对照使用 `python -B tools/bench_p2.py --cli build/release/bin/Release/ofdium-cli.exe --out build/p2-measure`，为每组指定新的输出目录。全量需要本机 `corpus/5M.pdf`、`corpus/30M.pdf`，这两份文件不入库。`--only deep_clip,vector_ir_fallback` 可仅执行合成样本，不代表全部基准。
+
 ## 12. 当前状态
 
 - P1 首份基线见 `docs/quality-baseline.md`；P2 矢量主链路（旋转、渐变、裁剪/SMask/ImageMask、颜色转换、TrueType 字体嵌入、报告分级）已完成，P2 增量基线已追加到同一文档。

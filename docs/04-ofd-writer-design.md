@@ -99,7 +99,7 @@
 ### 5.2 裁剪（Clips）
 
 - 标准语义（第 8.4 节、表 33、表 34、附录 A 的 `CT_Clip`）：`Clips` 是图元的子元素；多个 `Clip` 取**交集**；每个 `Clip` 由若干 `Area` 组成，`Area` 可以是 `Path` 或 `Text`，同一 `Clip` 内各 `Area` 取**并集**；**裁剪区数据采用对象空间坐标系，相对于被修饰图元的外接矩形**；`Area` 可带 `DrawParam`（线宽、连接、端点样式会影响裁剪结果）与 `CTM`。
-- 捕获阶段已把裁剪栈快照为每个图元的 `clips[]`。写出时把 IR 的绝对毫米裁剪区域换算到对应图元的对象空间（相对 `Boundary`），按“Clip 交集 / Area 并集”组织，并正确处理 `Clip`/`Area` 的 CTM 语义；该换算在 P0 用参考渲染器验证并写成单测。
+- 捕获阶段用 `clip_set` 引用页内共享的裁剪父链，写出时按外到内读取（D-53）。写出时把 IR 的绝对毫米裁剪区域换算到对应图元的对象空间（相对 `Boundary`），按“Clip 交集 / Area 并集”组织，并正确处理 `Clip`/`Area` 的 CTM 语义；该换算在 P0 用参考渲染器验证并写成单测。
 - **P0 增量实现约定**（已在 CMP 29 页与 Sifter 4 页上通过 zc310 strict 校验及 OFDRW/zc310 渲染比对）：每个活动裁剪路径写成一个 `<ofd:Clip><ofd:Area><ofd:Path .../></ofd:Area></ofd:Clip>`，`Clips` 上写 `TransFlag="false"`（裁剪坐标已是图元局部毫米坐标，不再叠加图元 CTM；与 zc310/ofd 输出一致）；裁剪 `Path` 的 `Boundary` 相对于被修饰图元的 `Boundary`（可为负值/超出图元），其 `AbbreviatedData` 再相对于裁剪 `Path` 自己的 `Boundary` 左上角，填充规则写 `Rule="Even-Odd"/"NonZero"`、`Stroke="false"`、`Fill="true"`。该写法在 OFDRW/zc310 与 MuPDF 渲染对比中一致，数科/福昕/WPS 兼容性仍需复核。
 - **P2 增量实现**：
   - 偶奇裁剪路径（`W*`）在捕获阶段按轮廓包含深度重定向（偶数层正向、奇数层反向），以 `Rule="NonZero"` 写出；对参考渲染器忽略 `Clip/Area/Path@Rule="Even-Odd"` 的情况保持兼容，退化/零面积或无法归一化时显式回退 `COMPLEX_CLIP`。
@@ -186,7 +186,7 @@
 - 含混合模式、非 1 的组透明度、隔离组、挖空组的 `begin_group/end_group`：`BLEND_MODE` / `GROUP_TRANSPARENCY`，AUTO 下整页回退。
 - 软蒙版（`begin_mask/end_mask`）及非图像图元上的 `/SMask`：`SOFT_MASK`，整页回退（`tests/data/group_softmask.pdf` 覆盖）；仅图片 `/SMask` 由 `clip_image_mask` 烘焙进 PNG alpha。
 - 安全治理 P1：图片软蒙版经页面坐标映射到源图像网格，在不同 CTM 下按像素中心双线性采样；无效映射或无法等价表达的蒙版不静默忽略。轴向渐变若变换后轴线与等色线不再垂直，回退 `SHADING`。
-- 偶奇裁剪在确定轮廓无自交、相交、触碰或退化时才按包含关系调整方向。几何判定最多展开 256 个轮廓、总计 4096 点，超过边界回退 `COMPLEX_CLIP`。该上限仅用于本算法，不替代整页资源预算。
+- 偶奇裁剪在确定轮廓无自交、相交、触碰或退化时才按包含关系调整方向。相交或退化等几何不可靠情形用 `COMPLEX_CLIP`。按 D-53，超过 256 个轮廓、4096 个展开点，或曲线细分到深度 16 仍不满足平坦度，均按内部预算超限处理（`PAGE_BUDGET_EXCEEDED`），不输出截断路径。
 - 非相似变换的填充文字优先转轮廓并标注 `FONT_OUTLINED`；标量线宽无法表达的路径或文字描边回退 `UNSUPPORTED_EVENT`。强制光栅模式单独提取链接，不为保留链接而再捕获整页矢量对象；书签因深度、数量或选页截断时记录 `MUPDF_WARNING`。
 - 不允许“把透明组当普通组压平后不记录”，这会导致视觉错误且不可发现。
 
@@ -264,7 +264,7 @@
 - XML 1.0、UTF-8（无 BOM）；每个文件以 `<?xml version="1.0" encoding="UTF-8"?>` 开头；根节点声明 `xmlns:ofd="http://www.ofdspec.org/2016"`；元素均带 `ofd:` 前缀；不带命名空间的属性（规范要求）不加前缀。
 - 元素顺序严格遵循 XSD 的 `sequence`；可选元素缺省时不写空标签；数值、日期、布尔值按 XSD 类型格式化。
 - XML 特殊字符（`& < > " '`）按上下文转义；文本内容额外执行 OFD 的 TextCode 转义规则；非法控制字符在捕获阶段清理或触发回退。
-- ZIP：DEFLATE 压缩（已压缩的 JPEG 也可存储，按体积策略）；条目名 UTF-8、正斜杠、无前导斜杠、无重复；不写目录条目；先写资源与页面，最后写 `PublicRes.xml`、`DocumentRes.xml`、`Document.xml`、`OFD.xml`（ZIP 中央目录顺序合理即可，内容顺序以固定为原则）。
+- ZIP：DEFLATE 压缩（已压缩的 JPEG 也可存储，按体积策略）；条目名 UTF-8、正斜杠、无前导斜杠、无重复；不写目录条目；按 D-54，内存和流式写出的 ZIP 本地头与中央目录均按 `OFD.xml`、`Document.xml`、可选注释索引及注释页、公共与文档资源描述、页面、图片、字体分组，同组保持生成顺序而非文件名字典序。临时 spool 的物理写入顺序不代表最终包顺序。writer 重开须清空上一轮资源及诊断，失败码保留至重开。
 - 所有出包文件在集成测试中通过 XSD 校验（Schema 电子化自标准附录 A，放 `references/xsd/`，并与公开实现交叉核对）；同时检查：无未引用资源、无重复 ID、每页 `BaseLoc` 可解析、所有相对路径大小写与条目一致。
 - 输出写入策略：页面 `Content.xml` 边生成边写入 ZIP；`PublicRes.xml`、`DocumentRes.xml`、`Document.xml`、`OFD.xml` 在收尾阶段根据已登记的资源/页面写出。若失败或取消，临时输出整体丢弃（D-12）。
 

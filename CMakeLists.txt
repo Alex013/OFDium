@@ -1,5 +1,39 @@
 cmake_minimum_required(VERSION 3.28)
-project(OFDium VERSION 0.1.0 LANGUAGES C CXX)
+
+# D-55：公开头文件的三个数值宏是唯一版本来源，工程版本、版本字符串与 RC 资源在配置阶段联动校验。
+set(OFDIUM_PUBLIC_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/include/ofdium/ofdium.h")
+file(READ "${OFDIUM_PUBLIC_HEADER}" _ofdium_header_text)
+foreach(_ofdium_part IN ITEMS MAJOR MINOR PATCH)
+    string(REGEX MATCH "#define[ \t]+OFDIUM_VERSION_${_ofdium_part}[ \t]+([0-9]+)u?" _ofdium_match "${_ofdium_header_text}")
+    if(NOT _ofdium_match)
+        message(FATAL_ERROR "OFDIUM_VERSION_${_ofdium_part} macro not found in ${OFDIUM_PUBLIC_HEADER}")
+    endif()
+    string(REGEX REPLACE "^.*[ \t]+([0-9]+)u?$" "\\1" OFDIUM_VERSION_${_ofdium_part} "${_ofdium_match}")
+endforeach()
+set(OFDIUM_VERSION "${OFDIUM_VERSION_MAJOR}.${OFDIUM_VERSION_MINOR}.${OFDIUM_VERSION_PATCH}")
+string(REGEX MATCH "#define[ \t]+OFDIUM_VERSION_STRING[ \t]+\"([^\"]*)\"" _ofdium_string_match "${_ofdium_header_text}")
+if(NOT _ofdium_string_match)
+    message(FATAL_ERROR "OFDIUM_VERSION_STRING macro not found in ${OFDIUM_PUBLIC_HEADER}")
+endif()
+string(REGEX REPLACE "^.*\"([^\"]*)\"$" "\\1" OFDIUM_VERSION_STRING "${_ofdium_string_match}")
+if(NOT OFDIUM_VERSION_STRING STREQUAL OFDIUM_VERSION)
+    message(FATAL_ERROR "OFDIUM_VERSION_STRING (${OFDIUM_VERSION_STRING}) must equal numeric macros (${OFDIUM_VERSION})")
+endif()
+
+# 版本资源（src/ofdium.rc）必须与公开头一致，避免 DLL 文件属性与 ABI 版本字符串漂移。
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/ofdium.rc" _ofdium_rc_text)
+set(_ofdium_rc_comma "${OFDIUM_VERSION_MAJOR},${OFDIUM_VERSION_MINOR},${OFDIUM_VERSION_PATCH},0")
+set(_ofdium_rc_quad "${OFDIUM_VERSION}.0")
+if(NOT _ofdium_rc_text MATCHES "FILEVERSION[ \t]+${_ofdium_rc_comma}"
+   OR NOT _ofdium_rc_text MATCHES "PRODUCTVERSION[ \t]+${_ofdium_rc_comma}"
+   OR NOT _ofdium_rc_text MATCHES "VALUE[ \t]+\"FileVersion\",[ \t]+\"${_ofdium_rc_quad}\""
+   OR NOT _ofdium_rc_text MATCHES "VALUE[ \t]+\"ProductVersion\",[ \t]+\"${_ofdium_rc_quad}\"")
+    message(FATAL_ERROR "src/ofdium.rc version resource must match ${OFDIUM_PUBLIC_HEADER} (${_ofdium_rc_quad})")
+endif()
+
+project(OFDium VERSION ${OFDIUM_VERSION} LANGUAGES C CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${OFDIUM_PUBLIC_HEADER}" "${CMAKE_CURRENT_SOURCE_DIR}/src/ofdium.rc")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,6 +70,12 @@ if(NOT EXISTS "${OFDIUM_MUPDF_LIB_DIR}/libmupdf.lib")
 endif()
 
 option(OFDIUM_BUILD_TESTS "Build OFDium tests" ON)
+# D-55：完整验收模式下，依赖不全导致的跳过要失败而不是标绿。
+option(OFDIUM_REQUIRE_FULL_DEPS "Require optional verification dependencies so CTest skips fail (D-55)" OFF)
+set(OFDIUM_FULL_DEPS_STRICT ${OFDIUM_REQUIRE_FULL_DEPS})
+if(DEFINED ENV{OFDIUM_REQUIRE_FULL_DEPS} AND "$ENV{OFDIUM_REQUIRE_FULL_DEPS}" MATCHES "^(1|ON|TRUE|true|YES|yes)$")
+    set(OFDIUM_FULL_DEPS_STRICT ON)
+endif()
 option(OFDIUM_ENABLE_ASAN "Build with MSVC AddressSanitizer (Release /MD; runtime DLL copied next to binaries)" OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 

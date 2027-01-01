@@ -10,9 +10,12 @@
 // - force_failure 复用同一单次布防状态：命中返回 true 而不抛异常，用于模拟算法返回失败的故障路径。
 #pragma once
 
+#include <cstdint>
+
 #if defined(OFDIUM_ENABLE_FAULT_INJECTION) && OFDIUM_ENABLE_FAULT_INJECTION
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <new>
 
@@ -24,7 +27,27 @@ struct FaultState {
     char name[128] = {};
     bool armed = false;
     bool hit = false;
+    // 观测探针独立于抛异常布防：可在同一轮故障注入中同时记录关键时点的状态值。
+    char observe_name[128] = {};
+    bool observe_armed = false;
+    bool observe_hit = false;
+    uint64_t observed = 0;
 };
+
+// 复制探针名称；空名称或超长（避免截断后误命中）返回 false。
+inline bool set_probe_name(char (&dst)[128], const char* name) noexcept
+{
+    dst[0] = '\0';
+    if (name == nullptr || name[0] == '\0') return false;
+    size_t len = 0;
+    while (name[len] != '\0' && len + 1 < sizeof(dst)) {
+        dst[len] = name[len];
+        ++len;
+    }
+    if (name[len] != '\0') return false;
+    dst[len] = '\0';
+    return true;
+}
 
 inline FaultState& thread_state() noexcept
 {
@@ -41,22 +64,7 @@ inline void arm_fault(const char* name) noexcept
     detail::FaultState& state = detail::thread_state();
     state.armed = false;
     state.hit = false;
-    state.name[0] = '\0';
-    if (name == nullptr || name[0] == '\0') {
-        return;
-    }
-    size_t len = 0;
-    while (name[len] != '\0' && len + 1 < sizeof(state.name)) {
-        state.name[len] = name[len];
-        ++len;
-    }
-    if (name[len] != '\0') {
-        // 名称超过缓冲区长度：拒绝布防，避免静默截断后误命中。
-        state.name[0] = '\0';
-        return;
-    }
-    state.name[len] = '\0';
-    state.armed = true;
+    state.armed = detail::set_probe_name(state.name, name);
 }
 
 // 解除布防，保留命中标记供检查。
@@ -65,13 +73,17 @@ inline void disarm_fault() noexcept
     detail::thread_state().armed = false;
 }
 
-// 清除布防与命中标记。
+// 清除抛异常布防与观测布防的全部状态。
 inline void reset_fault() noexcept
 {
     detail::FaultState& state = detail::thread_state();
     state.armed = false;
     state.hit = false;
     state.name[0] = '\0';
+    state.observe_armed = false;
+    state.observe_hit = false;
+    state.observe_name[0] = '\0';
+    state.observed = 0;
 }
 
 inline bool fault_armed() noexcept
@@ -120,6 +132,39 @@ inline bool force_failure(const char* name) noexcept
     return true;
 }
 
+// 布防一个不抛异常的观测探针：命中时记录数值并自动解除，不打断被测路径。
+// 用于证明某状态在关键操作（如回退渲染）之前已经达成，且可与 arm_fault 同时使用。
+inline void arm_observe(const char* name) noexcept
+{
+    detail::FaultState& state = detail::thread_state();
+    state.observe_armed = false;
+    state.observe_hit = false;
+    state.observed = 0;
+    state.observe_armed = detail::set_probe_name(state.observe_name, name);
+}
+
+// 观测点：名称匹配且已布防时记录 value，解除本次观测布防；不抛异常、不产生其他副作用。
+inline void observe_point(const char* name, uint64_t value) noexcept
+{
+    detail::FaultState& state = detail::thread_state();
+    if (!state.observe_armed || name == nullptr || std::strcmp(name, state.observe_name) != 0) {
+        return;
+    }
+    state.observe_armed = false;
+    state.observe_hit = true;
+    state.observed = value;
+}
+
+inline bool observe_hit() noexcept
+{
+    return detail::thread_state().observe_hit;
+}
+
+inline uint64_t observed_value() noexcept
+{
+    return detail::thread_state().observed;
+}
+
 // RAII 布防：离开作用域自动解除布防（不清除命中标记）。
 class ScopedFault {
 public:
@@ -138,6 +183,10 @@ namespace ofdium::testing {
 
 inline void fault_point(const char*) noexcept {}
 inline bool force_failure(const char*) noexcept { return false; }
+inline void arm_observe(const char*) noexcept {}
+inline void observe_point(const char*, uint64_t) noexcept {}
+inline bool observe_hit() noexcept { return false; }
+inline uint64_t observed_value() noexcept { return 0; }
 
 }  // namespace ofdium::testing
 

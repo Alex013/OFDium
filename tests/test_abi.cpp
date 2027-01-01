@@ -7,6 +7,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winver.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -360,6 +361,50 @@ int count_ofdium_temp_files(const std::filesystem::path& dir)
     return count;
 }
 
+// 校验 OFDium.dll 的 Windows 版本资源与公开头数值宏一致（D-55）。
+bool dll_version_resource_matches(std::string& detail)
+{
+    HMODULE module = GetModuleHandleW(L"OFDium.dll");
+    if (module == nullptr) {
+        detail = "GetModuleHandleW(OFDium.dll) failed";
+        return false;
+    }
+    wchar_t path[MAX_PATH] = {};
+    const DWORD path_len = GetModuleFileNameW(module, path, MAX_PATH);
+    if (path_len == 0 || path_len >= MAX_PATH) {
+        detail = "GetModuleFileNameW failed";
+        return false;
+    }
+    DWORD ignored = 0;
+    const DWORD size = GetFileVersionInfoSizeW(path, &ignored);
+    if (size == 0) {
+        detail = "GetFileVersionInfoSizeW failed";
+        return false;
+    }
+    std::vector<BYTE> buffer(size);
+    if (!GetFileVersionInfoW(path, 0, size, buffer.data())) {
+        detail = "GetFileVersionInfoW failed";
+        return false;
+    }
+    LPVOID raw = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueW(buffer.data(), L"\\", &raw, &len) || raw == nullptr || len < sizeof(VS_FIXEDFILEINFO)) {
+        detail = "VerQueryValueW(VS_FIXEDFILEINFO) failed";
+        return false;
+    }
+    const auto* info = static_cast<const VS_FIXEDFILEINFO*>(raw);
+    const DWORD expected_ms = (static_cast<DWORD>(OFDIUM_VERSION_MAJOR) << 16) |
+                              static_cast<DWORD>(OFDIUM_VERSION_MINOR);
+    const DWORD expected_ls = (static_cast<DWORD>(OFDIUM_VERSION_PATCH) << 16);
+    if (info->dwSignature != 0xFEEF04BDu ||
+        info->dwFileVersionMS != expected_ms || info->dwFileVersionLS != expected_ls ||
+        info->dwProductVersionMS != expected_ms || info->dwProductVersionLS != expected_ls) {
+        detail = "VS_FIXEDFILEINFO differs from OFDIUM_VERSION_* macros";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main()
@@ -371,7 +416,20 @@ int main()
 
     // 1) 版本、默认值与错误字符串。
     CHECK(ofdium_abi_version() == 1u);
-    CHECK(std::strcmp(ofdium_version_string(), "0.1.0") == 0);
+    CHECK(OFDIUM_VERSION_MAJOR == 0u && OFDIUM_VERSION_MINOR == 2u && OFDIUM_VERSION_PATCH == 1u);
+    CHECK(sizeof(ofdium_options) == 56 && sizeof(ofdium_callbacks) == 32 && sizeof(ofdium_progress) == 12);
+    const std::string expected_version = std::to_string(OFDIUM_VERSION_MAJOR) + "." +
+                                         std::to_string(OFDIUM_VERSION_MINOR) + "." +
+                                         std::to_string(OFDIUM_VERSION_PATCH);
+    CHECK(expected_version == "0.2.1");
+    CHECK(std::strcmp(OFDIUM_VERSION_STRING, expected_version.c_str()) == 0);
+    CHECK(std::strcmp(ofdium_version_string(), OFDIUM_VERSION_STRING) == 0);
+    {
+        std::string detail;
+        const bool version_ok = dll_version_resource_matches(detail);
+        if (!version_ok) std::fprintf(stderr, "DLL version resource: %s\n", detail.c_str());
+        CHECK(version_ok);
+    }
     CHECK(std::strcmp(ofdium_error_string(OFDIUM_OK), "OK") == 0);
     CHECK(std::strcmp(ofdium_error_string(OFDIUM_ERR_UNSUPPORTED_FEATURE), "UNSUPPORTED_FEATURE") == 0);
     CHECK(std::strcmp(ofdium_error_string(static_cast<ofdium_error_code>(999)), "UNKNOWN") == 0);
@@ -538,6 +596,7 @@ int main()
         CHECK(starts_with_pk(out));
         const std::string r = read_text(report_path);
         CHECK(r.find("\"schema\": \"ofdium.report/1\"") != std::string::npos);
+        CHECK(r.find(std::string("\"version\": \"") + OFDIUM_VERSION_STRING + "\"") != std::string::npos);
         CHECK(r.find("\"error\": \"OK\"") != std::string::npos);
         CHECK(r.find("\"pages_written\": 2") != std::string::npos);
         CHECK(r.find("\"pages_vector\": 2") != std::string::npos);

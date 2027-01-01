@@ -4,11 +4,11 @@
 
 ## 1. 交付物与目录
 
-阶段 B 最终产物通过 CMake 安装到仓库根目录 `install/`（无需打 zip 包）：
+通过 CMake 安装到指定前缀（下列布局以 `install/` 为例；验证新版本时使用独立空目录，避免混入旧文件）：
 
 ```
 install/
-├─ bin/OFDium.dll                 动态库（导出 6 个 C ABI 函数，含版本资源 0.1.0.0）
+├─ bin/OFDium.dll                 动态库（导出 6 个 C ABI 函数，含版本资源 0.2.1.0）
 ├─ bin/ofdium-cli.exe             调试/批量转换命令行
 ├─ lib/OFDium.lib                 导入库
 ├─ include/ofdium/ofdium.h        唯一公开头文件（C99 / C++ 兼容，C++ 下 namespace ofdium）
@@ -25,7 +25,7 @@ install/
    └─ zlib-LICENSE.txt
 ```
 
-运行时依赖：Windows x64、`OFDium.dll` 同目录无需额外 DLL（静态链接 MuPDF 1.28.7 与内置 zlib 1.3.2）。MuPDF 为商业授权组件，不再分发其源码；最终对外分发须遵守与 Artifex 的许可合同。
+运行时依赖：Windows x64、系统 UCRT 和与 MSVC v143 匹配的 x64 Visual C++ Redistributable。Release 使用 `/MD`，依赖 `MSVCP140.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`；静态链接 MuPDF 和 zlib 不代表静态链接 CRT。Debug `/MDd` 仅用于开发。部署时让 CLI 与 `OFDium.dll` 同目录，不将开发机上的调试运行库复制给用户。MuPDF 为商业授权组件，不再分发其源码；最终对外分发须遵守与 Artifex 的许可合同。
 
 ## 2. 快速集成（纯 C）
 
@@ -56,7 +56,7 @@ if (rc != OFDIUM_OK) {
 | 函数 | 说明 |
 |---|---|
 | `ofdium_abi_version` | 返回 `OFDIUM_ABI_VERSION`（1） |
-| `ofdium_version_string` | 返回 `"0.1.0"` |
+| `ofdium_version_string` | 返回 `"0.2.1"` |
 | `ofdium_error_string` | 错误码 → 稳定英文名 |
 | `ofdium_options_init` | 初始化选项结构与默认值（0 表示采用库默认） |
 | `ofdium_callbacks_init` | 初始化回调结构 |
@@ -71,8 +71,14 @@ if (rc != OFDIUM_OK) {
 | `first_page/last_page` | 0/0 | 1 起始闭区间；0 表示首页/末页 |
 | `fallback_dpi` | 300 | 回退渲染 DPI（72..1200），受 `max_raster_pixels` 约束自动降 DPI 并告警 |
 | `fallback_format` | PNG | `PNG` 或 `JPEG`；`jpeg_quality` 1..100 |
-| `max_ops_per_page` | 2000000 | 单页图元上限；捕获阶段达到上限即停止追加并整页回退 `PAGE_BUDGET_EXCEEDED` |
+| `max_ops_per_page` | 2000000 | 单页图元上限；超限或触发裁剪、蒙版内部预算时记 `PAGE_BUDGET_EXCEEDED`，按转换模式处理 |
 | `max_raster_pixels` | 64000000 | 单页位图像素上限；0 或 >=1000000 |
+
+### 2.3 命令行
+
+`ofdium-cli --version` 查看产品与 ABI 版本；`--help` 查看选项。示例：`ofdium-cli input.pdf output.ofd --mode auto --first 1 --last 2 --dpi 300`。页码从 1 开始，范围包含两端。`--` 可结束选项解析，以便传入以连字符开头的路径。数值须为不带符号的十进制整数，不接受尾随字符、越界值、重复选项或反向页区间。CLI 不回显口令，但命令行参数可能出现在进程列表中，敏感应用宜通过 DLL 传入口令。
+
+退出码：0 为成功（包括帮助、版本），1 为转换失败，2 为参数错误。成功转换默认仅输出 `wrote ...`，降级详情看侧车报告。
 
 ## 3. 报告与诊断
 
@@ -92,25 +98,28 @@ if (rc != OFDIUM_OK) {
 
 ```powershell
 # 依赖：VS2022/MSVC x64、CMake>=3.28、MuPDF 1.28.7（third_party/mupdf 或 OFDIUM_MUPDF_ROOT）
-cmake --preset release
+cmake --preset release -DOFDIUM_REQUIRE_FULL_DEPS=ON
 cmake --build --preset release
-ctest --preset release --output-on-failure        # unit/abi/c_consumer/xsd/robustness
+ctest --preset release --output-on-failure        # 完整验收要求无跳过项
 
 cmake --preset debug
 cmake --build --preset debug
 ctest --preset debug --output-on-failure
 
-cmake --install build/release --config Release --prefix install
+cmake --install build/release --config Release --prefix build/check-install
+./tools/package_deliverable.ps1 -BuildDir build/release -OutRoot build/check-package
 ```
 
-自动化度量（29 份非加密固定样本，外部工具 OFDRW 2.5.5 / zc310 0.3.2 / Python lxml）：
+发布包仅使用非 ASan 的 Release 构建，目标目录须避免与旧包重名。安装与打包都以 CMake 的安装规则为准。缺少 Python 或 lxml 时 XSD 测试必须失败；严格验收还须准备独立视觉工具和 `out/metrics_phaseB/summary.json`，不能把依赖跳过视为完整通过。
+
+自动化度量（30 份非加密固定样本，外部工具 OFDRW 2.5.5 / zc310 0.3.2 / Python lxml）：
 
 ```powershell
-python tools\ofdium_metrics.py --out out\metrics_final
+python -B tools/ofdium_metrics.py --out build/metrics_final --baseline out/metrics_phaseB/summary.json
 python tools\ofd_xsd_validate.py output.ofd --json out\xsd.json
 ```
 
-## 6. 验证基线（最终）
+## 6. 产品阶段历史验证基线
 
 - 固定样本 31 份（30 非加密 + 1 加密）：全量度量通过，全部 18 XSD valid、zc310 strict valid。
 - 本地 159 份语料向量模式扫描：回退页比例 0.87%（剩余显式回退均有原因码与书面结论）。

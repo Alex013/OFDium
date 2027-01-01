@@ -56,7 +56,7 @@
 4. **逐页处理（CONVERTING）**：对每个选中页：
    1. `engine` 以 `CaptureDevice` 运行页面，生成该页 `PageIR` 与资源引用；同时统计图元数量与特性；
    2. `planner` 生成 `PagePlan`；
-   3. 若计划为回退（或 AUTO 下矢量写出失败），`engine` 用 MuPDF 渲染该页并编码为 PNG/JPEG，生成整页 `ImageObject` 计划；
+   3. 若 AUTO 判定回退（包括矢量预检失败），先释放不再需要的页面载荷，再由 `engine` 用 MuPDF 渲染该页并编码为 PNG/JPEG，生成整页 `ImageObject` 计划；
    4. `ofd` 在资源池中登记本页需要的字体/图片/颜色等资源，生成 `Content.xml`，写入 ZIP 流；
    5. 记录本页结果到 `report`，上报进度，检查取消标记。
 5. **收尾（FINALIZING）**：写出 `PublicRes.xml`、`DocumentRes.xml`、`Document.xml`、`OFD.xml`；关闭 ZIP；将临时输出原子替换为目标文件。
@@ -92,12 +92,12 @@ PageIR
 DrawOp（变体）
   PathOp     { path(S/M/L/B/C + 点), fill, stroke, fill_rule,
                paint(填充/描边颜色+alpha), stroke_style(线宽/线帽/连接/虚线/斜接),
-               clips[] }
+               clip_set }
   TextOp     { glyphs[{ unicode, glyph_id, origin_mm, advance_mm, bbox_mm }],
                font_ref, font_size_mm, wmode, render_mode(填充/描边),
-               paint, clips[], group_id(连续文本分组) }
-  ImageOp    { image_ref, placement(四角或变换), alpha, is_mask, clips[] }
-  ShadingOp  { shade_ref, geometry, alpha, clips[] }
+               paint, clip_set, group_id(连续文本分组) }
+  ImageOp    { image_ref, placement(四角或变换), alpha, is_mask, clip_set }
+  ShadingOp  { shade_ref, geometry, alpha, clip_set }
   Unsupported{ kind, detail, page_rect }     // 仅用于标记，planner 据此决定回退
 
 ResourceTable
@@ -107,7 +107,8 @@ ResourceTable
   shadings[] { id, 类型(轴向/径向/网格...), 参数与函数 }
 ```
 
-- `clips[]` 是捕获时对裁剪栈的快照（已经归并），writer 无需再理解图形状态栈。
+- `clip_set` 是页内不可变裁剪节点的索引，`-1` 表示空；父索引指向更早的节点。压栈只追加当前路径，出栈恢复父索引，writer 按外到内展开，无需复制整栈（D-53）。
+- AUTO 确定回退后，在申请光栅缓冲前释放当前页不再使用的矢量载荷及容器容量；链接、警告、原因码、扫描件与 DPI 信息保留，文档共享资源不随页面强行清空。
 - 资源引用使用本次文档内部稳定 ID（不是 OFD ID）；OFD ID 分配在 `ofd` 写出阶段完成。
 - 资源表在 `ofd` 阶段按内容哈希去重；捕获阶段的资源只保存必要数据，避免重复解码。
 

@@ -1,6 +1,7 @@
 // 捕获层安全回归：覆盖路径/文字/图像/蒙版/渐变/字体/链接/裁剪的正常捕获与重复捕获，
 // 验证资源守卫与文档级字体缓存复用不会破坏既有可视化 IR 行为。
 // 故障注入由独立 ofdium_test_faults 目标覆盖；本文件仅无条件包含 p0_fault.h 并确认生产路径无副作用。
+#include "capture_clip.h"
 #include "capture_safe.h"
 #include "engine.h"
 #include "model.h"
@@ -858,15 +859,14 @@ void test_generated_clip_cases()
             CHECK(!has_fallback(r.page, ofdium::model::reason::kComplexClip));
             CHECK(!r.page.clip_sets.empty());
             if (!r.page.clip_sets.empty()) {
-                const auto& clips = r.page.clip_sets.back();
-                CHECK(clips.size() == 1);
-                if (clips.size() == 1) {
-                    CHECK(!clips[0].even_odd);
-                    std::vector<ofdium::engine::detail::ClipContour> contours;
-                    CHECK(ofdium::engine::detail::parse_clip_contours(clips[0].cmds, contours));
-                    CHECK(contours.size() == 2);
-                    if (contours.size() == 2) CHECK(contours[0].area2 * contours[1].area2 < 0.0);
-                }
+                // P2/D-53：偶奇裁剪归一化后以单个共享节点保存，无外层父节点。
+                const auto& clip = r.page.clip_sets.back();
+                CHECK(clip.parent == -1);
+                CHECK(!clip.path.even_odd);
+                std::vector<ofdium::engine::detail::ClipContour> contours;
+                CHECK(ofdium::engine::detail::parse_clip_contours(clip.path.cmds, contours));
+                CHECK(contours.size() == 2);
+                if (contours.size() == 2) CHECK(contours[0].area2 * contours[1].area2 < 0.0);
             }
             CHECK(!r.page.paths.empty());
         }
@@ -894,6 +894,469 @@ void test_generated_clip_cases()
         if (r.ok) {
             CHECK(!has_fallback(r.page, ofdium::model::reason::kComplexClip));
             CHECK(!r.page.clip_sets.empty());
+        }
+    }
+}
+
+// 沿 parent 链由内向外还原 ClipNode 索引序列（外层在前）。
+std::vector<int> clip_chain(const ofdium::model::PageIR& page, int clip_set)
+{
+    std::vector<int> chain;
+    int guard = 0;
+    for (int i = clip_set; i >= 0 && guard < 100000; i = page.clip_sets[static_cast<size_t>(i)].parent) {
+        chain.push_back(i);
+        ++guard;
+    }
+    for (size_t i = 0, j = chain.size(); i + 1 < j; ++i, --j) {
+        std::swap(chain[i], chain[j - 1]);
+    }
+    return chain;
+}
+
+void test_clip_sharing_and_limits()
+{
+    using namespace ofdium::engine::detail;
+
+    // 模型契约：ClipNode 默认 parent=-1；Report.tool_version 不设默认版本号（生产由 pipeline 填）。
+    {
+        const ofdium::model::ClipNode node;
+        CHECK(node.parent == -1);
+        CHECK(node.path.cmds.empty());
+        CHECK(!node.path.even_odd);
+        CHECK(ofdium::model::Report{}.tool_version.empty());
+    }
+
+    // 正常嵌套与弹栈恢复：外层节点只保存一次，内层通过父索引共享；弹栈后恢复外层 clip_set。
+    {
+        const std::string content =
+            "q 10 10 100 100 re W n "
+            "0 0 0 rg 5 5 5 5 re f "
+            "q 20 20 30 30 re W n 0 1 0 rg 6 6 6 6 re f Q "
+            "0 0 1 rg 7 7 7 7 re f "
+            "Q "
+            "0 1 1 rg 8 8 8 8 re f\n";
+        const CaptureResult r = capture_pdf("p2_clip_restore.pdf", make_page_pdf("", content).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(!r.page.budget_exceeded);
+            CHECK(r.page.clip_sets.size() == 2);
+            CHECK(r.page.paths.size() == 4);
+            if (r.page.clip_sets.size() == 2 && r.page.paths.size() == 4) {
+                const auto& outer = r.page.clip_sets[0];
+                const auto& inner = r.page.clip_sets[1];
+                CHECK(outer.parent == -1);
+                CHECK(inner.parent == 0);
+                CHECK(!outer.path.cmds.empty());
+                CHECK(!inner.path.cmds.empty());
+                // inner 只保存自身路径命令，不复制 outer 的路径（避免平方复制）。
+                CHECK(outer.path.cmds.size() == 5);
+                CHECK(inner.path.cmds.size() == 5);
+                CHECK(r.page.paths[0].clip_set == 0);
+                CHECK(r.page.paths[1].clip_set == 1);
+                CHECK(r.page.paths[2].clip_set == 0);  // Q 后恢复外层
+                CHECK(r.page.paths[3].clip_set == -1); // 外层 Q 后无裁剪
+                const std::vector<int> chain = clip_chain(r.page, 1);
+                CHECK(chain.size() == 2);
+                if (chain.size() == 2) {
+                    CHECK(chain[0] == 0);
+                    CHECK(chain[1] == 1);
+                }
+            }
+        }
+    }
+
+    // 重复压栈/弹栈：每次压栈只追加一个共享节点，弹栈不再生成快照或复制外层路径。
+    {
+        std::string content = "q 0 0 200 200 re W n 0 0 0 rg ";
+        constexpr int kRepeats = 100;
+        for (int i = 0; i < kRepeats; ++i) {
+            content += "q " + std::to_string(10 + (i % 50)) + " 20 40 40 re W n "
+                       "0 0 0 rg 30 30 10 10 re f Q ";
+        }
+        content += "0 0 0 rg 1 1 10 10 re f Q\n";
+        const CaptureResult r = capture_pdf("p2_clip_repeat.pdf", make_page_pdf("", content).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(!r.page.budget_exceeded);
+            CHECK(r.page.clip_sets.size() == static_cast<size_t>(kRepeats + 1));
+            CHECK(r.page.paths.size() == static_cast<size_t>(kRepeats + 1));
+            size_t total_cmds = 0;
+            for (const auto& node : r.page.clip_sets) {
+                CHECK(node.parent == -1 || node.parent == 0);
+                CHECK(node.path.cmds.size() == 5);
+                total_cmds += node.path.cmds.size();
+            }
+            CHECK(total_cmds == static_cast<size_t>((kRepeats + 1) * 5));
+            for (int i = 0; i < kRepeats; ++i) {
+                if (static_cast<size_t>(i) < r.page.paths.size()) {
+                    CHECK(r.page.paths[static_cast<size_t>(i)].clip_set == i + 1);
+                }
+            }
+            if (!r.page.paths.empty()) CHECK(r.page.paths.back().clip_set == 0);
+        }
+    }
+
+    // 精确达到栈深上限：正常记录，不触发预算。
+    {
+        std::string content;
+        for (size_t i = 0; i < kMaxClipStackDepth; ++i) content += "q 1 1 190 190 re W n ";
+        content += "0 0 0 rg 0 0 200 200 re f ";
+        for (size_t i = 0; i < kMaxClipStackDepth; ++i) content += "Q ";
+        // 全部弹栈后新增图元必须恢复为无裁剪，验证逐层 pop 正确还原共享节点链。
+        content += "0 0 1 rg 10 10 5 5 re f\n";
+        const CaptureResult r = capture_pdf("p2_clip_max_depth.pdf", make_page_pdf("", content).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(!r.page.budget_exceeded);
+            CHECK(r.page.clip_sets.size() == kMaxClipStackDepth);
+            CHECK(r.page.paths.size() == 2);
+            if (r.page.paths.size() == 2) {
+                CHECK(r.page.paths[0].clip_set == static_cast<int>(kMaxClipStackDepth) - 1);
+                CHECK(r.page.paths[1].clip_set == -1);
+            }
+            bool parents_ok = r.page.clip_sets.size() == kMaxClipStackDepth;
+            for (size_t i = 0; parents_ok && i < r.page.clip_sets.size(); ++i) {
+                const int expect = i == 0 ? -1 : static_cast<int>(i) - 1;
+                if (r.page.clip_sets[i].parent != expect) parents_ok = false;
+            }
+            CHECK(parents_ok);
+        }
+    }
+
+    // 反例：单个超大裁剪路径被大量图元复用。逐图元按有效裁剪链命令数累计，
+    // 达到 kMaxClipEffectiveCmdsPerPage 后显式预算回退，阻止单页 XML 无界复制 Clips。
+    {
+        std::string clip_cmds = "0 0 m ";
+        for (int i = 1; i <= 1000; ++i) {
+            clip_cmds += std::to_string(200.0 * static_cast<double>(i) / 1000.0) + " 0 l ";
+        }
+        clip_cmds += "200 200 l 0 200 l h W n ";
+        constexpr int kOpCount = 1500;
+        std::string content = "q " + clip_cmds + "0 0 0 rg ";
+        for (int i = 0; i < kOpCount; ++i) content += "0 0 200 200 re f ";
+        content += "Q\n";
+        const CaptureResult r = capture_pdf("p2_clip_long_chain_budget.pdf", make_page_pdf("", content).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.page.budget_exceeded);
+            CHECK(has_fallback(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(has_warning(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(r.page.clip_sets.size() == 1);
+            if (r.page.clip_sets.size() == 1) {
+                const size_t chain = r.page.clip_sets[0].path.cmds.size();
+                CHECK(chain > 500);
+                CHECK(r.page.paths.size() < static_cast<size_t>(kOpCount));
+                if (chain > 0) {
+                    const size_t expected = kMaxClipEffectiveCmdsPerPage / chain;
+                    CHECK(r.page.paths.size() == expected);
+                    CHECK(r.page.paths.size() * chain <= kMaxClipEffectiveCmdsPerPage);
+                    for (const auto& p : r.page.paths) CHECK(p.clip_set == 0);
+                }
+            }
+        }
+    }
+
+    // 超过栈深上限：显式预算回退，沿用 budget_exceeded + PAGE_BUDGET_EXCEEDED，停止追加图元。
+    // 第 257 层拒绝压栈后 MuPDF 仍会发出对应 pop；cb_pop_clip 在 budget_exceeded 时直接返回，
+    // 不弹出任何已压入的有效外层栈帧，后续图元也不再记录（paths 保持为空）。
+    {
+        constexpr size_t kDepth = kMaxClipStackDepth + 16;
+        std::string content;
+        for (size_t i = 0; i < kDepth; ++i) content += "q 1 1 190 190 re W n ";
+        content += "0 0 0 rg 0 0 200 200 re f ";
+        for (size_t i = 0; i < kDepth; ++i) content += "Q ";
+        content += "\n";
+        const CaptureResult r = capture_pdf("p2_clip_over_depth.pdf", make_page_pdf("", content).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.page.budget_exceeded);
+            CHECK(has_fallback(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(has_warning(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(r.page.clip_sets.size() == kMaxClipStackDepth);
+            CHECK(r.page.paths.empty());
+            if (!r.page.warnings.empty()) {
+                bool found = false;
+                for (const auto& w : r.page.warnings) {
+                    if (w.code == ofdium::model::reason::kPageBudgetExceeded && !w.message.empty()) found = true;
+                }
+                CHECK(found);
+            }
+        }
+    }
+}
+
+void test_clip_budget_accounting()
+{
+    using namespace ofdium::engine::detail;
+
+    // 栈深检查：允许 [0, 上限-1] 的已有深度压栈，达到上限即拒绝并置位。
+    {
+        ClipBudget depth;
+        CHECK(depth.check_depth(0));
+        CHECK(depth.check_depth(kMaxClipStackDepth - 1));
+        CHECK(!depth.check_depth(kMaxClipStackDepth));
+        CHECK(depth.exceeded);
+    }
+
+    // 节点数：到上限允许，超一即拒绝；路径命令独立计费（无效/失败也计费）。
+    {
+        ClipBudget nodes;
+        nodes.nodes = kMaxClipNodesPerPage - 1;
+        CHECK(nodes.try_count_node());
+        CHECK(nodes.nodes == kMaxClipNodesPerPage);
+        CHECK(nodes.path_cmds == 0);  // 节点计数不得重复计入路径命令
+        CHECK(!nodes.try_count_node());
+        CHECK(nodes.exceeded);
+
+        ClipBudget cmds;
+        cmds.path_cmds = kMaxClipPathCmdsPerPage - 2;
+        CHECK(cmds.consume_path_cmds(2));
+        CHECK(cmds.path_cmds == kMaxClipPathCmdsPerPage);
+        CHECK(!cmds.consume_path_cmds(1));  // 超限不改已用量
+        CHECK(cmds.path_cmds == kMaxClipPathCmdsPerPage);
+        CHECK(cmds.nodes == 0);
+        CHECK(cmds.exceeded);
+
+        // 成功裁剪：先按实际遍历命令计费一次，再只登记节点，不发生双扣。
+        ClipBudget once;
+        CHECK(once.consume_path_cmds(7));
+        CHECK(once.try_count_node());
+        CHECK(once.path_cmds == 7 && once.nodes == 1);
+
+        ClipBudget overflow;
+        overflow.path_cmds = kMaxClipPathCmdsPerPage;
+        CHECK(!overflow.consume_path_cmds(1));
+        CHECK(overflow.exceeded);
+        CHECK(!overflow.consume_path_cmds(SIZE_MAX));
+    }
+
+    // 裁剪事件次数：无效/空路径反复 W* Q 也必须累计并最终触及上限。
+    {
+        ClipBudget attempts;
+        attempts.clip_attempts = kMaxClipAttemptsPerPage - 1;
+        CHECK(attempts.try_count_clip_attempt());
+        CHECK(attempts.clip_attempts == kMaxClipAttemptsPerPage);
+        CHECK(!attempts.try_count_clip_attempt());
+        CHECK(attempts.exceeded);
+    }
+
+    // 展开工作量：按剩余预算扣减，超限拒绝且不溢出；之后可继续记录剩余用量。
+    {
+        ClipBudget work;
+        CHECK(work.consume_expand_work(1));
+        CHECK(work.expand_work_used == 1);
+        CHECK(work.consume_expand_work(kMaxClipExpandWorkPerPage - 1));
+        CHECK(work.remaining_expand_work() == 0);
+        CHECK(!work.consume_expand_work(1));
+        CHECK(work.exceeded);
+
+        ClipBudget huge;
+        CHECK(!huge.consume_expand_work(SIZE_MAX));
+        CHECK(huge.exceeded);
+        CHECK(huge.expand_work_used <= kMaxClipExpandWorkPerPage);
+    }
+
+    // 蒙版尺寸与溢出：解码前校验维度上限与 w*h 字节计算；负数/零/超大维度拒绝。
+    {
+        uint64_t bytes = 0;
+        CHECK(!soft_mask_dimensions_valid(0, 10, bytes));
+        CHECK(!soft_mask_dimensions_valid(10, 0, bytes));
+        CHECK(!soft_mask_dimensions_valid(-1, 10, bytes));
+        CHECK(!soft_mask_dimensions_valid(10, -1, bytes));
+        CHECK(!soft_mask_dimensions_valid(kMaxSoftMaskDimension + 1, 1, bytes));
+        CHECK(!soft_mask_dimensions_valid(1, kMaxSoftMaskDimension + 1, bytes));
+        CHECK(soft_mask_dimensions_valid(1, 1, bytes) && bytes == 1);
+        CHECK(soft_mask_dimensions_valid(kMaxSoftMaskDimension, kMaxSoftMaskDimension, bytes));
+        CHECK(bytes == static_cast<uint64_t>(kMaxSoftMaskDimension) * kMaxSoftMaskDimension);
+    }
+
+    // 活跃蒙版累计字节与出栈归还：reserve 累计、release 归还后可继续申请；预检查不改变计数。
+    {
+        ClipBudget masks;
+        constexpr uint64_t kHalf = kMaxActiveSoftMaskBytes / 2;
+        CHECK(masks.mask_fits(kHalf));  // 解码前预检查
+        CHECK(masks.active_mask_bytes == 0);
+        CHECK(masks.reserve_mask(kHalf));
+        CHECK(masks.reserve_mask(kHalf));
+        CHECK(masks.active_mask_bytes == kMaxActiveSoftMaskBytes);
+        CHECK(!masks.mask_fits(1));
+        CHECK(!masks.reserve_mask(1));
+        CHECK(masks.exceeded);
+        CHECK(masks.active_mask_bytes == kMaxActiveSoftMaskBytes);
+
+        ClipBudget reuse;
+        CHECK(reuse.reserve_mask(kHalf));
+        CHECK(reuse.reserve_mask(kHalf / 2));
+        CHECK(reuse.active_mask_bytes == kHalf + kHalf / 2);
+        reuse.release_mask(kHalf);
+        CHECK(reuse.active_mask_bytes == kHalf / 2);
+        CHECK(reuse.reserve_mask(kHalf));  // 释放后额度归还
+        CHECK(reuse.active_mask_bytes == kHalf + kHalf / 2);
+        CHECK(!reuse.exceeded);
+        // 超大单次申请在溢出前被拒绝。
+        ClipBudget oversize;
+        CHECK(!oversize.reserve_mask(SIZE_MAX));
+        CHECK(oversize.exceeded);
+        CHECK(oversize.active_mask_bytes == 0);
+    }
+
+    // 逐图元有效裁剪链命令预算：按链命令累计，达到上限后拒绝且不改已用量。
+    {
+        ClipBudget refs;
+        refs.effective_clip_cmds = kMaxClipEffectiveCmdsPerPage - 10;
+        CHECK(refs.consume_clip_reference(4));
+        CHECK(refs.consume_clip_reference(6));
+        CHECK(refs.effective_clip_cmds == kMaxClipEffectiveCmdsPerPage);
+        CHECK(!refs.consume_clip_reference(1));
+        CHECK(refs.exceeded);
+        CHECK(refs.effective_clip_cmds == kMaxClipEffectiveCmdsPerPage);
+
+        ClipBudget ref_overflow;
+        CHECK(!ref_overflow.consume_clip_reference(SIZE_MAX));
+        CHECK(ref_overflow.exceeded);
+        CHECK(ref_overflow.effective_clip_cmds == 0);
+    }
+
+    // 偶奇裁剪归一化展开工作量：预算不足必须在进入 O(n^2) 几何计算前返回 BudgetExceeded。
+    {
+        std::vector<ofdium::model::PathCmd> cmds = rect_cmds(0, 0, 100, 100);
+        const auto inner = rect_cmds(25, 25, 75, 75);
+        cmds.insert(cmds.end(), inner.begin(), inner.end());
+        size_t remaining = 0;
+        CHECK(normalize_even_odd_clip_checked(cmds, remaining) == ClipNormalizeStatus::BudgetExceeded);
+
+        std::vector<ofdium::model::PathCmd> ok_cmds = rect_cmds(0, 0, 100, 100);
+        const auto ok_inner = rect_cmds(25, 25, 75, 75);
+        ok_cmds.insert(ok_cmds.end(), ok_inner.begin(), ok_inner.end());
+        size_t plenty = kMaxClipExpandWorkPerPage;
+        CHECK(normalize_even_odd_clip_checked(ok_cmds, plenty) == ClipNormalizeStatus::Ok);
+        CHECK(plenty < kMaxClipExpandWorkPerPage);  // 实际消耗工作量
+
+        std::vector<ofdium::model::PathCmd> bad = rect_cmds(0, 0, 60, 60);
+        const auto other = rect_cmds(40, 0, 100, 60);
+        bad.insert(bad.end(), other.begin(), other.end());
+        size_t bad_budget = kMaxClipExpandWorkPerPage;
+        CHECK(normalize_even_odd_clip_checked(bad, bad_budget) == ClipNormalizeStatus::InvalidGeometry);
+        CHECK(bad_budget < kMaxClipExpandWorkPerPage);  // 几何失败也保留已计费工作
+        // 兼容接口仍保持 bool 语义。
+        std::vector<ofdium::model::PathCmd> compat = rect_cmds(0, 0, 100, 100);
+        CHECK(normalize_even_odd_clip(compat));
+    }
+
+    // 内部上限（轮廓 >256、总点数 >4096、极端曲线触点数/深度耗尽）属于 BudgetExceeded，
+    // 不再被当作几何失败或成功近似；失败时已执行展平/解析工作同样扣减。
+    {
+        std::vector<ofdium::model::PathCmd> many_contours;
+        for (int i = 0; i < 257; ++i) {
+            const auto r = rect_cmds(static_cast<double>((i % 32) * 6 + 1), static_cast<double>((i / 32) * 20 + 1),
+                                     static_cast<double>((i % 32) * 6 + 5), static_cast<double>((i / 32) * 20 + 5));
+            many_contours.insert(many_contours.end(), r.begin(), r.end());
+        }
+        size_t contours_work = kMaxClipExpandWorkPerPage;
+        CHECK(normalize_even_odd_clip_checked(many_contours, contours_work) ==
+              ClipNormalizeStatus::BudgetExceeded);
+        CHECK(contours_work < kMaxClipExpandWorkPerPage);
+
+        std::vector<ofdium::model::PathCmd> many_points;
+        many_points.push_back(make_cmd('M', {0, 0}));
+        for (int i = 1; i <= 4096; ++i) many_points.push_back(make_cmd('L', {static_cast<double>(i), 0.0}));
+        size_t points_work = kMaxClipExpandWorkPerPage;
+        CHECK(normalize_even_odd_clip_checked(many_points, points_work) == ClipNormalizeStatus::BudgetExceeded);
+        CHECK(points_work < kMaxClipExpandWorkPerPage);
+
+        std::vector<ofdium::model::PathCmd> extreme = {
+            make_cmd('M', {0, 0}),
+            make_cmd('B', {0, 1e7, 1e7, 1e7, 1e7, 0}),
+            make_cmd('C', {}),
+        };
+        size_t extreme_work = kMaxClipExpandWorkPerPage;
+        CHECK(normalize_even_odd_clip_checked(extreme, extreme_work) == ClipNormalizeStatus::BudgetExceeded);
+        CHECK(extreme_work < kMaxClipExpandWorkPerPage);
+    }
+}
+
+// 内部预算分类回归：轮廓数/点数/极端曲线触发的内部预算必须走 PAGE_BUDGET_EXCEEDED；
+// 无效偶奇重叠仍为 COMPLEX_CLIP，但重复压栈同样累计命令与事件次数，不能逃过页预算。
+void test_clip_internal_budget_classification()
+{
+    using namespace ofdium::engine::detail;
+
+    // 257 个轮廓的偶奇裁剪：内部预算，不得当作 COMPLEX_CLIP 几何失败或成功输出。
+    {
+        std::string content = "q ";
+        for (int i = 0; i < 257; ++i) {
+            const int col = i % 32;
+            const int row = i / 32;
+            content += std::to_string(col * 6 + 1) + " " + std::to_string(row * 20 + 1) + " 4 4 re ";
+        }
+        content += "W* n 0 0 0 rg 0 0 200 200 re f Q\n";
+        const CaptureResult r = capture_pdf("p2_clip_257_contours.pdf", make_page_pdf("", content).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.page.budget_exceeded);
+            CHECK(has_fallback(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(has_warning(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(!has_fallback(r.page, ofdium::model::reason::kComplexClip));
+            CHECK(r.page.clip_sets.empty());
+            CHECK(r.page.paths.empty());
+        }
+    }
+
+    // 极端曲线（展开点数/递归深度耗尽未平坦）：内部预算，不得成功近似或 COMPLEX_CLIP。
+    {
+        const std::string content =
+            "q 0 0 m 0 10000000 10000000 10000000 10000000 0 c h W* n "
+            "0 0 0 rg 0 0 200 200 re f Q\n";
+        const CaptureResult r = capture_pdf("p2_clip_extreme_curve.pdf", make_page_pdf("", content).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.page.budget_exceeded);
+            CHECK(has_fallback(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(has_warning(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(!has_fallback(r.page, ofdium::model::reason::kComplexClip));
+            CHECK(r.page.clip_sets.empty());
+            CHECK(r.page.paths.empty());
+        }
+    }
+
+    // 无效偶奇重叠裁剪（真实几何相交 → COMPLEX_CLIP）反复 q W* Q：
+    // 每次绕行的 10 条命令都累计进页命令预算，最终触发 PAGE_BUDGET_EXCEEDED。
+    {
+        constexpr size_t kCmdsPerInvalidClip = 10;
+        constexpr int kRepeats = static_cast<int>(kMaxClipPathCmdsPerPage / kCmdsPerInvalidClip + 5);
+        std::string content;
+        for (int i = 0; i < kRepeats; ++i) {
+            content += "q 20 20 100 100 re 80 20 100 100 re W* n Q ";
+        }
+        content += "\n";
+        const CaptureResult r = capture_pdf("p2_clip_invalid_repeat_cmds.pdf", make_page_pdf("", content).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.page.budget_exceeded);
+            CHECK(has_fallback(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(has_warning(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(has_fallback(r.page, ofdium::model::reason::kComplexClip));
+            CHECK(r.page.clip_sets.empty());
+            CHECK(r.page.paths.empty());
+            CHECK(r.page.counts.clips == kMaxClipPathCmdsPerPage / kCmdsPerInvalidClip);
+        }
+    }
+
+    // 退化路径（零面积 → COMPLEX_CLIP）反复压栈：命令与事件次数均累计，触及事件次数上限。
+    {
+        constexpr int kRepeats = static_cast<int>(kMaxClipAttemptsPerPage + 8);
+        std::string content;
+        for (int i = 0; i < kRepeats; ++i) content += "q 0 0 m 10 0 l W n Q ";
+        content += "\n";
+        const CaptureResult r = capture_pdf("p2_clip_attempt_limit.pdf", make_page_pdf("", content).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.page.budget_exceeded);
+            CHECK(has_fallback(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(has_warning(r.page, ofdium::model::reason::kPageBudgetExceeded));
+            CHECK(has_fallback(r.page, ofdium::model::reason::kComplexClip));
+            CHECK(r.page.clip_sets.empty());
+            CHECK(r.page.counts.clips == kMaxClipAttemptsPerPage);
         }
     }
 }
@@ -1187,6 +1650,9 @@ int main()
     test_affine_and_mask_mapping();
     test_safe_error_classification();
     test_generated_clip_cases();
+    test_clip_sharing_and_limits();
+    test_clip_budget_accounting();
+    test_clip_internal_budget_classification();
     test_generated_text_cases();
     test_generated_axial_shading_cases();
     test_generated_path_stroke_cases();

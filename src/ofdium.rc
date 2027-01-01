@@ -1,9 +1,10 @@
 // OFDium Windows 版本信息资源（DLL 文件属性可见）。
+// 版本数值须与 include/ofdium/ofdium.h 的 OFDIUM_VERSION_* 数值宏一致（D-55），CMake 配置阶段会校验。
 #include <winver.h>
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,0,0
- PRODUCTVERSION 0,1,0,0
+ FILEVERSION 0,2,1,0
+ PRODUCTVERSION 0,2,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -16,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "OFDium"
             VALUE "FileDescription", "OFDium PDF to OFD converter (C ABI v1)"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", "0.2.1.0"
             VALUE "InternalName", "OFDium"
             VALUE "LegalCopyright", "OFDium project; MuPDF (c) Artifex Software"
             VALUE "OriginalFilename", "OFDium.dll"
             VALUE "ProductName", "OFDium"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "0.2.1.0"
         END
     END
     BLOCK "VarFileInfo"

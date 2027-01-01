@@ -26,6 +26,8 @@
 - 继承/派生自 `fz_device`，实现需要的回调；未实现的回调保持默认行为（忽略），但必须在表中明确列出并归入“不关心”或“标记回退”。
 - **内存初始化陷阱（P0 实测）**：`fz_new_derived_device` 底层用 `calloc` 分配内存，不执行 C++ 构造函数或默认成员初始化，且 `fz_drop_device` 也不会调析构函数。P0 曾因此把 `current_clip_set` 的默认值 `-1` 变成 `0`，使首批对象错误关联到之后出现的裁剪快照。正式实现不要把 `std::vector` 等非平凡成员或依赖非零初值的字段直接放在派生设备里；应让设备只保存 `fz_device` 与一个指向独立构造的 C++ 状态对象的指针（在创建时显式 `new`、在设备 drop/close 前 `delete`），并显式初始化所有字段。
 - 设备内部维护显式状态：裁剪栈、组栈、蒙版栈、平铺（tile）栈、层栈、预算计数器、诊断列表、IR 操作列表、当前页的资源引用。
+- D-53 内部保护：裁剪栈最多 256 层；单页最多 32,768 次受控裁剪尝试和 32,768 个共享节点，累计路径命令最多 262,144 条，逐图元引用的有效裁剪链累计最多 1,000,000 条命令。偶奇归一化按命令、展开及相交检查等计费，每页 50,000,000 工作单位；几何失败也消耗预算。限额用于限制快照、路径处理及写出成本，不是进程内存硬上限。
+- 图片蒙版单边最多 4096 像素，解码前检查尺寸和累计容量；活跃 alpha 缓冲合计最多 64 MiB，正常出栈归还。内部保护不复用仅针对整页光栅的 `max_raster_pixels`，真实内存分配失败仍为 `OUT_OF_MEMORY`。
 - 回调按 MuPDF 的调用顺序即页面绘制顺序（z 序）把操作写入 `PageIR.ops`；同一页内不重排。
 - 回调内检测到无法表达的事件时，写入 `Unsupported` 标记并设置 `feature_flags`，不立刻抛错（由 planner 决定 AUTO 回退还是 VECTOR_ONLY 报错）。
 - 预算超限（如操作数超过 `max_ops_per_page`）时置预算标志，结束本页捕获（在 `fz_run_page` 外层通过 `fz_try/fz_catch` 收回控制流，或回调内 `fz_throw` 由外层捕获并转为页面诊断）。
@@ -37,7 +39,7 @@
 |---|---|---|---|
 | `fill_path` | 记录路径、even-odd 标志、CTM、颜色空间/颜色、alpha、裁剪快照 | `PathOp`（填充） | 路径本地坐标 + CTM 一次性变换到页面毫米 |
 | `stroke_path` | 同上，另记 `fz_stroke_state`（线宽、线帽、连接、斜接、虚线） | `PathOp`（描边） | 线宽随 CTM 缩放的正确性需验证 |
-| `clip_path` / `clip_stroke_path` | 压入裁剪栈；`pop_clip` 弹出 | 更新后续图元的 `clips[]` | P2：普通路径与偶奇路径（重定向为 NonZero）支持；`clip_stroke_path`（描边图案/渐变触发）显式回退 `STROKE_CLIP` |
+| `clip_path` / `clip_stroke_path` | 压入裁剪栈；`pop_clip` 弹出 | 更新后续图元的 `clip_set` 父链索引（D-53） | P2：普通路径与偶奇路径（重定向为 NonZero）支持；`clip_stroke_path`（描边图案/渐变触发）显式回退 `STROKE_CLIP` |
 | `fill_text` | 记录字形列表（gid、Unicode、位置、前进量）、字体引用、字号、填充色、alpha、CTM、渲染模式 | `TextOp` | 详见 3.3 |
 | `stroke_text` | 同上，描边属性 | `TextOp`（描边） | OFD 文字支持描边属性 |
 | `clip_text` / `clip_stroke_text` | 文字作为裁剪区 | `ClipPath` | P2：`clip_text`（`Tr=4/5` 字形裁剪）用字形轮廓合并为路径裁剪区；`clip_stroke_text`（描边图案/渐变触发）显式回退 `STROKE_CLIP` |

@@ -1,8 +1,10 @@
-# Pdf2Ofd
+# OFDium（Pdf2Ofd）
+
+产品版本 **0.2.1**，Windows x64、纯 C ABI v1。治理 P2 的资源约束、写出及交付规则见 [D-53～55](docs/decisions.md)。下文产品里程碑与安全治理优先级分别编号。
 
 将 PDF 转换为 OFD（GB/T 33190-2016《电子文件存储与交换格式 版式文档》）的 Windows C++ 动态库项目。
 
-> 当前状态：**P0～P5 全部完成（2027-01-01，P5 交付 D-44）；性能阶段 A/B 完成（D-45～D-47，保留 `p5-baseline` 对比）**（字体嵌入/子集化/CGTransform、透明组展平与镜像文字、径向渐变椭圆参数、图像长尾转 PNG、预算策略；P5 元数据/书签/链接注释、DLL 版本资源与交付打包、集成/限制文档、健壮性测试与最终验收；阶段 A 文档级字体缓存；阶段 B 页面级流式管线 + 流式 ZIP：5M 943 页 12.5 s/31 MB，30M 2143 页 31 s/47.8 MB；固定样本 31 份/30 非加密全量度量 30/30 通过，D 级清零，Release/Debug ctest 5/5）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；对比报告见 [docs/10-performance-comparison-report.md](docs/10-performance-comparison-report.md)；集成/限制见 [docs/08-integration-guide.md](docs/08-integration-guide.md) 与 [docs/09-limitations-and-known-issues.md](docs/09-limitations-and-known-issues.md)。
+> 产品里程碑历史记录（下列 5/5 为当时测试集，治理验收见质量基线末节）：**P0～P5 全部完成（2027-01-01，P5 交付 D-44）；性能阶段 A/B 完成（D-45～D-47，保留 `p5-baseline` 对比）**（字体嵌入/子集化/CGTransform、透明组展平与镜像文字、径向渐变椭圆参数、图像长尾转 PNG、预算策略；P5 元数据/书签/链接注释、DLL 版本资源与交付打包、集成/限制文档、健壮性测试与最终验收；阶段 A 文档级字体缓存；阶段 B 页面级流式管线 + 流式 ZIP：5M 943 页 12.5 s/31 MB，30M 2143 页 31 s/47.8 MB；固定样本 31 份/30 非加密全量度量 30/30 通过，D 级清零，Release/Debug ctest 5/5）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；对比报告见 [docs/10-performance-comparison-report.md](docs/10-performance-comparison-report.md)；集成/限制见 [docs/08-integration-guide.md](docs/08-integration-guide.md) 与 [docs/09-limitations-and-known-issues.md](docs/09-limitations-and-known-issues.md)。
 
 ## 目标
 
@@ -37,7 +39,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-38） |
+| [docs/decisions.md](docs/decisions.md) | 决策记录（D-01 ～ D-55） |
 | [docs/01-requirements-and-scope.md](docs/01-requirements-and-scope.md) | 背景、目标、范围、非目标、关键需求与验收原则 |
 | [docs/02-architecture.md](docs/02-architecture.md) | 总体架构、模块划分、IR、转换流程、错误模型、目录规划 |
 | [docs/03-mupdf-integration.md](docs/03-mupdf-integration.md) | MuPDF 设备捕获、字体/图像/渐变获取、回退渲染、P0 验证清单 |
@@ -53,10 +55,10 @@
 | [docs/09-limitations-and-known-issues.md](docs/09-limitations-and-known-issues.md) | 限制清单、显式回退原因码、已知问题与兼容性说明 |
 | [docs/third-party-notices.md](docs/third-party-notices.md) | 第三方组件、内置替换字体与测试字体的许可登记 |
 
-## 仓库结构（P1 实际布局）
+## 仓库结构
 
 ```
-Pdf2Ofd/
+OFDium/
 ├─ docs/                    设计文档、P0 报告、首份质量基线
 ├─ references/              规范原文 PDF、提取文本与 XSD（随仓库保存，D-30）
 ├─ include/ofdium/ofdium.h  公开 C ABI 头文件（唯一对外头文件）
@@ -67,7 +69,7 @@ Pdf2Ofd/
 ├─ tools/                   调试 CLI（ofdium_cli.cpp）、自动化度量（ofdium_metrics.py）、XSD 直验（ofd_xsd_validate.py）
 ├─ third_party/zlib/        内置 zlib 1.3.2（zlib License，D-29）
 ├─ CMakeLists.txt           构建入口
-└─ CMakePresets.json        构建预设（release / debug）
+└─ CMakePresets.json        构建预设（release / debug / asan）
 ```
 
 MuPDF 商业 SDK 不纳入版本库：可放到 `third_party/mupdf/`（`include/` + `lib/release`/`lib/debug` 或 `release/`/`debug/`），或由 `OFDIUM_MUPDF_ROOT` 缓存变量/环境变量提供。GB/T 33190-2016 标准原文及 XSD 已随仓库保存到 `references/`（D-30，说明见 `references/README.md`）。
@@ -80,7 +82,7 @@ cmake --build --preset release
 ctest --preset release
 ```
 
-产物位于 `build/release/bin/Release/`：`OFDium.dll`（含 Windows 版本资源）、`OFDium.lib`、`ofdium-cli.exe` 与测试可执行文件。每次转换同时自动写出侧车报告 `<ofd_path>.report.json`；`options.password` 按 CP_ACP 普通窄字符解释。CTest 包含 `ofdium.unit`、`ofdium.abi`、`ofdium.robustness`、`ofdium.c_consumer` 与 `ofdium.xsd`（需要 PATH 上的 Python 具备 `lxml`）。
+`build/release/bin/Release/` 包含 `OFDium.dll`、`ofdium-cli.exe` 与测试可执行文件；导入库为 `build/release/Release/OFDium.lib`。每次转换同时自动写出侧车报告 `<ofd_path>.report.json`；`options.password` 按 CP_ACP 普通窄字符解释。启用测试需要 Python 和 `lxml.etree`，可在配置时传 `-DOFDIUM_PYTHON=<解释器绝对路径>`。完整验收还需 [视觉工具及基线](docs/06-test-and-metrics.md)，测试跳过不算通过。部署前检查 [运行库依赖](docs/08-integration-guide.md)。
 
 安装交付产物（DLL/导入库/CLI/头文件/许可与文档，安装到 `install/`）：
 
@@ -88,11 +90,11 @@ ctest --preset release
 cmake --install build/release --config Release --prefix install
 ```
 
-自动化度量（默认 21 份固定样本；外部工具路径可用 `--help` 查看或通过环境变量覆盖）：
+自动化度量（30 份非加密固定样本，先按 06 文档构建独立渲染器并准备参考数据；仅采集时用 `--report-only`）：
 
 ```powershell
-python tools\ofdium_metrics.py --out out\metrics
-python tools\ofd_xsd_validate.py out\metrics\cases\01_clip_complex\output.ofd --json out\xsd.json
+python -B tools/ofdium_metrics.py --out build/metrics --baseline out/metrics_phaseB/summary.json
+python -B tools/ofd_xsd_validate.py build/metrics/cases/01_cff_opentype/output.ofd --json build/xsd.json
 ```
 
 ## P2 增量（2026-12-31 完成）

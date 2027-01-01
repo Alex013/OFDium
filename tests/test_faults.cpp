@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <algorithm>
 #include <fstream>
 #include <new>
 #include <string>
@@ -156,6 +157,92 @@ bool read_report_text(const fs::path& ofd_path, std::string& out)
     return true;
 }
 
+// OFD 为 ZIP：条目名在本地文件头中明文出现，可直接确认链接注释等条目存在。
+bool file_contains(const fs::path& path, const char* needle)
+{
+    if (needle == nullptr) return false;
+    std::vector<unsigned char> bytes;
+    if (!read_bytes(path, bytes)) return false;
+    const char* begin = reinterpret_cast<const char*>(bytes.data());
+    const size_t len = std::strlen(needle);
+    return std::search(begin, begin + bytes.size(), needle, needle + len) != begin + bytes.size();
+}
+
+// 生成最小合法单页 PDF（可选 URI 链接与页面边长），用于在预算回退中验证链接保留与预渲染释放。
+std::string build_rects_pdf(double page_size, bool with_link)
+{
+    struct Obj {
+        int id;
+        std::string body;
+    };
+    const std::string content = "0 0 20 20 re f\n30 30 20 20 re f\n";
+    std::string page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + std::to_string(static_cast<int>(page_size)) +
+                       " " + std::to_string(static_cast<int>(page_size)) +
+                       "] /Resources << >> /Contents 4 0 R";
+    if (with_link) page += " /Annots [5 0 R]";
+    page += " >>";
+    std::vector<Obj> objs = {
+        {1, "<< /Type /Catalog /Pages 2 0 R >>"},
+        {2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"},
+        {3, page},
+        {4, "<< /Length " + std::to_string(content.size() + 1) + " >>\nstream\n" + content + "\nendstream"},
+        {5, "<< /Type /Annot /Subtype /Link /Rect [10 10 80 40] /Border [0 0 0] "
+            "/A << /S /URI /URI (https://example.com/ofdium-link) >> >>"},
+    };
+    std::string out = "%PDF-1.7\n";
+    std::vector<size_t> offsets(6, 0);
+    for (const Obj& ob : objs) {
+        offsets[static_cast<size_t>(ob.id)] = out.size();
+        out += std::to_string(ob.id) + " 0 obj\n" + ob.body + "\nendobj\n";
+    }
+    const size_t xref_off = out.size();
+    out += "xref\n0 6\n0000000000 65535 f \n";
+    for (int id = 1; id < 6; ++id) {
+        char line[32];
+        std::snprintf(line, sizeof(line), "%010zu 00000 n \n", offsets[static_cast<size_t>(id)]);
+        out += line;
+    }
+    out += "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + std::to_string(xref_off) + "\n%%EOF\n";
+    return out;
+}
+
+// 生成扫描件样式单页 PDF：100x100 灰度图铺满 50x50pt 页面（有效源图 DPI=144），
+// 图像之后还有一条路径；max_ops_per_page=1 时图像先入 IR、路径触发预算回退，用于验证扫描标记与源 DPI 提示保留。
+std::string build_scan_page_pdf()
+{
+    struct Obj {
+        int id;
+        std::string body;
+    };
+    std::string image(100u * 100u, static_cast<char>(0x80));
+    const std::string content = "q 50 0 0 50 0 0 cm /Im0 Do Q\n0 0 10 10 re f\n";
+    std::vector<Obj> objs = {
+        {1, "<< /Type /Catalog /Pages 2 0 R >>"},
+        {2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"},
+        {3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 50] "
+            "/Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>"},
+        {4, "<< /Length " + std::to_string(content.size() + 1) + " >>\nstream\n" + content + "\nendstream"},
+        {5, "<< /Type /XObject /Subtype /Image /Width 100 /Height 100 /ColorSpace /DeviceGray "
+            "/BitsPerComponent 8 /Length " + std::to_string(image.size()) + " >>\nstream\n" + image +
+                "\nendstream"},
+    };
+    std::string out = "%PDF-1.7\n";
+    std::vector<size_t> offsets(6, 0);
+    for (const Obj& ob : objs) {
+        offsets[static_cast<size_t>(ob.id)] = out.size();
+        out += std::to_string(ob.id) + " 0 obj\n" + ob.body + "\nendobj\n";
+    }
+    const size_t xref_off = out.size();
+    out += "xref\n0 6\n0000000000 65535 f \n";
+    for (int id = 1; id < 6; ++id) {
+        char line[32];
+        std::snprintf(line, sizeof(line), "%010zu 00000 n \n", offsets[static_cast<size_t>(id)]);
+        out += line;
+    }
+    out += "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + std::to_string(xref_off) + "\n%%EOF\n";
+    return out;
+}
+
 // 在 ZIP 中央目录中按名称查找条目，返回压缩方法与未压缩字节数。
 // 用于断言子集失败时写出的字体资源确实是完整字体程序，而不是部分或空数据。
 bool find_zip_entry(const fs::path& path, const char* wanted, uint16_t& method, uint32_t& uncompressed_size)
@@ -255,12 +342,16 @@ void OFDIUM_CALL collect_warning_log(ofdium_log_level level, const char* message
 
 ConvertResult convert_file(const fs::path& pdf, const fs::path& ofd, ofdium_mode mode,
                            ofdium_font_policy font_policy = OFDIUM_FONT_POLICY_AUTO,
-                           std::string* warning_log = nullptr)
+                           std::string* warning_log = nullptr, uint32_t max_ops_per_page = 0,
+                           uint32_t fallback_dpi = 0, uint64_t max_raster_pixels = 0)
 {
     ofdium_options options{};
     ofdium_options_init(&options);
     options.mode = mode;
     options.font_policy = font_policy;
+    if (max_ops_per_page > 0) options.max_ops_per_page = max_ops_per_page;
+    if (fallback_dpi > 0) options.fallback_dpi = fallback_dpi;
+    if (max_raster_pixels > 0) options.max_raster_pixels = max_raster_pixels;
     ofdium_callbacks callbacks{};
     const ofdium_callbacks* callbacks_ptr = nullptr;
     if (warning_log != nullptr) {
@@ -528,6 +619,31 @@ void test_probe_semantics()
         main_threw = true;
     }
     CHECK(main_threw);
+    reset_fault();
+
+    // 观测探针：与抛异常布防相互独立，命中记录数值且只触发一次；reset 清除全部状态。
+    reset_fault();
+    arm_fault("unit.throw.side");
+    arm_observe("unit.observe");
+    observe_point("unit.other", 9);
+    CHECK(!observe_hit());
+    observe_point("unit.observe", 42);
+    CHECK(observe_hit());
+    CHECK(observed_value() == 42);
+    observe_point("unit.observe", 43);
+    CHECK(observed_value() == 42);  // 一次性，不重复记录
+    CHECK(fault_armed());         // 观测命中不解除抛异常布防
+    reset_fault();
+    CHECK(!observe_hit());
+    CHECK(observed_value() == 0);
+    arm_observe("unit.observe.empty");
+    observe_point("unit.observe.empty", 0);
+    CHECK(observe_hit());
+    CHECK(observed_value() == 0);
+    const std::string observe_long(200, 'o');
+    arm_observe(observe_long.c_str());
+    observe_point(observe_long.c_str(), 7);
+    CHECK(!observe_hit());  // 超长名称拒绝布防
     reset_fault();
 
     // 过长名称直接拒绝布防，避免截断误命中；force_failure 同样不得命中。
@@ -842,6 +958,156 @@ void test_subset_failure_fallback()
     CHECK(!ec);
 }
 
+// D-53：AUTO 回退在渲染前释放失效矢量载荷（含容量），并保留链接、诊断与扫描 DPI 提示。
+// 通过非抛出观测探针在“渲染前”读取容器元素与容量之和，要求为 0；成功与失败路径都覆盖。
+void test_auto_fallback_release()
+{
+    using namespace ofdium::testing;
+    const fs::path dir = g_temp_root / "auto_fallback_release";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    CHECK(!ec);
+
+    // 1) 链接页因操作预算触发 AUTO 回退：释放先于渲染，链接注释与回退诊断保留。
+    {
+        const fs::path pdf = dir / "linked.pdf";
+        const fs::path out = dir / "linked.ofd";
+        CHECK(write_text(pdf, build_rects_pdf(200.0, true)));
+        reset_fault();
+        arm_observe("pipeline.auto_pre_render_ir");
+        const ConvertResult r = convert_file(pdf, out, OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO, nullptr, 1);
+        const bool observed = observe_hit();
+        const uint64_t residue = observed_value();
+        reset_fault();
+        CHECK(r.code == OFDIUM_OK);
+        CHECK(observed);
+        CHECK(residue == 0);
+        CHECK(is_valid_ofd_zip(out));
+        CHECK(file_contains(out, "Doc_0/Annotations/Page_0.xml"));
+        std::string report;
+        CHECK(read_report_text(out, report));
+        CHECK(report.find("\"mode\": \"raster_fallback\"") != std::string::npos);
+        CHECK(report.find("PAGE_BUDGET_EXCEEDED") != std::string::npos);
+    }
+
+    // 2) 扫描样式页：源图 DPI 提示（144 > fallback_dpi 72）与 scan_page 必须在释放 images 前提取并保留，
+    //    回退渲染使用源图 DPI 而不是退回到 72。
+    {
+        const fs::path pdf = dir / "scan_budget.pdf";
+        const fs::path out = dir / "scan_budget.ofd";
+        CHECK(write_text(pdf, build_scan_page_pdf()));
+        reset_fault();
+        arm_observe("pipeline.auto_pre_render_ir");
+        const ConvertResult r = convert_file(pdf, out, OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO, nullptr, 1, 72);
+        const bool observed = observe_hit();
+        const uint64_t residue = observed_value();
+        reset_fault();
+        CHECK(r.code == OFDIUM_OK);
+        CHECK(observed);
+        CHECK(residue == 0);
+        CHECK(is_valid_ofd_zip(out));
+        std::string report;
+        CHECK(read_report_text(out, report));
+        CHECK(report.find("\"mode\": \"raster_fallback\"") != std::string::npos);
+        CHECK(report.find("\"scan_page\": true") != std::string::npos);
+        CHECK(report.find("\"raster_dpi\": 144") != std::string::npos);
+        CHECK(report.find("PAGE_BUDGET_EXCEEDED") != std::string::npos);
+    }
+
+    // 3) 真实回退成功路径（SOFT_MASK）：诊断仍写入报告；观测确认释放发生在渲染之前。
+    const fs::path soft_pdf = data_dir() / "group_softmask.pdf";
+    {
+        const fs::path out = dir / "soft_ok.ofd";
+        reset_fault();
+        arm_observe("pipeline.auto_pre_render_ir");
+        const ConvertResult r = convert_file(soft_pdf, out, OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+        const bool observed = observe_hit();
+        const uint64_t residue = observed_value();
+        reset_fault();
+        CHECK(r.code == OFDIUM_OK);
+        CHECK(observed);
+        CHECK(residue == 0);
+        CHECK(is_valid_ofd_zip(out));
+        std::string report;
+        CHECK(read_report_text(out, report));
+        CHECK(report.find("\"mode\": \"raster_fallback\"") != std::string::npos);
+        CHECK(report.find("SOFT_MASK") != std::string::npos);
+    }
+
+    // 4) 回退渲染返回失败（大页面像素预算在 72 DPI 仍无法满足）：释放已先发生，
+    //    失败报告保留回退原因诊断，旧目标保持不变且不残留原子写临时文件。
+    {
+        const fs::path big_pdf = dir / "big_budget.pdf";
+        const fs::path out = dir / "big_budget_fail.ofd";
+        CHECK(write_text(big_pdf, build_rects_pdf(2000.0, false)));
+        const std::string sentinel = "OFDIUM-SENTINEL-AUTO-RELEASE";
+        CHECK(write_text(out, sentinel));
+        reset_fault();
+        arm_observe("pipeline.auto_pre_render_ir");
+        // max_ops_per_page=1 触发 AUTO 回退；max_raster_pixels=1000000 是 ABI 允许的最小预算，
+        // 对 2000x2000pt 页面在 72 DPI 需要 4,000,000 像素，会在调用渲染前返回预算失败。
+        const ConvertResult r =
+            convert_file(big_pdf, out, OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO, nullptr, 1, 72, 1000000);
+        const bool observed = observe_hit();
+        const uint64_t residue = observed_value();
+        reset_fault();
+        CHECK(r.code == OFDIUM_ERR_BUDGET_EXCEEDED);
+        CHECK(observed);
+        CHECK(residue == 0);
+        CHECK(std::string(r.message).find("raster fallback failed") != std::string::npos);
+        std::vector<unsigned char> target;
+        CHECK(read_bytes(out, target));
+        CHECK(std::string(target.begin(), target.end()) == sentinel);
+        std::string report;
+        CHECK(read_report_text(out, report));
+        CHECK(report.find("PAGE_BUDGET_EXCEEDED") != std::string::npos);
+        CHECK(report.find("RASTER_RENDER_FAILED") != std::string::npos);
+        CHECK(count_temp_leftovers(dir) == 0);
+    }
+
+    // 5) 回退渲染抛 OOM（engine.render 故障）：异常前释放已完成；失败码精确为 OUT_OF_MEMORY，
+    //    旧目标保持不变、无残留临时文件。
+    {
+        const fs::path out = dir / "soft_render_throw.ofd";
+        const std::string sentinel = "OFDIUM-SENTINEL-AUTO-RENDER-THROW";
+        CHECK(write_text(out, sentinel));
+        reset_fault();
+        arm_fault("engine.render");
+        arm_observe("pipeline.auto_pre_render_ir");
+        const ConvertResult r = convert_file(soft_pdf, out, OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+        const bool observed = observe_hit();
+        const uint64_t residue = observed_value();
+        const bool render_hit = fault_hit();
+        reset_fault();
+        CHECK(r.code == OFDIUM_ERR_OUT_OF_MEMORY);
+        CHECK(render_hit);
+        CHECK(observed);
+        CHECK(residue == 0);
+        std::vector<unsigned char> target;
+        CHECK(read_bytes(out, target));
+        CHECK(std::string(target.begin(), target.end()) == sentinel);
+        std::string report;
+        CHECK(read_report_text(out, report));
+        CHECK(report.find("OUT_OF_MEMORY") != std::string::npos);
+        CHECK(count_temp_leftovers(dir) == 0);
+    }
+
+    // 6) 非回退矢量页不得触发预渲染释放观测点（避免无谓改动正常矢量路径）。
+    {
+        const fs::path out = dir / "simple_vector.ofd";
+        reset_fault();
+        arm_observe("pipeline.auto_pre_render_ir");
+        const ConvertResult r = convert_file(data_dir() / "simple.pdf", out, OFDIUM_MODE_AUTO);
+        const bool observed = observe_hit();
+        reset_fault();
+        CHECK(r.code == OFDIUM_OK);
+        CHECK(!observed);
+    }
+
+    fs::remove_all(dir, ec);
+    CHECK(!ec);
+}
+
 }  // namespace
 
 int main()
@@ -886,6 +1152,11 @@ int main()
     // R03～05 增补：子集化 OOM 精确失败（旧目标保护与恢复）及非异常子集失败回退整字体（D-51）。
     test_precommit_fault("pipeline.subset", "embedded_font.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
     test_subset_failure_fallback();
+
+    // D-53：AUTO 回退渲染前释放失效矢量载荷；预渲染故障点验证错误边界与既有目标保护。
+    test_auto_fallback_release();
+    test_precommit_fault("pipeline.auto_pre_render", "group_softmask.pdf", OFDIUM_MODE_AUTO,
+                         OFDIUM_FONT_POLICY_AUTO);
 
     // 清理全局临时根目录，残留句柄会导致删除失败。
     std::error_code ec;
