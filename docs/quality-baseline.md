@@ -147,6 +147,25 @@ build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
 - 镜像文字样本 `corpus/11.pdf`（6 页，SimSun 系统引用）：OFD 全矢量输出，OFDRW 平均/最大 1.99%/2.69%、MAE 1.13；zc310 5.15%/6.20%、MAE 4.80（单一样本，环境字体与渲染器差异未进一步归类）。
 - 仍保留显式回退：非 Normal 混合模式、组 alpha<1/挖空组、退化/描边裁剪；待后续处理：大文件超时（性能/预算）、Pattern/软蒙版、图像编码长尾。
 
+### 性能优化阶段 B 基线（2027-01-01，D-46/D-47；对比报告 `docs/10-performance-comparison-report.md`）
+
+- 同机 Release、同一 CLI 参数，峰值 RSS 采样进程树（30ms）；单次测量时间受机器负载/杀毒扫描影响有波动，内存数据稳定。
+- 三版本对比（完整逐项表格见 `docs/10-performance-comparison-report.md` 与 `out/phaseB/comparison_report.md`）：
+
+| 用例 | 基线 p5-baseline | 阶段 A | 阶段 B |
+|---|---:|---:|---:|
+| `bench_sys_200`（200 页系统文字） | 0.78 s / 32.0 MB / 199,909 B | 0.72 s / 26.5 MB / 199,909 B | 0.40 s / 9.4 MB / 199,909 B |
+| `bench_embedded_100`（100 页嵌入 OTF） | 0.45 s / 43.8 MB / 186,095 B | 0.28 s / 20.0 MB / 186,095 B | 0.25 s / 9.5 MB / 186,095 B |
+| `bench_emoji_100`（100 页嵌入 TTF） | 0.66 s / 48.6 MB / 70,067 B | 0.39 s / 8.7 MB / 70,067 B | 0.35 s / 8.4 MB / 70,067 B |
+| `bench_cjk_sub_20`（20 页 PREFER_TEXT CJK） | 8.69 s / 498.5 MB / 6,681,345 B | 5.19 s / 96.3 MB / 6,681,345 B | 3.78 s / 71.7 MB / 6,681,345 B |
+| `corpus/5M.pdf`（943 页嵌入字体文字） | 156.85 s / 618.8 MB / 7,413,589 B | 147.42 s / 245.4 MB / 7,413,589 B | 12.48 s / 31.0 MB / 7,565,479 B |
+| `structure.pdf`（2 页） | 0.09 s / 1.9 MB / 3,622 B | 0.10 s / 7.5 MB / 3,622 B | 0.10 s / 7.5 MB / 3,622 B |
+
+- `5M.pdf` 输出字节变化原因：D-47 修复了同名嵌入/系统字体别名歧义（旧版把部分系统文字错配到仅含少量字形的嵌入子集字体），新版严格校验 0 错 0 警；`bench_sys_200`/`embedded_100`/`emoji_100`/`cjk_sub_20`/`structure` 三版本输出 SHA-256 完全一致；固定样本 30/30 输出与 P5 基线字节一致。
+- `corpus/30M.pdf`（2143 页）：阶段 B 全量矢量转换 **31.04 s / 47.8 MB**，输出 16,850,381 B，zc310 strict **valid（errors=0, warnings=0, files=2150）**；阶段 A/基线在该样本上远超批处理时限（未完成），阶段 B 已可完成。
+- 内存特征：峰值 RSS 与页数基本解耦（`5M` 31 MB、`30M` 47.8 MB），由“全页 IR + 整包 ZIP”降为“当前页 + 唯一资源元数据 + 磁盘 spool”。
+- 回归：Release/Debug `ctest` 5/5；固定样本 30/30 全量度量通过（18 XSD + zc310 strict + OFDRW/zc310 视觉对比），30 个非加密固定样本输出与 P5 基线字节一致。
+
 ### 性能优化阶段 A 基线（2027-01-01，D-45；对比版本 `p5-baseline`）
 
 - 保留对比版本：Git 标签 `p5-baseline`；基线二进制位于 `out/baseline_p5/bin/`，基准 PDF 与结果位于 `out/bench/`。

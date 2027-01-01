@@ -217,6 +217,113 @@ bool write_file_atomic(const std::wstring& target, const void* data, size_t size
     return true;
 }
 
+AtomicFileWriter::AtomicFileWriter() = default;
+
+AtomicFileWriter::~AtomicFileWriter()
+{
+    if (!committed_) abort();
+}
+
+bool AtomicFileWriter::open(const std::wstring& target, std::string& error)
+{
+    if (handle_ != nullptr) {
+        error = "atomic file writer already open";
+        return false;
+    }
+    static std::atomic<uint64_t> seq{0};
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed) + 1;
+        temp_ = join_temp_path(target, n);
+        h = CreateFileW(temp_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) {
+            error = win32_error_text("create temporary output file", static_cast<unsigned long>(err));
+            temp_.clear();
+            return false;
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        error = "cannot allocate unique temporary output file name";
+        temp_.clear();
+        return false;
+    }
+    handle_ = static_cast<void*>(h);
+    target_ = target;
+    bytes_written_ = 0;
+    committed_ = false;
+    return true;
+}
+
+bool AtomicFileWriter::write(const void* data, size_t size, std::string& error)
+{
+    if (handle_ == nullptr) {
+        error = "atomic file writer is not open";
+        return false;
+    }
+    HANDLE h = static_cast<HANDLE>(handle_);
+    const uint8_t* ptr = static_cast<const uint8_t*>(data);
+    size_t remaining = size;
+    while (remaining > 0) {
+        const DWORD chunk = static_cast<DWORD>(remaining > 0x40000000u ? 0x40000000u : remaining);
+        DWORD written = 0;
+        if (!WriteFile(h, ptr, chunk, &written, nullptr) || written != chunk) {
+            error = win32_error_text("write temporary output file", static_cast<unsigned long>(GetLastError()));
+            return false;
+        }
+        ptr += written;
+        remaining -= written;
+        bytes_written_ += written;
+    }
+    return true;
+}
+
+bool AtomicFileWriter::commit(std::string& error)
+{
+    if (handle_ == nullptr || committed_) {
+        error = "atomic file writer is not open";
+        return false;
+    }
+    HANDLE h = static_cast<HANDLE>(handle_);
+    bool ok = true;
+    if (!FlushFileBuffers(h)) {
+        error = win32_error_text("flush temporary output file", static_cast<unsigned long>(GetLastError()));
+        ok = false;
+    }
+    if (!CloseHandle(h) && ok) {
+        error = win32_error_text("close temporary output file", static_cast<unsigned long>(GetLastError()));
+        ok = false;
+    }
+    handle_ = nullptr;
+    if (!ok) {
+        DeleteFileW(temp_.c_str());
+        temp_.clear();
+        return false;
+    }
+    if (!MoveFileExW(temp_.c_str(), target_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        error = win32_error_text("replace output file", static_cast<unsigned long>(GetLastError()));
+        DeleteFileW(temp_.c_str());
+        temp_.clear();
+        return false;
+    }
+    temp_.clear();
+    committed_ = true;
+    return true;
+}
+
+void AtomicFileWriter::abort()
+{
+    if (handle_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(handle_));
+        handle_ = nullptr;
+    }
+    if (!committed_ && !temp_.empty()) {
+        DeleteFileW(temp_.c_str());
+        temp_.clear();
+    }
+}
+
 void remove_file_if_exists(const std::wstring& path)
 {
     if (!path.empty()) {

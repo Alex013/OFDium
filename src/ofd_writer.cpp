@@ -1,6 +1,7 @@
 #include "ofd_writer.h"
 
 #include "model.h"
+#include "platform.h"
 
 #include <zlib.h>
 
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -198,9 +200,9 @@ bool needs_cg_transform(const std::vector<DrawGlyph>& draws)
     return false;
 }
 
-std::string cg_transform_xml(const std::vector<DrawGlyph>& draws)
+std::string cg_transform_xml(const std::vector<DrawGlyph>& draws, bool force)
 {
-    if (!needs_cg_transform(draws)) return {};
+    if (!force && !needs_cg_transform(draws)) return {};
     std::string out;
     for (const DrawGlyph& d : draws) {
         if (d.gid < 0) return {};  // 不可靠 GID 时不写变换，交由字体 cmap 回退
@@ -523,40 +525,74 @@ struct FontRes {
     bool mono = false;
     bool embedded = false;
     std::string filename;
-    std::vector<uint8_t> bytes;
+    std::shared_ptr<const EmbeddedFont> source;  // 嵌入字体源程序（子集化前；跨页共享）
+    std::set<int> used_gids;                     // 文档内使用到的 GID（供收尾统一子集化）
 };
 
 struct ImageRes {
     int id = 0;
     std::string format;
     std::string filename;
-    std::vector<uint8_t> bytes;
+};
+
+enum class EntryKind { FrontPre, AnnotationFile, FrontPost, Page, Image, Font };
+
+// Builder 的出口：内存构建（build_ofd/测试）直接收集 ZipEntry；流式构建写到临时 spool。
+class BuildSink {
+public:
+    virtual ~BuildSink() = default;
+    virtual void add(EntryKind kind, std::string name, const void* data, size_t size, bool compress) = 0;
+};
+
+class MemorySink : public BuildSink {
+public:
+    void add(EntryKind, std::string name, const void* data, size_t size, bool compress) override
+    {
+        ZipEntry e;
+        e.name = std::move(name);
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        e.data.assign(p, p + size);
+        e.compress = compress;
+        entries.push_back(std::move(e));
+    }
+    std::vector<ZipEntry> entries;
 };
 
 class Builder {
 public:
-    std::vector<uint8_t> finish(const std::vector<PageIR>& pages, const std::string& doc_id_hex,
-                                const DocumentExtras& extras);
+    Builder(BuildSink* sink, FontSubsetFn subset_fn, std::vector<std::string>* subset_names)
+        : sink_(sink), subset_fn_(std::move(subset_fn)), subset_names_(subset_names)
+    {
+    }
+    void add_page(const PageIR& page);
+    void finish(const std::string& doc_id_hex, const DocumentExtras& extras);
     void check_page(const PageIR& page) { (void)page_xml(page); }
 
 private:
     int alloc_id() { return next_id_++; }
     int intern_font(const TextOp& text);
     int intern_image(const ImageOp& image);
+    void note_font_gids(int font_id, const TextOp& text);
+    void emit(EntryKind kind, const std::string& name, const std::string& data, bool compress);
+    void emit(EntryKind kind, const std::string& name, const std::vector<uint8_t>& data, bool compress);
     std::string page_xml(const PageIR& page);
     std::string action_xml(bool has_uri, const std::string& uri, bool has_goto, int target_page) const;
     void append_outline_xml(std::string& out, const std::vector<OutlineNode>& nodes) const;
-    std::string page_annot_xml(const PageIR& page);
+    std::string page_annot_xml(const std::vector<LinkAnnot>& links);
     std::string annotations_index_xml() const;
     std::string doc_info_xml(const std::string& doc_id, const DocumentMetadata& md) const;
 
+    BuildSink* sink_ = nullptr;
+    FontSubsetFn subset_fn_;
+    std::vector<std::string>* subset_names_ = nullptr;
     int next_id_ = 1;
     std::vector<int> page_ids_;
-    std::vector<std::string> page_xmls_;
-    std::vector<std::string> annotation_xmls_;
+    std::vector<std::vector<LinkAnnot>> page_links_;
     std::vector<int> annotation_page_indices_;
     std::vector<FontRes> fonts_;
+    std::map<int, size_t> font_positions_;
     std::map<std::string, int> font_index_;
+    std::map<const EmbeddedFont*, std::string> font_ptr_keys_;
     std::vector<ImageRes> images_;
     std::map<std::string, int> image_index_;
     int image_counter_ = 0;
@@ -593,10 +629,10 @@ void Builder::append_outline_xml(std::string& out, const std::vector<OutlineNode
     }
 }
 
-std::string Builder::page_annot_xml(const PageIR& page)
+std::string Builder::page_annot_xml(const std::vector<LinkAnnot>& links)
 {
     std::string body;
-    for (const LinkAnnot& link : page.links) {
+    for (const LinkAnnot& link : links) {
         double x0 = link.rect[0];
         double y0 = link.rect[1];
         double x1 = link.rect[2];
@@ -655,15 +691,33 @@ std::string Builder::doc_info_xml(const std::string& doc_id, const DocumentMetad
     return out;
 }
 
+void Builder::emit(EntryKind kind, const std::string& name, const std::string& data, bool compress)
+{
+    if (sink_ != nullptr) sink_->add(kind, name, data.data(), data.size(), compress);
+}
+
+void Builder::emit(EntryKind kind, const std::string& name, const std::vector<uint8_t>& data, bool compress)
+{
+    if (sink_ != nullptr) sink_->add(kind, name, data.data(), data.size(), compress);
+}
+
 int Builder::intern_font(const TextOp& text)
 {
     if (text.embedded != nullptr && !text.embedded->bytes.empty()) {
         const EmbeddedFont& ef = *text.embedded;
         const std::string format = ef.format == "otf" ? "otf" : "ttf";
-        const uint64_t h1 = fnv1a64(ef.bytes.data(), ef.bytes.size(), 1469598103934665603ULL);
-        const uint64_t h2 = fnv1a64(ef.bytes.data(), ef.bytes.size(), 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL);
         const std::string ps = ef.postscript_name.empty() ? ef.family : ef.postscript_name;
-        const std::string key = "E|" + format + "|" + ps + "|" + hex64(h1) + ":" + hex64(h2);
+        std::string key;
+        const auto cached_key = font_ptr_keys_.find(&ef);
+        if (cached_key != font_ptr_keys_.end()) {
+            key = cached_key->second;
+        }
+        else {
+            const uint64_t h1 = fnv1a64(ef.bytes.data(), ef.bytes.size(), 1469598103934665603ULL);
+            const uint64_t h2 = fnv1a64(ef.bytes.data(), ef.bytes.size(), 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL);
+            key = "E|" + format + "|" + ps + "|" + hex64(h1) + ":" + hex64(h2);
+            font_ptr_keys_.emplace(&ef, key);
+        }
         const auto found = font_index_.find(key);
         if (found != font_index_.end()) {
             return found->second;
@@ -678,10 +732,11 @@ int Builder::intern_font(const TextOp& text)
         fr.mono = text.mono;
         fr.embedded = true;
         fr.filename = "font_" + std::to_string(font_counter_++) + (format == "otf" ? ".otf" : ".ttf");
-        fr.bytes = ef.bytes;
-        fonts_.push_back(fr);
-        font_index_[key] = fr.id;
-        return fr.id;
+        fr.source = text.embedded;
+        fonts_.push_back(std::move(fr));
+        font_positions_[fonts_.back().id] = fonts_.size() - 1;
+        font_index_[key] = fonts_.back().id;
+        return fonts_.back().id;
     }
 
     std::string name = text.font_name;
@@ -703,9 +758,28 @@ int Builder::intern_font(const TextOp& text)
     fr.italic = italic;
     fr.serif = text.serif;
     fr.mono = text.mono;
-    fonts_.push_back(fr);
-    font_index_[key] = fr.id;
-    return fr.id;
+    fonts_.push_back(std::move(fr));
+    font_positions_[fonts_.back().id] = fonts_.size() - 1;
+    font_index_[key] = fonts_.back().id;
+    return fonts_.back().id;
+}
+
+void Builder::note_font_gids(int font_id, const TextOp& text)
+{
+    const auto pos = font_positions_.find(font_id);
+    if (pos == font_positions_.end()) return;
+    FontRes& fr = fonts_[pos->second];
+    if (!fr.embedded) return;
+    if (!text.clusters.empty()) {
+        for (const TextCluster& cluster : text.clusters) {
+            if (cluster.gid >= 0) fr.used_gids.insert(cluster.gid);
+        }
+    }
+    else {
+        for (const Glyph& glyph : text.glyphs) {
+            if (glyph.gid >= 0) fr.used_gids.insert(glyph.gid);
+        }
+    }
 }
 
 int Builder::intern_image(const ImageOp& image)
@@ -721,7 +795,8 @@ int Builder::intern_image(const ImageOp& image)
     ir.id = alloc_id();
     ir.format = image.format == "jpg" ? "jpg" : "png";
     ir.filename = "image_" + std::to_string(image_counter_++) + (ir.format == "jpg" ? ".jpg" : ".png");
-    ir.bytes = image.bytes;
+    // 图片资源首次出现即流式写出（不保留字节），DocumentRes 只记录资源元数据。
+    emit(EntryKind::Image, "Doc_0/Res/" + ir.filename, image.bytes, false);
     images_.push_back(std::move(ir));
     image_index_[key] = images_.back().id;
     return images_.back().id;
@@ -771,6 +846,7 @@ std::string Builder::page_xml(const PageIR& page)
             const std::vector<DrawGlyph> draws = collect_draw_glyphs(t);
             if (draws.empty()) continue;
             const int font_id = intern_font(t);
+            note_font_gids(font_id, t);
             const int id = alloc_id();
             const BoxMm box = box_from_bbox(t.bbox, 0.25);
             const bool rotated = !(t.dir_x > 0.9999 && std::fabs(t.dir_y) < 0.0001);
@@ -844,7 +920,7 @@ std::string Builder::page_xml(const PageIR& page)
             if (t.fill) obj += "<ofd:FillColor Value=\"" + rgb_value(t.color) + "\"/>";
             if (t.stroke) obj += "<ofd:StrokeColor Value=\"" + rgb_value(t.color) + "\"/>";
             // 只有内嵌/替换字体才写 CGTransform（GID 来自字体程序本身，系统引用不保证一致）。
-            if (t.embedded != nullptr) obj += cg_transform_xml(draws);
+            if (t.embedded != nullptr) obj += cg_transform_xml(draws, t.force_cgtransform);
             obj += "<ofd:TextCode X=\"" + fmt_num(first_x) + "\" Y=\"" + fmt_num(first_y) + "\"";
             if (draws.size() > 1) {
                 if (!t.vertical) obj += " DeltaX=\"" + dx + "\"";
@@ -934,19 +1010,23 @@ std::string Builder::page_xml(const PageIR& page)
            std::to_string(layer_id) + "\" Type=\"Body\">" + objects + "</ofd:Layer></ofd:Content></ofd:Page>";
 }
 
-std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std::string& doc_id_hex,
-                                     const DocumentExtras& extras)
+void Builder::add_page(const PageIR& page)
 {
-    for (const PageIR& page : pages) {
-        page_xmls_.push_back(page_xml(page));
-    }
-    for (size_t i = 0; i < pages.size(); ++i) {
-        if (pages[i].links.empty()) continue;
-        std::string axml = page_annot_xml(pages[i]);
-        if (!axml.empty()) {
-            annotation_xmls_.push_back(std::move(axml));
-            annotation_page_indices_.push_back(static_cast<int>(i));
-        }
+    const size_t page_index = page_ids_.size();
+    std::string xml = page_xml(page);
+    emit(EntryKind::Page, "Doc_0/Pages/Page_" + std::to_string(page_index) + "/Content.xml", xml, true);
+    page_links_.push_back(page.links);
+}
+
+void Builder::finish(const std::string& doc_id_hex, const DocumentExtras& extras)
+{
+    // 注释在全部页面之后分配 ID，保持与旧版确定性 ID 分配顺序一致。
+    for (size_t i = 0; i < page_links_.size(); ++i) {
+        if (page_links_[i].empty()) continue;
+        std::string axml = page_annot_xml(page_links_[i]);
+        if (axml.empty()) continue;
+        annotation_page_indices_.push_back(static_cast<int>(i));
+        emit(EntryKind::AnnotationFile, "Doc_0/Annotations/Page_" + std::to_string(i) + ".xml", axml, true);
     }
 
     std::string doc_id = doc_id_hex;
@@ -959,12 +1039,11 @@ std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std
     }
 
     const int max_unit_id = next_id_ - 1;
-    std::vector<ZipEntry> entries;
 
     const std::string ofd_xml = std::string(kXmlHead) + "<ofd:OFD " + kOfdNs + " Version=\"1.0\" DocType=\"OFD\">" +
                                 "<ofd:DocBody>" + doc_info_xml(doc_id, extras.metadata) +
                                 "<ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>";
-    entries.push_back({"OFD.xml", std::vector<uint8_t>(ofd_xml.begin(), ofd_xml.end()), true});
+    emit(EntryKind::FrontPre, "OFD.xml", ofd_xml, true);
 
     std::string document_xml = std::string(kXmlHead) + "<ofd:Document " + kOfdNs +
                                "><ofd:CommonData><ofd:MaxUnitID>" + std::to_string(max_unit_id) +
@@ -983,19 +1062,13 @@ std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std
         append_outline_xml(outline, extras.outline);
         if (!outline.empty()) document_xml += "<ofd:Outlines>" + outline + "</ofd:Outlines>";
     }
-    if (!annotation_xmls_.empty()) document_xml += "<ofd:Annotations>Annotations.xml</ofd:Annotations>";
+    if (!annotation_page_indices_.empty()) document_xml += "<ofd:Annotations>Annotations.xml</ofd:Annotations>";
     document_xml += "</ofd:Document>";
-    entries.push_back({"Doc_0/Document.xml", std::vector<uint8_t>(document_xml.begin(), document_xml.end()), true});
+    emit(EntryKind::FrontPre, "Doc_0/Document.xml", document_xml, true);
 
-    if (!annotation_xmls_.empty()) {
+    if (!annotation_page_indices_.empty()) {
         const std::string axml = annotations_index_xml();
-        entries.push_back({"Doc_0/Annotations.xml", std::vector<uint8_t>(axml.begin(), axml.end()), true});
-        for (size_t i = 0; i < annotation_xmls_.size(); ++i) {
-            const int page_index = annotation_page_indices_[i];
-            const std::string& content = annotation_xmls_[i];
-            entries.push_back({"Doc_0/Annotations/Page_" + std::to_string(page_index) + ".xml",
-                               std::vector<uint8_t>(content.begin(), content.end()), true});
-        }
+        emit(EntryKind::FrontPre, "Doc_0/Annotations.xml", axml, true);
     }
 
     if (!fonts_.empty()) {
@@ -1013,7 +1086,7 @@ std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std
             }
         }
         xml += "</ofd:Fonts></ofd:Res>";
-        entries.push_back({"Doc_0/PublicRes.xml", std::vector<uint8_t>(xml.begin(), xml.end()), true});
+        emit(EntryKind::FrontPost, "Doc_0/PublicRes.xml", xml, true);
     }
 
     if (!images_.empty()) {
@@ -1025,23 +1098,230 @@ std::vector<uint8_t> Builder::finish(const std::vector<PageIR>& pages, const std
                    "</ofd:MediaFile></ofd:MultiMedia>";
         }
         xml += "</ofd:MultiMedias></ofd:Res>";
-        entries.push_back({"Doc_0/DocumentRes.xml", std::vector<uint8_t>(xml.begin(), xml.end()), true});
+        emit(EntryKind::FrontPost, "Doc_0/DocumentRes.xml", xml, true);
     }
 
-    for (size_t i = 0; i < page_xmls_.size(); ++i) {
-        entries.push_back({"Doc_0/Pages/Page_" + std::to_string(i) + "/Content.xml",
-                           std::vector<uint8_t>(page_xmls_[i].begin(), page_xmls_[i].end()), true});
+    for (FontRes& font : fonts_) {
+        if (!font.embedded || font.filename.empty() || !font.source) continue;
+        std::vector<uint8_t> program;
+        bool subset_ok = false;
+        if (subset_fn_ && !font.used_gids.empty()) {
+            std::vector<int> gids(font.used_gids.begin(), font.used_gids.end());
+            std::string error;
+            try {
+                subset_ok = subset_fn_(*font.source, gids, program, error) && !program.empty();
+            }
+            catch (...) {
+                subset_ok = false;
+            }
+            if (subset_ok && subset_names_ != nullptr) {
+                const std::string name =
+                    font.source->postscript_name.empty() ? font.source->family : font.source->postscript_name;
+                if (!name.empty()) subset_names_->push_back(name);
+            }
+        }
+        if (!subset_ok) program = font.source->bytes;
+        if (!program.empty()) emit(EntryKind::Font, "Doc_0/Res/" + font.filename, program, true);
     }
-    for (const ImageRes& img : images_) {
-        entries.push_back({"Doc_0/Res/" + img.filename, img.bytes, false});
+}
+
+// 流式 BuildSink：所有条目负载先压缩/写入临时 spool（磁盘），只在内存保留小元数据；
+// finish 时按旧版 ZIP 条目顺序拷贝到原子输出文件，保证包结构与旧版一致。
+class StreamSink : public BuildSink {
+public:
+    ~StreamSink() override { close_spool(); }
+
+    void attach(platform::AtomicFileWriter* writer)
+    {
+        writer_ = writer;
+        close_spool();
+#ifdef _MSC_VER
+        if (tmpfile_s(&spool_) != 0) spool_ = nullptr;
+#else
+        spool_ = std::tmpfile();
+#endif
+        if (spool_ == nullptr) throw std::runtime_error("cannot create temporary spool file");
+        spool_pos_ = 0;
     }
-    for (const FontRes& font : fonts_) {
-        if (font.embedded && !font.filename.empty() && !font.bytes.empty()) {
-            entries.push_back({"Doc_0/Res/" + font.filename, font.bytes, true});
+
+    void add(EntryKind kind, std::string name, const void* data, size_t size, bool compress) override
+    {
+        if (spool_ == nullptr || writer_ == nullptr) throw std::runtime_error("stream spool is not open");
+        const uint8_t* bytes = static_cast<const uint8_t*>(data);
+        EntryMeta meta;
+        meta.kind = kind;
+        meta.name = std::move(name);
+        meta.uncompressed_size = static_cast<uint32_t>(size);
+        meta.crc = crc32_bytes(bytes, size);
+        std::vector<uint8_t> compressed;
+        if (compress && size > 64) {
+            compressed = raw_deflate(bytes, size);
+            if (compressed.size() < size) {
+                meta.method = 8;
+                meta.payload = compressed.data();
+                meta.payload_size = compressed.size();
+            }
+        }
+        if (meta.method == 0) {
+            meta.payload = bytes;
+            meta.payload_size = size;
+        }
+        meta.csize = static_cast<uint32_t>(meta.payload_size);
+        meta.spool_offset = spool_pos_;
+        if (meta.payload_size > 0) {
+            if (std::fwrite(meta.payload, 1, meta.payload_size, spool_) != meta.payload_size) {
+                throw std::runtime_error("write temporary spool file failed");
+            }
+            spool_pos_ += meta.payload_size;
+        }
+        if (meta.payload != bytes && meta.payload != compressed.data()) {
+            // 仅防御：payload 必为 bytes 或 compressed.data()。
+        }
+        entries_.push_back(std::move(meta));
+    }
+
+    bool finalize(uint64_t& byte_size, std::string& error)
+    {
+        if (spool_ == nullptr || writer_ == nullptr) {
+            error = "stream sink is not initialized";
+            return false;
+        }
+        std::vector<const EntryMeta*> ordered;
+        ordered.reserve(entries_.size());
+        static const EntryKind kOrder[] = {EntryKind::FrontPre, EntryKind::AnnotationFile, EntryKind::FrontPost,
+                                           EntryKind::Page,     EntryKind::Image,          EntryKind::Font};
+        for (EntryKind kind : kOrder) {
+            for (const EntryMeta& e : entries_) {
+                if (e.kind == kind) ordered.push_back(&e);
+            }
+        }
+        std::vector<uint8_t> header;
+        const uint16_t dos_date = 0x0021;
+        const uint16_t flags = 0x0800;
+        uint64_t out_size = 0;
+        std::vector<Central> centrals;
+        centrals.reserve(ordered.size());
+        for (const EntryMeta* e : ordered) {
+            Central c;
+            c.name = e->name;
+            c.method = e->method;
+            c.crc = e->crc;
+            c.csize = e->csize;
+            c.uncompressed_size = e->uncompressed_size;
+            c.offset = static_cast<uint32_t>(out_size);
+            header.clear();
+            put32(header, 0x04034b50U);
+            put16(header, 20);
+            put16(header, flags);
+            put16(header, e->method);
+            put16(header, 0);
+            put16(header, dos_date);
+            put32(header, e->crc);
+            put32(header, e->csize);
+            put32(header, e->uncompressed_size);
+            put16(header, static_cast<uint16_t>(e->name.size()));
+            put16(header, 0);
+            header.insert(header.end(), e->name.begin(), e->name.end());
+            if (!writer_->write(header.data(), header.size(), error)) return false;
+            out_size += header.size();
+            if (e->payload_size > 0) {
+                if (!copy_spool(e->spool_offset, e->payload_size, *writer_, out_size, error)) return false;
+            }
+            centrals.push_back(std::move(c));
+        }
+        const uint32_t cd_offset = static_cast<uint32_t>(out_size);
+        std::vector<uint8_t> cd;
+        for (const Central& c : centrals) {
+            put32(cd, 0x02014b50U);
+            put16(cd, 20);
+            put16(cd, 20);
+            put16(cd, flags);
+            put16(cd, c.method);
+            put16(cd, 0);
+            put16(cd, dos_date);
+            put32(cd, c.crc);
+            put32(cd, c.csize);
+            put32(cd, c.uncompressed_size);
+            put16(cd, static_cast<uint16_t>(c.name.size()));
+            put16(cd, 0);
+            put16(cd, 0);
+            put16(cd, 0);
+            put16(cd, 0);
+            put32(cd, 0);
+            put32(cd, c.offset);
+            cd.insert(cd.end(), c.name.begin(), c.name.end());
+        }
+        const uint32_t cd_size = static_cast<uint32_t>(cd.size());
+        put32(cd, 0x06054b50U);
+        put16(cd, 0);
+        put16(cd, 0);
+        put16(cd, static_cast<uint16_t>(centrals.size()));
+        put16(cd, static_cast<uint16_t>(centrals.size()));
+        put32(cd, cd_size);
+        put32(cd, cd_offset);
+        put16(cd, 0);
+        if (!writer_->write(cd.data(), cd.size(), error)) return false;
+        out_size += cd.size();
+        byte_size = out_size;
+        return true;
+    }
+
+    void close_spool()
+    {
+        if (spool_ != nullptr) {
+            std::fclose(spool_);
+            spool_ = nullptr;
         }
     }
-    return build_zip(entries);
-}
+
+private:
+    struct EntryMeta {
+        EntryKind kind = EntryKind::FrontPre;
+        std::string name;
+        uint16_t method = 0;
+        uint32_t crc = 0;
+        uint32_t csize = 0;
+        uint32_t uncompressed_size = 0;
+        uint64_t spool_offset = 0;
+        size_t payload_size = 0;
+        const uint8_t* payload = nullptr;
+    };
+    struct Central {
+        std::string name;
+        uint16_t method = 0;
+        uint32_t crc = 0;
+        uint32_t csize = 0;
+        uint32_t uncompressed_size = 0;
+        uint32_t offset = 0;
+    };
+
+    bool copy_spool(uint64_t offset, size_t size, platform::AtomicFileWriter& writer, uint64_t& out_size,
+                    std::string& error)
+    {
+        if (_fseeki64(spool_, static_cast<__int64>(offset), SEEK_SET) != 0) {
+            error = "seek temporary spool file failed";
+            return false;
+        }
+        std::vector<uint8_t> buf(std::min<size_t>(size, 256 * 1024));
+        size_t remaining = size;
+        while (remaining > 0) {
+            const size_t chunk = std::min(remaining, buf.size());
+            if (std::fread(buf.data(), 1, chunk, spool_) != chunk) {
+                error = "read temporary spool file failed";
+                return false;
+            }
+            if (!writer.write(buf.data(), chunk, error)) return false;
+            out_size += chunk;
+            remaining -= chunk;
+        }
+        return true;
+    }
+
+    platform::AtomicFileWriter* writer_ = nullptr;
+    FILE* spool_ = nullptr;
+    uint64_t spool_pos_ = 0;
+    std::vector<EntryMeta> entries_;
+};
 
 }  // namespace
 
@@ -1050,8 +1330,11 @@ WriteResult build_ofd(const std::vector<model::PageIR>& pages, const std::string
 {
     WriteResult result;
     try {
-        Builder builder;
-        result.bytes = builder.finish(pages, doc_id_hex, extras);
+        MemorySink sink;
+        Builder builder(&sink, {}, nullptr);
+        for (const PageIR& page : pages) builder.add_page(page);
+        builder.finish(doc_id_hex, extras);
+        result.bytes = build_zip(sink.entries);
         result.ok = true;
     }
     catch (const std::exception& e) {
@@ -1063,7 +1346,7 @@ WriteResult build_ofd(const std::vector<model::PageIR>& pages, const std::string
 bool preflight_page(const model::PageIR& page, std::string& error)
 {
     try {
-        Builder builder;
+        Builder builder(nullptr, {}, nullptr);
         builder.check_page(page);
         return true;
     }
@@ -1071,6 +1354,101 @@ bool preflight_page(const model::PageIR& page, std::string& error)
         error = e.what();
         return false;
     }
+}
+
+struct StreamWriter::Impl {
+    StreamSink sink;
+    platform::AtomicFileWriter file;
+    Builder* builder = nullptr;
+    std::unique_ptr<Builder> owned_builder;
+    std::vector<std::string> subset_names;
+    std::string doc_id;
+    model::DocumentExtras extras;
+    bool active = false;
+};
+
+StreamWriter::StreamWriter() : impl_(std::make_unique<Impl>()) {}
+
+StreamWriter::~StreamWriter()
+{
+    abort();
+}
+
+bool StreamWriter::begin(const std::wstring& output_path, const std::string& doc_id_hex,
+                         const model::DocumentExtras& extras, FontSubsetFn subset_fn, std::string& error)
+{
+    abort();
+    if (!impl_->file.open(output_path, error)) return false;
+    try {
+        impl_->sink.attach(&impl_->file);
+        impl_->owned_builder = std::make_unique<Builder>(&impl_->sink, std::move(subset_fn), &impl_->subset_names);
+        impl_->builder = impl_->owned_builder.get();
+    }
+    catch (const std::exception& e) {
+        error = e.what();
+        impl_->sink.close_spool();
+        impl_->file.abort();
+        return false;
+    }
+    impl_->doc_id = doc_id_hex;
+    impl_->extras = extras;
+    impl_->active = true;
+    return true;
+}
+
+bool StreamWriter::add_page(const model::PageIR& page, std::string& error)
+{
+    if (!impl_->active || impl_->builder == nullptr) {
+        error = "stream writer is not active";
+        return false;
+    }
+    try {
+        impl_->builder->add_page(page);
+        return true;
+    }
+    catch (const std::exception& e) {
+        error = e.what();
+        abort();
+        return false;
+    }
+}
+
+bool StreamWriter::finish(std::vector<std::string>& subset_font_names, uint64_t& byte_size, std::string& error)
+{
+    if (!impl_->active || impl_->builder == nullptr) {
+        error = "stream writer is not active";
+        return false;
+    }
+    try {
+        impl_->builder->finish(impl_->doc_id, impl_->extras);
+        if (!impl_->sink.finalize(byte_size, error)) {
+            abort();
+            return false;
+        }
+    }
+    catch (const std::exception& e) {
+        error = e.what();
+        abort();
+        return false;
+    }
+    if (!impl_->file.commit(error)) {
+        abort();
+        return false;
+    }
+    impl_->active = false;
+    subset_font_names = impl_->subset_names;
+    impl_->sink.close_spool();
+    return true;
+}
+
+void StreamWriter::abort()
+{
+    if (impl_ == nullptr) return;
+    impl_->sink.close_spool();
+    if (impl_->file.is_open()) impl_->file.abort();
+    impl_->active = false;
+    impl_->builder = nullptr;
+    impl_->owned_builder.reset();
 }
 
 }  // namespace ofdium::ofd

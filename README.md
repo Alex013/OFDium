@@ -2,7 +2,7 @@
 
 将 PDF 转换为 OFD（GB/T 33190-2016《电子文件存储与交换格式 版式文档》）的 Windows C++ 动态库项目。
 
-> 当前状态：**P0～P5 全部完成（2027-01-01，P5 交付 D-44）；性能阶段 A 完成（D-45，保留 `p5-baseline` 对比）**（字体嵌入/子集化/CGTransform、透明组展平与镜像文字、径向渐变椭圆参数、图像长尾转 PNG、预算策略；P5 元数据/书签/链接注释、DLL 版本资源与交付打包、集成/限制文档、健壮性测试与最终验收；阶段 A 文档级字体缓存/替换字体缓存：多页嵌入字体与 CJK 替换内存大幅下降、输出字节不变；固定样本 31 份/30 非加密全量度量 30/30 通过，D 级清零，Release/Debug ctest 5/5）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；集成/限制见 [docs/08-integration-guide.md](docs/08-integration-guide.md) 与 [docs/09-limitations-and-known-issues.md](docs/09-limitations-and-known-issues.md)。
+> 当前状态：**P0～P5 全部完成（2027-01-01，P5 交付 D-44）；性能阶段 A/B 完成（D-45～D-47，保留 `p5-baseline` 对比）**（字体嵌入/子集化/CGTransform、透明组展平与镜像文字、径向渐变椭圆参数、图像长尾转 PNG、预算策略；P5 元数据/书签/链接注释、DLL 版本资源与交付打包、集成/限制文档、健壮性测试与最终验收；阶段 A 文档级字体缓存；阶段 B 页面级流式管线 + 流式 ZIP：5M 943 页 12.5 s/31 MB，30M 2143 页 31 s/47.8 MB；固定样本 31 份/30 非加密全量度量 30/30 通过，D 级清零，Release/Debug ctest 5/5）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；对比报告见 [docs/10-performance-comparison-report.md](docs/10-performance-comparison-report.md)；集成/限制见 [docs/08-integration-guide.md](docs/08-integration-guide.md) 与 [docs/09-limitations-and-known-issues.md](docs/09-limitations-and-known-issues.md)。
 
 ## 目标
 
@@ -48,6 +48,7 @@
 | [docs/poc-report.md](docs/poc-report.md) | P0 技术验证报告：V-01 ～ V-14 结论、实测指标、发现的问题与 P1 优先项 |
 | [docs/quality-baseline.md](docs/quality-baseline.md) | P1 首份质量基线：测试结果、代表语料指标、已知边界 |
 | [docs/backlog.md](docs/backlog.md) | 未完成任务清单（可勾选，按 P1 遗留 / P2～P6 组织） |
+| [docs/10-performance-comparison-report.md](docs/10-performance-comparison-report.md) | 性能优化对比报告（P5 baseline → 阶段 A → 阶段 B） |
 | [docs/08-integration-guide.md](docs/08-integration-guide.md) | 集成指南、交付物布局、P5 文档结构支持、构建/打包/验收 |
 | [docs/09-limitations-and-known-issues.md](docs/09-limitations-and-known-issues.md) | 限制清单、显式回退原因码、已知问题与兼容性说明 |
 | [docs/third-party-notices.md](docs/third-party-notices.md) | 第三方组件、内置替换字体与测试字体的许可登记 |

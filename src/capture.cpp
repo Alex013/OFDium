@@ -17,6 +17,11 @@ namespace {
 
 using namespace ofdium::model;
 
+// 字体资源映射键后缀：同名 PDF 字体可能同时存在“嵌入程序”和“系统引用”两种资源，
+// 用 MuPDF fz_font 的 ft_substitute 标志区分，避免家族别名互相劫持。
+const char kFontVariantEmbedded[] = "\x01" "E";
+const char kFontVariantSystem[] = "\x01" "S";
+
 struct SoftMask {
     int w = 0;
     int h = 0;
@@ -762,6 +767,23 @@ int substitute_gid_for_ucs(fz_context* ctx, fz_font* substitute, int ucs)
     return gid > 0 ? gid : -1;
 }
 
+bool needs_forced_cgtransform(fz_context* ctx, fz_font* font, const TextOp& item)
+{
+    if (font == nullptr) return false;
+    for (const Glyph& g : item.glyphs) {
+        if (g.gid < 0 || g.ucs <= 0 || g.ucs == 0xFFFD || g.ucs > 0x10FFFF) continue;
+        int mapped = -1;
+        fz_try(ctx) {
+            mapped = fz_encode_character(ctx, font, g.ucs);
+        }
+        fz_catch(ctx) {
+            mapped = -1;
+        }
+        if (mapped != g.gid) return true;
+    }
+    return false;
+}
+
 bool remap_glyphs_for_substitute(fz_context* ctx, fz_font* substitute, TextOp& item, const char*& reason)
 {
     reason = nullptr;
@@ -793,6 +815,37 @@ std::string embedded_font_name(const EmbeddedFont& font)
     return "Unknown";
 }
 
+// 判断当前 fz_font 的字体程序是否就是 PDF 资源里的嵌入字体（用于同名嵌入/系统字体歧义时判定）。
+bool font_buffer_matches(fz_font* fz, const EmbeddedFont& ef)
+{
+    if (fz == nullptr || fz->buffer == nullptr || ef.bytes.empty()) return false;
+    unsigned char* data = nullptr;
+    const size_t len = fz->buffer->len;
+    if (len == 0) return false;
+    // fz_buffer 数据指针可能尚未物化；fz_font->buffer 是内部 buffer，直接从结构读取。
+    data = fz->buffer->data;
+    if (data == nullptr) return false;
+    if (len == ef.bytes.size() && std::memcmp(data, ef.bytes.data(), len) == 0) return true;
+    // MuPDF 对 OpenType/CFF 嵌入字体会在加载时抽取 CFF 表；比较 CFF 子表。
+    if (ef.bytes.size() >= 12 && std::memcmp(ef.bytes.data(), "OTTO", 4) == 0) {
+        const uint16_t num_tables = be16(ef.bytes.data() + 4);
+        if (12 + static_cast<size_t>(num_tables) * 16 <= ef.bytes.size()) {
+            for (uint16_t i = 0; i < num_tables; ++i) {
+                const unsigned char* rec = ef.bytes.data() + 12 + static_cast<size_t>(i) * 16;
+                if (std::memcmp(rec, "CFF ", 4) != 0) continue;
+                const uint32_t off = be32(rec + 8);
+                const uint32_t tlen = be32(rec + 12);
+                if (off <= ef.bytes.size() && tlen <= ef.bytes.size() - off && len == tlen &&
+                    std::memcmp(data, ef.bytes.data() + off, len) == 0) {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_matrix ctm, fz_colorspace* cs,
                  const float* color, float alpha, bool stroke, const fz_stroke_state* stroke_state)
 {
@@ -812,10 +865,33 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         }
         const char* fz_name = fz_font_name(ctx, span->font);
         const std::string raw_name = fz_name != nullptr ? fz_name : "";
+        const fz_font_flags_t* flags = fz_font_flags(span->font);
         const CapturedFontInfo* info = nullptr;
         if (dev->state != nullptr) {
-            const auto it = dev->state->fonts.find(raw_name);
-            if (it != dev->state->fonts.end()) info = &it->second;
+            const auto it_emb = dev->state->fonts.find(raw_name + kFontVariantEmbedded);
+            const auto it_sys = dev->state->fonts.find(raw_name + kFontVariantSystem);
+            const CapturedFontInfo* embedded_info =
+                it_emb != dev->state->fonts.end() ? &it_emb->second : nullptr;
+            const CapturedFontInfo* system_info = it_sys != dev->state->fonts.end() ? &it_sys->second : nullptr;
+            if (embedded_info != nullptr && embedded_info->embedded != nullptr &&
+                font_buffer_matches(span->font, *embedded_info->embedded)) {
+                info = embedded_info;
+            }
+            else if (system_info != nullptr) {
+                info = system_info;
+            }
+            else if (embedded_info != nullptr) {
+                // 无系统候选且字体字节无法比对（极少见），保留嵌入程序以免丢失嵌入能力。
+                info = embedded_info;
+            }
+            else {
+                const bool prefer_system = flags != nullptr && flags->ft_substitute != 0;
+                const char* first = prefer_system ? kFontVariantSystem : kFontVariantEmbedded;
+                const char* second = prefer_system ? kFontVariantEmbedded : kFontVariantSystem;
+                auto it = dev->state->fonts.find(raw_name + first);
+                if (it == dev->state->fonts.end()) it = dev->state->fonts.find(raw_name + second);
+                if (it != dev->state->fonts.end()) info = &it->second;
+            }
         }
         TextOp item;
         item.glyphs.reserve(static_cast<size_t>(span->len));
@@ -835,7 +911,6 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
                                  "font '" + raw_name + "' program unusable: " + info->program_issue);
             }
         }
-        const fz_font_flags_t* flags = fz_font_flags(span->font);
         if (flags != nullptr) {
             item.bold = flags->is_bold != 0;
             item.italic = flags->is_italic != 0;
@@ -1026,6 +1101,9 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
         }
 
         if (item.embedded != nullptr) {
+            if (!item.substituted) {
+                item.force_cgtransform = needs_forced_cgtransform(ctx, span->font, item);
+            }
             page.add_font_usage(embedded_font_name(*item.embedded), "embedded");
         }
         else {
@@ -1948,6 +2026,15 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
 {
     std::map<std::string, CapturedFontInfo> out;
     if (page == nullptr || page->doc == nullptr || pdf_specifics(ctx, page->doc) == nullptr) return out;
+
+    struct FontAliasEntry {
+        CapturedFontInfo info;
+        std::string suffix;
+        std::vector<std::string> explicit_names;
+        std::string family;
+    };
+    std::vector<FontAliasEntry> entries;
+
     fz_try(ctx) {
         pdf_page* ppage = pdf_page_from_fz_page(ctx, page);
         pdf_obj* res = pdf_page_resources(ctx, ppage);
@@ -2030,30 +2117,47 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
                     }
                 }
             }
-            auto add_alias = [&out, &info](const std::string& alias) {
-                if (!alias.empty() && out.find(alias) == out.end()) {
-                    out.emplace(alias, info);
-                }
+
+            FontAliasEntry entry;
+            entry.suffix = info.embedded != nullptr ? kFontVariantEmbedded : kFontVariantSystem;
+            entry.family = info.family;
+            auto push_explicit = [&entry](const std::string& alias) {
+                if (!alias.empty()) entry.explicit_names.push_back(alias);
             };
-            add_alias(base);
-            add_alias(cid_base);
-            auto add_stripped = [&](const std::string& name) {
+            push_explicit(base);
+            push_explicit(cid_base);
+            auto push_stripped = [&push_explicit](const std::string& name) {
                 if (name.size() > 7 && name[6] == '+') {
                     bool prefix_ok = true;
                     for (size_t k = 0; k < 6; ++k) {
                         prefix_ok = prefix_ok && name[k] >= 'A' && name[k] <= 'Z';
                     }
-                    if (prefix_ok) add_alias(name.substr(7));
+                    if (prefix_ok) push_explicit(name.substr(7));
                 }
             };
-            add_stripped(base);
-            add_stripped(cid_base);
-            add_alias(info.ps_name);
-            add_alias(info.family);
+            push_stripped(base);
+            push_stripped(cid_base);
+            push_explicit(info.ps_name);
+            entry.info = std::move(info);
+            entries.push_back(std::move(entry));
         }
     }
     fz_catch(ctx) {
         // 字体资源解析只是增强能力；失败不阻断页面捕获。
+    }
+
+    // 两遍注册：先显式 BaseFont/内部名（精确名优先），再注册通用家族别名；
+    // 嵌入/系统两种变体使用不同后缀，互不覆盖。
+    for (const FontAliasEntry& entry : entries) {
+        for (const std::string& alias : entry.explicit_names) {
+            const std::string key = alias + entry.suffix;
+            if (out.find(key) == out.end()) out.emplace(key, entry.info);
+        }
+    }
+    for (const FontAliasEntry& entry : entries) {
+        if (entry.family.empty()) continue;
+        const std::string key = entry.family + entry.suffix;
+        if (out.find(key) == out.end()) out.emplace(key, entry.info);
     }
     return out;
 }

@@ -28,6 +28,29 @@ bool hash_file(const std::wstring& path, uint64_t& h1, uint64_t& h2, std::string
 // 失败时删除临时文件，目标文件保持原状；error 为英文描述。
 bool write_file_atomic(const std::wstring& target, const void* data, size_t size, std::string& error);
 
+// P6 阶段 B：可增量追加的原子文件写入器（边转换边写临时文件，成功 commit 时原子替换）。
+class AtomicFileWriter {
+public:
+    AtomicFileWriter();
+    ~AtomicFileWriter();
+    AtomicFileWriter(const AtomicFileWriter&) = delete;
+    AtomicFileWriter& operator=(const AtomicFileWriter&) = delete;
+
+    bool open(const std::wstring& target, std::string& error);
+    bool write(const void* data, size_t size, std::string& error);
+    bool commit(std::string& error);
+    void abort();
+    bool is_open() const { return handle_ != nullptr; }
+    uint64_t bytes_written() const { return bytes_written_; }
+
+private:
+    void* handle_ = nullptr;
+    std::wstring target_;
+    std::wstring temp_;
+    uint64_t bytes_written_ = 0;
+    bool committed_ = false;
+};
+
 // 删除文件（不存在视为成功）。
 void remove_file_if_exists(const std::wstring& path);
 

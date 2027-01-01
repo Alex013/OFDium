@@ -278,90 +278,6 @@ void collect_font_reports(const PageIR& page, ReportPage& rp, Report& report)
     }
 }
 
-uint64_t fnv1a64_pipeline(const uint8_t* data, size_t len, uint64_t seed)
-{
-    uint64_t h = seed;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= data[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
-std::string font_content_key(const EmbeddedFont& ef)
-{
-    const uint64_t h1 = fnv1a64_pipeline(ef.bytes.data(), ef.bytes.size(), 1469598103934665603ULL);
-    const uint64_t h2 =
-        fnv1a64_pipeline(ef.bytes.data(), ef.bytes.size(), 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL);
-    char buf[96];
-    std::snprintf(buf, sizeof(buf), "%016llx%016llx|%zu|%s", static_cast<unsigned long long>(h1),
-                  static_cast<unsigned long long>(h2), ef.bytes.size(), ef.postscript_name.c_str());
-    return std::string(buf);
-}
-
-// 收集全部输出页使用的嵌入/替换字体并做保留 GID 的子集化；同一字体（按内容哈希合并）
-// 只子集一次，所有使用它的 TextOp 共享新字体程序。子集失败时保留整字体（不静默改变语义）。
-void optimize_embedded_fonts(std::vector<PageIR>& pages, std::set<std::string>& subset_names)
-{
-    struct FontGroup {
-        std::shared_ptr<const EmbeddedFont> source;
-        std::set<int> gids;
-    };
-    std::map<std::string, FontGroup> groups;
-    std::map<const EmbeddedFont*, std::string> pointer_keys;
-    for (const PageIR& page : pages) {
-        for (const TextOp& text : page.texts) {
-            if (text.embedded == nullptr || text.embedded->bytes.empty()) continue;
-            const EmbeddedFont* raw = text.embedded.get();
-            auto pk = pointer_keys.find(raw);
-            std::string key;
-            if (pk == pointer_keys.end()) {
-                key = font_content_key(*text.embedded);
-                pointer_keys.emplace(raw, key);
-            }
-            else {
-                key = pk->second;
-            }
-            FontGroup& group = groups[key];
-            if (!group.source) group.source = text.embedded;
-            if (!text.clusters.empty()) {
-                for (const TextCluster& cluster : text.clusters) {
-                    if (cluster.gid >= 0) group.gids.insert(cluster.gid);
-                }
-            }
-            else {
-                for (const Glyph& glyph : text.glyphs) {
-                    if (glyph.gid >= 0) group.gids.insert(glyph.gid);
-                }
-            }
-        }
-    }
-
-    std::map<std::string, std::shared_ptr<const EmbeddedFont>> replacements;
-    for (auto& [key, group] : groups) {
-        if (!group.source || group.gids.empty()) continue;
-        std::vector<int> gids(group.gids.begin(), group.gids.end());
-        std::vector<uint8_t> subset_bytes;
-        std::string error;
-        if (!engine::subset_font_program(*group.source, gids, subset_bytes, error)) continue;
-        auto font = std::make_shared<EmbeddedFont>(*group.source);
-        font->bytes = std::move(subset_bytes);
-        const std::string name = font->postscript_name.empty() ? font->family : font->postscript_name;
-        if (!name.empty()) subset_names.insert(name);
-        replacements.emplace(key, std::move(font));
-    }
-    if (replacements.empty()) return;
-    for (PageIR& page : pages) {
-        for (TextOp& text : page.texts) {
-            if (text.embedded == nullptr) continue;
-            const auto pk = pointer_keys.find(text.embedded.get());
-            if (pk == pointer_keys.end()) continue;
-            const auto it = replacements.find(pk->second);
-            if (it != replacements.end()) text.embedded = it->second;
-        }
-    }
-}
-
 // 把源页序号过滤/重映射到当前输出页范围；范围外的内部跳转丢弃（外部 URI 保留）。
 std::vector<OutlineNode> remap_outline(const std::vector<OutlineNode>& src, uint32_t first_page, uint32_t selected)
 {
@@ -384,21 +300,19 @@ std::vector<OutlineNode> remap_outline(const std::vector<OutlineNode>& src, uint
     return out;
 }
 
-void remap_links(std::vector<PageIR>& pages, uint32_t first_page, uint32_t selected)
+void remap_page_links(PageIR& page, uint32_t first_page, uint32_t selected)
 {
-    for (PageIR& page : pages) {
-        std::vector<LinkAnnot> kept;
-        kept.reserve(page.links.size());
-        for (LinkAnnot link : page.links) {
-            if (link.has_goto) {
-                const long adjusted = static_cast<long>(link.target_page) - static_cast<long>(first_page - 1);
-                if (adjusted < 0 || adjusted >= static_cast<long>(selected)) continue;
-                link.target_page = static_cast<int>(adjusted);
-            }
-            if (link.has_uri || link.has_goto) kept.push_back(std::move(link));
+    std::vector<LinkAnnot> kept;
+    kept.reserve(page.links.size());
+    for (LinkAnnot link : page.links) {
+        if (link.has_goto) {
+            const long adjusted = static_cast<long>(link.target_page) - static_cast<long>(first_page - 1);
+            if (adjusted < 0 || adjusted >= static_cast<long>(selected)) continue;
+            link.target_page = static_cast<int>(adjusted);
         }
-        page.links = std::move(kept);
+        if (link.has_uri || link.has_goto) kept.push_back(std::move(link));
     }
+    page.links = std::move(kept);
 }
 
 std::string make_doc_id(uint64_t h1, uint64_t h2, uint32_t first_page, uint32_t last_page, ofdium_mode mode)
@@ -489,8 +403,19 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
     }
     const std::string doc_id = make_doc_id(h1, h2, first_page, last_page, options.mode);
 
-    std::vector<PageIR> output_pages;
-    output_pages.reserve(selected);
+    // P6 阶段 B：页面级流式写出（临时文件 + 原子替换），内存只保留当前页与唯一资源元数据。
+    DocumentExtras extras;
+    extras.metadata = doc->metadata();
+    extras.outline = remap_outline(doc->outline(), first_page, selected);
+    ofd::StreamWriter writer;
+    std::string writer_err;
+    ofd::FontSubsetFn subset_fn = [](const EmbeddedFont& font, const std::vector<int>& gids,
+                                     std::vector<uint8_t>& out, std::string& error) {
+        return engine::subset_font_program(font, gids, out, error);
+    };
+    if (!writer.begin(options.ofd_path, doc_id, extras, subset_fn, writer_err)) {
+        throw Fatal{OFDIUM_ERR_IO, "failed to open output file: " + writer_err};
+    }
 
     for (uint32_t out_idx = 0; out_idx < selected; ++out_idx) {
         const uint32_t source_idx = (first_page - 1) + out_idx;
@@ -535,7 +460,9 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
                 report.warnings.push_back(std::move(gw));
             }
             report.pages.push_back(std::move(rp));
-            output_pages.push_back(std::move(page));
+            if (!writer.add_page(page, writer_err)) {
+                throw Fatal{OFDIUM_ERR_IO, "failed to write OFD: " + writer_err};
+            }
             continue;
         }
 
@@ -566,7 +493,10 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
             collect_font_reports(captured, rp, report);
             append_page_warnings(captured, rp, report);
             report.pages.push_back(std::move(rp));
-            output_pages.push_back(std::move(captured));
+            remap_page_links(captured, first_page, selected);
+            if (!writer.add_page(captured, writer_err)) {
+                throw Fatal{OFDIUM_ERR_IO, "failed to write OFD: " + writer_err};
+            }
             continue;
         }
 
@@ -627,25 +557,9 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
             report.warnings.push_back(std::move(gw));
         }
         report.pages.push_back(std::move(rp));
-        output_pages.push_back(std::move(fallback_page));
-    }
-
-    // 字体子集化在全部页捕获完成后统一做，跨页共享同一字体资源；失败则保留整字体。
-    std::set<std::string> subset_font_names;
-    optimize_embedded_fonts(output_pages, subset_font_names);
-    // P5：链接目标重映射到输出页范围，书签/元数据装入文档结构。
-    remap_links(output_pages, first_page, selected);
-    DocumentExtras extras;
-    extras.metadata = doc->metadata();
-    extras.outline = remap_outline(doc->outline(), first_page, selected);
-    if (!subset_font_names.empty()) {
-        for (ReportPage& rp : report.pages) {
-            for (ReportFont& rf : rp.fonts) {
-                if ((rf.strategy == "embedded" || rf.strategy == "substituted") &&
-                    subset_font_names.count(rf.name) != 0) {
-                    rf.subset = true;
-                }
-            }
+        remap_page_links(fallback_page, first_page, selected);
+        if (!writer.add_page(fallback_page, writer_err)) {
+            throw Fatal{OFDIUM_ERR_IO, "failed to write OFD: " + writer_err};
         }
     }
 
@@ -653,16 +567,24 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
         throw Fatal{OFDIUM_ERR_CANCELLED, "conversion cancelled"};
     }
 
-    const ofd::WriteResult ofd_result = ofd::build_ofd(output_pages, doc_id, extras);
-    if (!ofd_result.ok) {
-        throw Fatal{OFDIUM_ERR_INTERNAL, "failed to build OFD: " + ofd_result.error};
+    std::vector<std::string> subset_names;
+    uint64_t byte_size = 0;
+    if (!writer.finish(subset_names, byte_size, writer_err)) {
+        throw Fatal{OFDIUM_ERR_IO, "failed to build OFD: " + writer_err};
     }
-    std::string io_err;
-    if (!platform::write_file_atomic(options.ofd_path, ofd_result.bytes.data(), ofd_result.bytes.size(), io_err)) {
-        throw Fatal{OFDIUM_ERR_IO, io_err};
+    if (!subset_names.empty()) {
+        std::set<std::string> subset_set(subset_names.begin(), subset_names.end());
+        for (ReportPage& rp : report.pages) {
+            for (ReportFont& rf : rp.fonts) {
+                if ((rf.strategy == "embedded" || rf.strategy == "substituted") &&
+                    subset_set.count(rf.name) != 0) {
+                    rf.subset = true;
+                }
+            }
+        }
     }
-    report.pages_written = static_cast<uint32_t>(output_pages.size());
-    report.byte_size = static_cast<uint64_t>(ofd_result.bytes.size());
+    report.pages_written = selected;
+    report.byte_size = byte_size;
     report.error_code = OFDIUM_OK;
     report.error_message.clear();
 

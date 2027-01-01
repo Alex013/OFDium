@@ -35,6 +35,7 @@ $docs = @(
     "docs/05-dll-api-design.md",
     "docs/08-integration-guide.md",
     "docs/09-limitations-and-known-issues.md",
+    "docs/10-performance-comparison-report.md",
     "docs/quality-baseline.md",
     "docs/decisions.md",
     "docs/third-party-notices.md"

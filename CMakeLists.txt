@@ -112,6 +112,7 @@ install(TARGETS OFDium ofdium-cli
 install(FILES include/ofdium/ofdium.h DESTINATION include/ofdium)
 install(FILES README.md docs/04-ofd-writer-design.md docs/05-dll-api-design.md
               docs/08-integration-guide.md docs/09-limitations-and-known-issues.md
+              docs/10-performance-comparison-report.md
               docs/quality-baseline.md docs/decisions.md docs/third-party-notices.md
         DESTINATION share/doc/ofdium)
 install(FILES third_party/zlib/LICENSE DESTINATION share/doc/ofdium RENAME zlib-LICENSE.txt)
