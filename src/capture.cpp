@@ -17,23 +17,10 @@ namespace {
 
 using namespace ofdium::model;
 
-struct CapturedFontInfo {
-    std::string family;
-    std::string ps_name;
-    std::shared_ptr<const EmbeddedFont> embedded;
-    bool has_program = false;  // 源 PDF 含字体程序但不可用（如裸 CFF/Type1）
-    std::string program_issue;
-};
-
 struct SoftMask {
     int w = 0;
     int h = 0;
     std::vector<uint8_t> alpha;
-};
-
-struct SubstituteSlot {
-    std::shared_ptr<const EmbeddedFont> font;
-    fz_font* fz = nullptr;
 };
 
 // 非平凡 C++ 状态放在独立对象里，不放进由 MuPDF calloc 分配的 CaptureDevice。
@@ -42,8 +29,6 @@ struct CaptureState {
     std::vector<bool> clip_supported;
     std::vector<std::shared_ptr<SoftMask>> clip_masks;  // 与 clip_supported 对齐；软图片掩码裁剪
     std::map<std::string, CapturedFontInfo> fonts;
-    SubstituteSlot substitute_latin;
-    SubstituteSlot substitute_cjk;
 };
 
 struct CaptureDevice {
@@ -59,6 +44,7 @@ struct CaptureDevice {
     int current_clip_set = -1;
     ofdium_font_policy font_policy = OFDIUM_FONT_POLICY_AUTO;
     CaptureState* state = nullptr;
+    CaptureCache* cache = nullptr;  // 文档级缓存（字体程序/替换字体），跨页共享
 };
 
 double mm_x(const CaptureDevice* dev, double x)
@@ -691,14 +677,14 @@ bool span_needs_cjk(const fz_text_span* span)
     return false;
 }
 
-SubstituteSlot& substitute_slot(CaptureState& state, bool cjk)
+SubstituteSlot& substitute_slot(CaptureCache& cache, bool cjk)
 {
-    return cjk ? state.substitute_cjk : state.substitute_latin;
+    return cjk ? cache.substitute_cjk : cache.substitute_latin;
 }
 
-std::shared_ptr<const EmbeddedFont> ensure_substitute_font(fz_context* ctx, CaptureState& state, bool cjk)
+std::shared_ptr<const EmbeddedFont> ensure_substitute_font(fz_context* ctx, CaptureCache& cache, bool cjk)
 {
-    SubstituteSlot& slot = substitute_slot(state, cjk);
+    SubstituteSlot& slot = substitute_slot(cache, cjk);
     if (!slot.font) {
         const unsigned char* data = nullptr;
         int size = 0;
@@ -832,6 +818,8 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
             if (it != dev->state->fonts.end()) info = &it->second;
         }
         TextOp item;
+        item.glyphs.reserve(static_cast<size_t>(span->len));
+        item.clusters.reserve(static_cast<size_t>(span->len));
         item.clip_set = dev->current_clip_set;
         item.fill = !stroke;
         item.stroke = stroke;
@@ -1014,10 +1002,10 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
 
         if (action == FontAction::Substitute) {
             const bool needs_cjk = span_needs_cjk(span);
-            auto substitute = ensure_substitute_font(ctx, *dev->state, needs_cjk);
+            auto substitute = ensure_substitute_font(ctx, *dev->cache, needs_cjk);
             if (substitute != nullptr) {
                 const char* why = nullptr;
-                fz_font* substitute_fz = substitute_slot(*dev->state, needs_cjk).fz;
+                fz_font* substitute_fz = substitute_slot(*dev->cache, needs_cjk).fz;
                 if (remap_glyphs_for_substitute(ctx, substitute_fz, item, why)) {
                     item.embedded = substitute;
                     item.substituted = true;
@@ -1956,7 +1944,7 @@ bool read_font_program(fz_context* ctx, pdf_obj* stream, std::vector<uint8_t>& b
     return true;
 }
 
-std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page* page)
+std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page* page, CaptureCache& cache)
 {
     std::map<std::string, CapturedFontInfo> out;
     if (page == nullptr || page->doc == nullptr || pdf_specifics(ctx, page->doc) == nullptr) return out;
@@ -1996,25 +1984,49 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
                     }
                 }
                 if (stream != nullptr) {
-                    std::vector<uint8_t> bytes;
-                    std::string family;
-                    std::string ps_name;
-                    std::string format;
-                    std::string issue;
                     info.has_program = true;
-                    if (read_font_program(ctx, stream, bytes, family, ps_name, format, issue)) {
-                        auto embedded = std::make_shared<EmbeddedFont>();
-                        embedded->bytes = std::move(bytes);
-                        embedded->format = format.empty() ? "ttf" : format;
-                        embedded->postscript_name = ps_name;
-                        embedded->family = family;
-                        info.family = family;
-                        info.ps_name = ps_name;
-                        info.embedded = std::move(embedded);
+                    const int program_num = pdf_to_num(ctx, stream);
+                    CachedFontProgram cached;
+                    bool have_cached = false;
+                    if (program_num > 0) {
+                        const auto found = cache.font_programs.find(program_num);
+                        if (found != cache.font_programs.end()) {
+                            cached = found->second;
+                            have_cached = true;
+                        }
+                    }
+                    if (!have_cached) {
+                        cached.parsed = true;
+                        std::vector<uint8_t> bytes;
+                        std::string family;
+                        std::string ps_name;
+                        std::string format;
+                        std::string issue;
+                        if (read_font_program(ctx, stream, bytes, family, ps_name, format, issue)) {
+                            auto embedded = std::make_shared<EmbeddedFont>();
+                            embedded->bytes = std::move(bytes);
+                            embedded->format = format.empty() ? "ttf" : format;
+                            embedded->postscript_name = ps_name;
+                            embedded->family = family;
+                            cached.ok = true;
+                            cached.embedded = std::move(embedded);
+                            cached.family = family;
+                            cached.ps_name = ps_name;
+                        }
+                        else {
+                            cached.ok = false;
+                            cached.issue = issue.empty() ? "unusable font program" : issue;
+                        }
+                        if (program_num > 0) cache.font_programs.emplace(program_num, cached);
+                    }
+                    if (cached.ok && cached.embedded != nullptr) {
+                        info.family = cached.family;
+                        info.ps_name = cached.ps_name;
+                        info.embedded = cached.embedded;  // 跨页共享同一字体程序字节
                         info.has_program = false;
                     }
                     else {
-                        info.program_issue = issue.empty() ? "unusable font program" : issue;
+                        info.program_issue = cached.issue.empty() ? "unusable font program" : cached.issue;
                     }
                 }
             }
@@ -2048,11 +2060,36 @@ std::map<std::string, CapturedFontInfo> build_font_map(fz_context* ctx, fz_page*
 
 }  // namespace
 
+CaptureCache* create_capture_cache()
+{
+    return new CaptureCache();
+}
+
+void destroy_capture_cache(fz_context* ctx, CaptureCache* cache)
+{
+    if (cache == nullptr) return;
+    if (cache->substitute_latin.fz != nullptr) {
+        fz_drop_font(ctx, cache->substitute_latin.fz);
+        cache->substitute_latin.fz = nullptr;
+    }
+    if (cache->substitute_cjk.fz != nullptr) {
+        fz_drop_font(ctx, cache->substitute_cjk.fz);
+        cache->substitute_cjk.fz = nullptr;
+    }
+    delete cache;
+}
+
 bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::string& error,
-                       ofdium_font_policy font_policy, uint32_t max_ops_per_page)
+                       ofdium_font_policy font_policy, uint32_t max_ops_per_page, CaptureCache* cache)
 {
     out = model::PageIR{};
     out.op_limit = max_ops_per_page;
+    CaptureCache* active_cache = cache;
+    std::unique_ptr<CaptureCache> temporary_cache;
+    if (active_cache == nullptr) {
+        temporary_cache.reset(create_capture_cache());
+        active_cache = temporary_cache.get();
+    }
     const fz_rect bound = fz_bound_page(ctx, page);
     out.box_pt[0] = bound.x0;
     out.box_pt[1] = bound.y0;
@@ -2072,8 +2109,9 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
     dev->layer_depth = 0;
     dev->current_clip_set = -1;
     dev->font_policy = font_policy;
+    dev->cache = active_cache;
     CaptureState capture_state;
-    capture_state.fonts = build_font_map(ctx, page);
+    capture_state.fonts = build_font_map(ctx, page, *active_cache);
     dev->state = &capture_state;
 
     dev->super.fill_path = cb_fill_path;
@@ -2110,13 +2148,8 @@ bool capture_page_impl(fz_context* ctx, fz_page* page, model::PageIR& out, std::
     fz_catch(ctx) {
         caught = fz_caught_message(ctx);
     }
-    if (capture_state.substitute_latin.fz != nullptr) {
-        fz_drop_font(ctx, capture_state.substitute_latin.fz);
-        capture_state.substitute_latin.fz = nullptr;
-    }
-    if (capture_state.substitute_cjk.fz != nullptr) {
-        fz_drop_font(ctx, capture_state.substitute_cjk.fz);
-        capture_state.substitute_cjk.fz = nullptr;
+    if (temporary_cache != nullptr) {
+        destroy_capture_cache(ctx, temporary_cache.release());
     }
     if (!caught.empty()) {
         error = "capture_page: " + caught;

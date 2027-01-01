@@ -2,7 +2,7 @@
 
 将 PDF 转换为 OFD（GB/T 33190-2016《电子文件存储与交换格式 版式文档》）的 Windows C++ 动态库项目。
 
-> 当前状态：**P0～P5 全部完成（2027-01-01，P5 交付 D-44）**（字体嵌入/子集化/CGTransform、透明组展平与镜像文字、径向渐变椭圆参数、图像长尾转 PNG、预算策略；P5 元数据/书签/链接注释、DLL 版本资源与交付打包、集成/限制文档、健壮性测试与最终验收；固定样本 31 份/30 非加密全量度量 30/30 通过，D 级清零，Release/Debug ctest 5/5）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；集成/限制见 [docs/08-integration-guide.md](docs/08-integration-guide.md) 与 [docs/09-limitations-and-known-issues.md](docs/09-limitations-and-known-issues.md)。
+> 当前状态：**P0～P5 全部完成（2027-01-01，P5 交付 D-44）；性能阶段 A 完成（D-45，保留 `p5-baseline` 对比）**（字体嵌入/子集化/CGTransform、透明组展平与镜像文字、径向渐变椭圆参数、图像长尾转 PNG、预算策略；P5 元数据/书签/链接注释、DLL 版本资源与交付打包、集成/限制文档、健壮性测试与最终验收；阶段 A 文档级字体缓存/替换字体缓存：多页嵌入字体与 CJK 替换内存大幅下降、输出字节不变；固定样本 31 份/30 非加密全量度量 30/30 通过，D 级清零，Release/Debug ctest 5/5）。ABI 经 D-36 修订：移除 `report_path`（选项 56 字节）、`password` 为 CP_ACP 窄字符、报告自动写到 `<ofd_path>.report.json`。基线见 [docs/quality-baseline.md](docs/quality-baseline.md)；集成/限制见 [docs/08-integration-guide.md](docs/08-integration-guide.md) 与 [docs/09-limitations-and-known-issues.md](docs/09-limitations-and-known-issues.md)。
 
 ## 目标
 

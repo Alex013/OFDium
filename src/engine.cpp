@@ -13,6 +13,7 @@ namespace ofdium::engine {
 struct Document::Impl {
     fz_context* ctx = nullptr;
     fz_document* doc = nullptr;
+    detail::CaptureCache* cache = nullptr;  // Phase A：文档级字体/替换字体缓存
     DocumentInfo info;
 
     ~Impl()
@@ -21,6 +22,10 @@ struct Document::Impl {
             if (doc != nullptr) {
                 fz_drop_document(ctx, doc);
                 doc = nullptr;
+            }
+            if (cache != nullptr) {
+                detail::destroy_capture_cache(ctx, cache);
+                cache = nullptr;
             }
             fz_drop_context(ctx);
             ctx = nullptr;
@@ -73,6 +78,7 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
         error = EngineError{OFDIUM_ERR_OUT_OF_MEMORY, "cannot create MuPDF context"};
         return nullptr;
     }
+    impl->cache = detail::create_capture_cache();
     fz_register_document_handlers(impl->ctx);
 
     // 注意：fz_try 块内不能 return（会跳过 MuPDF 错误栈清理，Debug 库会断言）。
@@ -308,7 +314,8 @@ bool Document::capture_page(int page_index, model::PageIR& out, EngineError& err
         error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot load page: " + msg};
         return false;
     }
-    if (!detail::capture_page_impl(impl_->ctx, guard.page, out, msg, font_policy, max_ops_per_page)) {
+    if (!detail::capture_page_impl(impl_->ctx, guard.page, out, msg, font_policy, max_ops_per_page,
+                                   impl_->cache)) {
         error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot capture page: " + msg};
         return false;
     }

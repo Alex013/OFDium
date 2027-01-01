@@ -147,6 +147,22 @@ build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
 - 镜像文字样本 `corpus/11.pdf`（6 页，SimSun 系统引用）：OFD 全矢量输出，OFDRW 平均/最大 1.99%/2.69%、MAE 1.13；zc310 5.15%/6.20%、MAE 4.80（单一样本，环境字体与渲染器差异未进一步归类）。
 - 仍保留显式回退：非 Normal 混合模式、组 alpha<1/挖空组、退化/描边裁剪；待后续处理：大文件超时（性能/预算）、Pattern/软蒙版、图像编码长尾。
 
+### 性能优化阶段 A 基线（2027-01-01，D-45；对比版本 `p5-baseline`）
+
+- 保留对比版本：Git 标签 `p5-baseline`；基线二进制位于 `out/baseline_p5/bin/`，基准 PDF 与结果位于 `out/bench/`。
+- 同机 Release、同一 CLI 参数、峰值 RSS 按进程（含子进程）30ms 采样；输出 OFD 与基线 **SHA-256 完全一致**（无格式/视觉变化）：
+
+| 用例 | 基线耗时 / 峰值 RSS / 输出 | 阶段 A 耗时 / 峰值 RSS / 输出 | 变化 |
+|---|---|---|---|
+| `bench_sys_200.pdf`（200 页系统字体文字） | 0.35 s / 31.1 MB / 199,909 B | 0.32 s / 30.2 MB / 199,909 B | 基本持平（待阶段 B 流式化） |
+| `bench_embedded_100.pdf`（100 页嵌入 NotoSans OTF） | 0.44 s / 44.2 MB / 186,095 B | 0.27 s / 17.5 MB / 186,095 B | 耗时 -39%，内存 -60% |
+| `bench_emoji_100.pdf`（100 页嵌入 TrueType） | 0.64 s / 48.6 MB / 70,067 B | 0.20 s / 8.4 MB / 70,067 B | 耗时 -69%，内存 -83% |
+| `bench_cjk_sub_20.pdf`（20 页，`PREFER_TEXT` Source Han） | 3.05 s / 502.9 MB / 6,681,345 B | 1.81 s / 97.6 MB / 6,681,345 B | 耗时 -41%，内存 -81% |
+| `corpus/5M.pdf`（943 页，嵌入字体文字） | 93.7 s / 619.2 MB / 7,413,589 B | 62.8 s / 245.2 MB / 7,413,589 B | 耗时 -33%，内存 -60%，输出字节一致 |
+
+- 说明：阶段 A 解决跨页重复读取/复制字体与重复提取替换字体；全页 `PageIR` 常驻与整包 ZIP 内存组装仍未改变（系统字体多页文档内存仍随页数增长），阶段 B 将改为页面级流式管线 + 流式 ZIP 写出。
+- 回归：Release/Debug `ctest` 5/5，固定样本 30/30 全量度量通过。
+
 ### P5 最终交付基线与验收（2027-01-01，D-44）
 
 - 固定样本 31 份（30 非加密 + 1 加密）：`python tools/ofdium_metrics.py --out out/metrics_final` **30/30 通过**；全部 18 XSD valid、zc310 strict valid；结构等级合计 **A=21、B=6、C=5、D=0**（D 级清零）。
