@@ -247,6 +247,8 @@
 | 颜色 | `COLOR_CONVERTED` | 色彩空间被转换（如 ICC→RGB） | 告警（非回退） |
 | 结构 | `LAYERS_FLATTENED` | OCG 图层被压平 | 信息 |
 | 结构 | `ANNOTATION_FLATTENED` | 注释外观被压平 | 信息 |
+| 结构 | `PDF_REPAIRED` | 输入 PDF xref/结构损坏，MuPDF 自动修复后继续转换 | 告警（非回退，写入报告与日志） |
+| 结构 | `MUPDF_WARNING` | MuPDF 打开阶段其他告警（不输出到 stderr） | 告警（非回退） |
 | 未知 | `UNSUPPORTED_EVENT` | 未知设备事件/无法识别的输入特征 | 回退 |
 
 > 代码集合在实现时集中在 `model/reason_codes`，新增必须同步更新本表与报告契约测试。告警类（非回退）与回退类严格区分。

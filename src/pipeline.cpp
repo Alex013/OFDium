@@ -377,6 +377,26 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
     const engine::DocumentInfo& info = doc->info();
     report.page_count = static_cast<uint32_t>(info.page_count);
     report.encrypted = info.encrypted;
+    const std::vector<std::string> mupdf_messages = doc->take_mupdf_messages();
+    if (!mupdf_messages.empty()) {
+        bool repaired = false;
+        std::string joined;
+        for (const std::string& msg : mupdf_messages) {
+            if (!joined.empty()) joined += "; ";
+            joined += msg;
+            if (msg.find("repair") != std::string::npos || msg.find("xref") != std::string::npos) repaired = true;
+        }
+        ReportWarning input_warning;
+        input_warning.code = repaired ? reason::kPdfRepaired : reason::kMupdfWarning;
+        input_warning.has_page = false;
+        input_warning.page = 0;
+        input_warning.message = joined;
+        report.warnings.push_back(input_warning);
+        if (callbacks.on_log != nullptr) {
+            callbacks.on_log(OFDIUM_LOG_WARNING, (input_warning.code + std::string(": ") + joined).c_str(),
+                             callbacks.user_data);
+        }
+    }
 
     if (!progress.call(OFDIUM_STAGE_ANALYZING, 0)) {
         throw Fatal{OFDIUM_ERR_CANCELLED, "conversion cancelled"};

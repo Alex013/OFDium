@@ -34,6 +34,9 @@ public:
     model::DocumentMetadata metadata() const;
     std::vector<model::OutlineNode> outline() const;
 
+    // 打开阶段 MuPDF 修复/告警信息（如 xref 修复），并结束收集；日志不直接输出到 stderr。
+    std::vector<std::string> take_mupdf_messages();
+
     // 读取页面几何（pt，已应用 CropBox/旋转，左上原点）。
     bool page_box_pt(int page_index, double box[4], EngineError& error) const;
 

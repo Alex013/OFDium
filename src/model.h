@@ -367,5 +367,7 @@ inline constexpr const char* kFontSystemReference = "FONT_SYSTEM_REFERENCE";
 inline constexpr const char* kFontProgramUnusable = "FONT_PROGRAM_UNUSABLE";
 inline constexpr const char* kFontSubstituted = "FONT_SUBSTITUTED";
 inline constexpr const char* kFontOutlined = "FONT_OUTLINED";
+inline constexpr const char* kPdfRepaired = "PDF_REPAIRED";
+inline constexpr const char* kMupdfWarning = "MUPDF_WARNING";
 
 }  // namespace ofdium::model::reason

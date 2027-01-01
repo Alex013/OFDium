@@ -10,10 +10,25 @@
 
 namespace ofdium::engine {
 
+struct MupdfMessageLog {
+    bool collect = true;
+    std::vector<std::string> messages;
+};
+
+void mupdf_message_cb(void* user, const char* message)
+{
+    if (user == nullptr || message == nullptr || *message == '\0') return;
+    auto* log = static_cast<MupdfMessageLog*>(user);
+    if (!log->collect) return;
+    if (log->messages.size() >= 64) return;
+    log->messages.emplace_back(message);
+}
+
 struct Document::Impl {
     fz_context* ctx = nullptr;
     fz_document* doc = nullptr;
     detail::CaptureCache* cache = nullptr;  // Phase A：文档级字体/替换字体缓存
+    MupdfMessageLog log;
     DocumentInfo info;
 
     ~Impl()
@@ -79,6 +94,9 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
         return nullptr;
     }
     impl->cache = detail::create_capture_cache();
+    // 接管 MuPDF 警告/错误输出：修复类信息写入报告并结束 stderr 噪声，不再直接打印到控制台。
+    fz_set_warning_callback(impl->ctx, mupdf_message_cb, &impl->log);
+    fz_set_error_callback(impl->ctx, mupdf_message_cb, &impl->log);
     fz_register_document_handlers(impl->ctx);
 
     // 注意：fz_try 块内不能 return（会跳过 MuPDF 错误栈清理，Debug 库会断言）。
@@ -159,6 +177,7 @@ std::unique_ptr<Document> Document::open(const std::wstring& path, const std::st
     }
     impl->info.page_count = pages;
     impl->info.encrypted = encrypted;
+    impl->log.collect = false;
     return std::unique_ptr<Document>(new Document(std::move(impl)));
 }
 
@@ -252,6 +271,14 @@ model::DocumentMetadata Document::metadata() const
     md.creation_date = lookup_meta_string(ctx, impl_->doc, FZ_META_INFO_CREATIONDATE);
     md.mod_date = lookup_meta_string(ctx, impl_->doc, FZ_META_INFO_MODIFICATIONDATE);
     return md;
+}
+
+std::vector<std::string> Document::take_mupdf_messages()
+{
+    impl_->log.collect = false;
+    std::vector<std::string> out = std::move(impl_->log.messages);
+    impl_->log.messages.clear();
+    return out;
 }
 
 std::vector<model::OutlineNode> Document::outline() const
