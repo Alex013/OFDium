@@ -44,3 +44,61 @@ if(OFDIUM_PYTHON)
         message(WARNING "Python at ${OFDIUM_PYTHON} cannot import lxml; register ofdium.xsd skipped")
     endif()
 endif()
+
+# 故障注入测试：独立编译 src 源副本（含 ABI 层），仅本目标启用故障点。
+add_executable(ofdium_test_faults
+    test_faults.cpp
+    "${CMAKE_SOURCE_DIR}/src/abi.cpp"
+    "${CMAKE_SOURCE_DIR}/src/model.cpp"
+    "${CMAKE_SOURCE_DIR}/src/platform.cpp"
+    "${CMAKE_SOURCE_DIR}/src/engine.cpp"
+    "${CMAKE_SOURCE_DIR}/src/capture.cpp"
+    "${CMAKE_SOURCE_DIR}/src/ofd_writer.cpp"
+    "${CMAKE_SOURCE_DIR}/src/report.cpp"
+    "${CMAKE_SOURCE_DIR}/src/pipeline.cpp"
+)
+target_include_directories(ofdium_test_faults PRIVATE "${CMAKE_SOURCE_DIR}/include" "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(ofdium_test_faults SYSTEM PRIVATE "${OFDIUM_MUPDF_ROOT}/include")
+target_compile_definitions(ofdium_test_faults PRIVATE
+    OFDIUM_ENABLE_FAULT_INJECTION=1
+    OFDIUM_BUILD_DLL
+    NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
+    OFDIUM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+    OFDIUM_TEST_WORK_DIR="${CMAKE_CURRENT_BINARY_DIR}/fault_work"
+)
+target_compile_options(ofdium_test_faults PRIVATE /W4 /WX /EHsc /permissive- /utf-8 /wd4611)
+target_link_libraries(ofdium_test_faults PRIVATE
+    ofdium_zlib
+    "${OFDIUM_MUPDF_LIB_DIR}/libmupdf.lib"
+    "${OFDIUM_MUPDF_LIB_DIR}/libthirdparty.lib"
+    advapi32
+)
+add_test(NAME ofdium.faults COMMAND ofdium_test_faults WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+ofdium_copy_asan_runtime(ofdium_test_faults)
+
+# 引擎与捕获安全测试：独立 main，链接生产核心库。
+foreach(_safety IN ITEMS engine_safety capture_safety)
+    add_executable(ofdium_test_${_safety} test_${_safety}.cpp)
+    target_include_directories(ofdium_test_${_safety} PRIVATE
+        "${CMAKE_SOURCE_DIR}/include" "${CMAKE_SOURCE_DIR}/src")
+    target_include_directories(ofdium_test_${_safety} SYSTEM PRIVATE "${OFDIUM_MUPDF_ROOT}/include")
+    target_compile_definitions(ofdium_test_${_safety} PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
+        OFDIUM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+    target_compile_options(ofdium_test_${_safety} PRIVATE /W4 /WX /EHsc /permissive- /utf-8 /wd4611)
+    target_link_libraries(ofdium_test_${_safety} PRIVATE ofdium_core)
+    add_test(NAME ofdium.${_safety} COMMAND ofdium_test_${_safety}
+             WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    ofdium_copy_asan_runtime(ofdium_test_${_safety})
+endforeach()
+
+# 内存测试：链接生产 DLL 与 psapi；默认短测，长测由用户显式运行 ofdium_test_memory.exe --full。
+add_executable(ofdium_test_memory test_memory.cpp)
+target_include_directories(ofdium_test_memory PRIVATE "${CMAKE_SOURCE_DIR}/include")
+target_compile_definitions(ofdium_test_memory PRIVATE
+    NOMINMAX _CRT_SECURE_NO_WARNINGS
+    OFDIUM_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_compile_options(ofdium_test_memory PRIVATE /W4 /WX /EHsc /permissive- /utf-8)
+target_link_libraries(ofdium_test_memory PRIVATE OFDium psapi)
+add_test(NAME ofdium.memory COMMAND ofdium_test_memory WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+ofdium_copy_asan_runtime(ofdium_test_memory)

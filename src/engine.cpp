@@ -1,34 +1,132 @@
 #include "engine.h"
 #include "capture_internal.h"
+#include "fz_owner.h"
+#include "p0_fault.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <map>
+#include <new>
+#include <utility>
 
 namespace ofdium::engine {
 
-struct MupdfMessageLog {
-    bool collect = true;
-    std::vector<std::string> messages;
-};
+namespace {
 
-void mupdf_message_cb(void* user, const char* message)
+// 在 fz_catch 内把 MuPDF 异常文本复制到定长缓冲：snprintf 不分配、不抛 C++ 异常；
+// 超出容量时保留尾部截断标记，保证诊断信息不静默丢失。
+void copy_caught_message(fz_context* ctx, char* buf, size_t capacity) noexcept
 {
+    if (buf == nullptr || capacity == 0) return;
+    buf[0] = '\0';
+    const char* msg = fz_caught_message(ctx);
+    if (msg == nullptr) return;
+    const int written = std::snprintf(buf, capacity, "%s", msg);
+    if (written < 0) {
+        buf[0] = '\0';
+        return;
+    }
+    if (static_cast<size_t>(written) >= capacity) {
+        static constexpr char kSuffix[] = "...(truncated)";
+        constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
+        if (capacity > kSuffixLen + 1) {
+            std::memcpy(buf + capacity - 1 - kSuffixLen, kSuffix, kSuffixLen);
+            buf[capacity - 1] = '\0';
+        }
+    }
+}
+
+}  // namespace
+
+namespace detail {
+
+namespace {
+
+// 计算不超过 limit 的最长 UTF-8 字符边界前缀长度，避免截断切开多字节字符。
+// 仅回退末尾最多 3 个 continuation 字节或 1 个不完整序列起始字节。
+size_t utf8_safe_prefix_length(const char* s, size_t limit) noexcept
+{
+    size_t scan = limit;
+    size_t cont = 0;
+    while (scan > 0 && cont < 3 && (static_cast<unsigned char>(s[scan - 1]) & 0xC0u) == 0x80u) {
+        --scan;
+        ++cont;
+    }
+    if (scan == 0) return limit;
+    const unsigned char lead = static_cast<unsigned char>(s[scan - 1]);
+    size_t need = 1;
+    if ((lead & 0xE0u) == 0xC0u) need = 2;
+    else if ((lead & 0xF0u) == 0xE0u) need = 3;
+    else if ((lead & 0xF8u) == 0xF0u) need = 4;
+    if (need > 1 && limit - (scan - 1) < need) return scan - 1;
+    return limit;
+}
+
+}  // namespace
+
+// 注册到 MuPDF C 回调边界：绝不向 C 栈抛出 C++ 异常（分配失败降级为截断计数）。
+void mupdf_message_cb(void* user, const char* message) noexcept
+{
+    auto bump = [](size_t& v) noexcept {
+        if (v != std::numeric_limits<size_t>::max()) ++v;
+    };
     if (user == nullptr || message == nullptr || *message == '\0') return;
     auto* log = static_cast<MupdfMessageLog*>(user);
     if (!log->collect) return;
-    if (log->messages.size() >= 64) return;
-    log->messages.emplace_back(message);
+    try {
+        if (log->messages.size() >= MupdfMessageLog::kMaxMessages) {
+            log->truncated = true;
+            bump(log->dropped);
+            return;
+        }
+        const size_t limit = MupdfMessageLog::kMaxMessageChars;
+        size_t len = 0;
+        while (len < limit && message[len] != '\0') ++len;
+        const bool clipped = (len == limit && message[len] != '\0');
+        // 单条超长截断时回退到 UTF-8 字符边界，避免产生半个多字节字符。
+        if (clipped) len = utf8_safe_prefix_length(message, limit);
+        log->messages.emplace_back(message, len);
+        if (clipped) {
+            log->truncated = true;
+            bump(log->clipped);
+        }
+    }
+    catch (...) {
+        // 分配失败不能越过 MuPDF C 调用栈；仅记录截断计数，由 drain 生成诊断条目。
+        log->truncated = true;
+        bump(log->dropped);
+    }
 }
+
+std::vector<std::string> drain_mupdf_messages(MupdfMessageLog& log)
+{
+    std::vector<std::string> out;
+    out.swap(log.messages);
+    const bool truncated = log.truncated;
+    const size_t dropped = log.dropped;
+    const size_t clipped = log.clipped;
+    log.truncated = false;
+    log.dropped = 0;
+    log.clipped = 0;
+    if (truncated) {
+        out.push_back(std::string("MuPDF message log truncated: dropped=") + std::to_string(dropped) +
+                      ", clipped=" + std::to_string(clipped));
+    }
+    return out;
+}
+
+}  // namespace detail
 
 struct Document::Impl {
     fz_context* ctx = nullptr;
     fz_document* doc = nullptr;
     detail::CaptureCache* cache = nullptr;  // Phase A：文档级字体/替换字体缓存
-    MupdfMessageLog log;
+    detail::MupdfMessageLog log;
     DocumentInfo info;
 
     ~Impl()
@@ -50,27 +148,29 @@ struct Document::Impl {
 
 namespace {
 
-// MuPDF 资源统一释放：调用方用 fz_try/fz_always 包裹。
-struct PageGuard {
-    fz_context* ctx;
-    fz_page* page = nullptr;
-    ~PageGuard() { fz_drop_page(ctx, page); }
-};
+using PageOwner = detail::FzOwner<fz_page, fz_drop_page>;
 
-bool load_page(fz_context* ctx, fz_document* doc, int page_index, PageGuard& guard, std::string& error)
+// 窄函数：仅在内部使用 fz_try/fz_catch 并返回原始指针；setjmp 与 FzOwner 分离。
+// 失败时返回 nullptr，并在 caught 中写入 MuPDF 错误文本（不分配、不抛）。
+fz_page* load_page_raw(fz_context* ctx, fz_document* doc, int page_index, char* caught, size_t caught_size)
 {
-    std::string caught;
+    fz_page* page = nullptr;
+    fz_var(page);
+    if (caught != nullptr && caught_size > 0) caught[0] = '\0';
     fz_try(ctx) {
-        guard.page = fz_load_page(ctx, doc, page_index);
+        page = fz_load_page(ctx, doc, page_index);
     }
     fz_catch(ctx) {
-        caught = fz_caught_message(ctx);
+        copy_caught_message(ctx, caught, caught_size);
+        page = nullptr;
     }
-    if (guard.page == nullptr) {
-        error = caught.empty() ? "failed to load PDF page" : caught;
-        return false;
-    }
-    return true;
+    return page;
+}
+
+std::string page_load_error_message(const char* caught)
+{
+    return std::string("cannot load page: ") +
+           (caught != nullptr && caught[0] != '\0' ? std::string(caught) : std::string("failed to load PDF page"));
 }
 
 }  // namespace
@@ -87,98 +187,162 @@ const DocumentInfo& Document::info() const
 std::unique_ptr<Document> Document::open(const std::wstring& path, const std::string& password, bool has_password,
                                          EngineError& error)
 {
-    auto impl = std::make_unique<Impl>();
-    impl->ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
-    if (impl->ctx == nullptr) {
-        error = EngineError{OFDIUM_ERR_OUT_OF_MEMORY, "cannot create MuPDF context"};
-        return nullptr;
-    }
-    impl->cache = detail::create_capture_cache();
-    // 接管 MuPDF 警告/错误输出：修复类信息写入报告并结束 stderr 噪声，不再直接打印到控制台。
-    fz_set_warning_callback(impl->ctx, mupdf_message_cb, &impl->log);
-    fz_set_error_callback(impl->ctx, mupdf_message_cb, &impl->log);
-    fz_register_document_handlers(impl->ctx);
-
-    // 注意：fz_try 块内不能 return（会跳过 MuPDF 错误栈清理，Debug 库会断言）。
-    std::string caught;
-    fz_stream* stream = nullptr;
-    fz_try(impl->ctx) {
-        stream = fz_open_file_w(impl->ctx, path.c_str());
-    }
-    fz_catch(impl->ctx) {
-        caught = fz_caught_message(impl->ctx);
-    }
-    if (stream == nullptr) {
-        error = EngineError{OFDIUM_ERR_IO, "cannot open PDF file: " + caught};
-        return nullptr;
-    }
-
-    fz_document* doc = nullptr;
-    fz_try(impl->ctx) {
-        doc = fz_open_document_with_stream(impl->ctx, "application/pdf", stream);
-    }
-    fz_always(impl->ctx) {
-        fz_drop_stream(impl->ctx, stream);
-    }
-    fz_catch(impl->ctx) {
-        caught = fz_caught_message(impl->ctx);
-    }
-    if (doc == nullptr) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot parse PDF document: " + caught};
-        return nullptr;
-    }
-    impl->doc = doc;
-
-    // 加密标志：只要 PDF trailer 有 /Encrypt 即为 true（owner 口令无密码打开也算）。
-    bool encrypted = false;
-    fz_try(impl->ctx) {
-        pdf_document* pdf = pdf_specifics(impl->ctx, impl->doc);
-        if (pdf != nullptr) {
-            pdf_obj* trailer = pdf_trailer(impl->ctx, pdf);
-            pdf_obj* enc = pdf_dict_gets(impl->ctx, trailer, "Encrypt");
-            encrypted = (enc != nullptr);
-        }
-    }
-    fz_catch(impl->ctx) {
-        encrypted = false;
-    }
-
-    if (fz_needs_password(impl->ctx, impl->doc)) {
-        if (!has_password) {
-            error = EngineError{OFDIUM_ERR_PASSWORD_REQUIRED, "PDF is encrypted and requires a password"};
+    // C++ 异常隔离：open 内部只允许在 MuPDF fz_try 之外分配 C++ 对象；任何 bad_alloc/
+    // 其它异常在此转换为 EngineError，impl 的 RAII 释放已创建的 MuPDF 资源。
+    try {
+        auto impl = std::make_unique<Impl>();
+        impl->ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+        if (impl->ctx == nullptr) {
+            error = EngineError{OFDIUM_ERR_OUT_OF_MEMORY, "cannot create MuPDF context"};
             return nullptr;
         }
-        int ok = 0;
+        impl->cache = detail::create_capture_cache();
+        // 接管 MuPDF 警告/错误输出：修复类信息写入报告并结束 stderr 噪声，不再直接打印到控制台。
+        fz_set_warning_callback(impl->ctx, detail::mupdf_message_cb, &impl->log);
+        fz_set_error_callback(impl->ctx, detail::mupdf_message_cb, &impl->log);
+
+        char caught[512] = {};
+        int handlers_ok = 0;
+        fz_var(handlers_ok);
         fz_try(impl->ctx) {
-            ok = fz_authenticate_password(impl->ctx, impl->doc, password.c_str());
+            fz_register_document_handlers(impl->ctx);
+            handlers_ok = 1;
         }
         fz_catch(impl->ctx) {
-            caught = fz_caught_message(impl->ctx);
-            ok = 0;
+            copy_caught_message(impl->ctx, caught, sizeof(caught));
         }
-        if (!ok) {
-            error = EngineError{OFDIUM_ERR_WRONG_PASSWORD, "PDF password is incorrect"};
+        if (handlers_ok == 0) {
+            error = EngineError{OFDIUM_ERR_INTERNAL,
+                                std::string("cannot initialize MuPDF handlers") +
+                                    (caught[0] != '\0' ? std::string(": ") + caught : std::string())};
             return nullptr;
         }
-    }
 
-    int pages = 0;
-    caught.clear();
-    fz_try(impl->ctx) {
-        pages = fz_count_pages(impl->ctx, impl->doc);
+        // 注意：fz_try 块内不能 return（会跳过 MuPDF 错误栈清理，Debug 库会断言）；
+        // fz_catch 内只调用不分配、不抛的 snprintf 文本复制。
+        fz_stream* stream = nullptr;
+        fz_var(stream);
+        caught[0] = '\0';
+        fz_try(impl->ctx) {
+            stream = fz_open_file_w(impl->ctx, path.c_str());
+        }
+        fz_catch(impl->ctx) {
+            copy_caught_message(impl->ctx, caught, sizeof(caught));
+        }
+        if (stream == nullptr) {
+            error = EngineError{OFDIUM_ERR_IO, "cannot open PDF file: " + std::string(caught)};
+            return nullptr;
+        }
+
+        fz_document* doc = nullptr;
+        fz_var(doc);
+        caught[0] = '\0';
+        fz_try(impl->ctx) {
+            doc = fz_open_document_with_stream(impl->ctx, "application/pdf", stream);
+        }
+        fz_always(impl->ctx) {
+            if (stream != nullptr) {
+                fz_drop_stream(impl->ctx, stream);
+                stream = nullptr;
+            }
+        }
+        fz_catch(impl->ctx) {
+            copy_caught_message(impl->ctx, caught, sizeof(caught));
+        }
+        if (doc == nullptr) {
+            error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot parse PDF document: " + std::string(caught)};
+            return nullptr;
+        }
+        impl->doc = doc;
+
+        // 加密标志：只要 PDF trailer 有 /Encrypt 即为 true（owner 口令无密码打开也算）。
+        int encrypted_flag = 0;
+        fz_var(encrypted_flag);
+        fz_try(impl->ctx) {
+            pdf_document* pdf = pdf_specifics(impl->ctx, impl->doc);
+            if (pdf != nullptr) {
+                pdf_obj* trailer = pdf_trailer(impl->ctx, pdf);
+                pdf_obj* enc = pdf_dict_gets(impl->ctx, trailer, "Encrypt");
+                encrypted_flag = (enc != nullptr) ? 1 : 0;
+            }
+        }
+        fz_catch(impl->ctx) {
+            encrypted_flag = 0;
+        }
+        const bool encrypted = encrypted_flag != 0;
+
+        int needs_password = 0;
+        int needs_password_ok = 0;
+        fz_var(needs_password);
+        fz_var(needs_password_ok);
+        caught[0] = '\0';
+        fz_try(impl->ctx) {
+            needs_password = fz_needs_password(impl->ctx, impl->doc);
+            needs_password_ok = 1;
+        }
+        fz_catch(impl->ctx) {
+            copy_caught_message(impl->ctx, caught, sizeof(caught));
+        }
+        if (needs_password_ok == 0) {
+            error = EngineError{OFDIUM_ERR_OPEN_PDF,
+                                std::string("cannot inspect PDF encryption") +
+                                    (caught[0] != '\0' ? std::string(": ") + caught : std::string())};
+            return nullptr;
+        }
+
+        if (needs_password != 0) {
+            if (!has_password) {
+                error = EngineError{OFDIUM_ERR_PASSWORD_REQUIRED, "PDF is encrypted and requires a password"};
+                return nullptr;
+            }
+            int auth_ok = 0;
+            fz_var(auth_ok);
+            caught[0] = '\0';
+            fz_try(impl->ctx) {
+                auth_ok = fz_authenticate_password(impl->ctx, impl->doc, password.c_str());
+            }
+            fz_catch(impl->ctx) {
+                copy_caught_message(impl->ctx, caught, sizeof(caught));
+                auth_ok = 0;
+            }
+            if (auth_ok == 0) {
+                error = EngineError{OFDIUM_ERR_WRONG_PASSWORD, "PDF password is incorrect"};
+                return nullptr;
+            }
+        }
+
+        int pages = 0;
+        fz_var(pages);
+        caught[0] = '\0';
+        fz_try(impl->ctx) {
+            pages = fz_count_pages(impl->ctx, impl->doc);
+        }
+        fz_catch(impl->ctx) {
+            copy_caught_message(impl->ctx, caught, sizeof(caught));
+        }
+        if (pages <= 0) {
+            error = EngineError{OFDIUM_ERR_OPEN_PDF,
+                                caught[0] != '\0' ? "cannot count PDF pages: " + std::string(caught)
+                                                  : std::string("PDF has no pages")};
+            return nullptr;
+        }
+        impl->info.page_count = pages;
+        impl->info.encrypted = encrypted;
+        impl->log.collect = false;
+        return std::unique_ptr<Document>(new Document(std::move(impl)));
     }
-    fz_catch(impl->ctx) {
-        caught = fz_caught_message(impl->ctx);
-    }
-    if (pages <= 0) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF,
-                            caught.empty() ? "PDF has no pages" : "cannot count PDF pages: " + caught};
+    catch (const std::bad_alloc&) {
+        error = EngineError{OFDIUM_ERR_OUT_OF_MEMORY, "out of memory while opening PDF"};
         return nullptr;
     }
-    impl->info.page_count = pages;
-    impl->info.encrypted = encrypted;
-    impl->log.collect = false;
-    return std::unique_ptr<Document>(new Document(std::move(impl)));
+    catch (const std::exception& e) {
+        error = EngineError{OFDIUM_ERR_INTERNAL, std::string("internal error while opening PDF: ") + e.what()};
+        return nullptr;
+    }
+    catch (...) {
+        error = EngineError{OFDIUM_ERR_INTERNAL, "internal error while opening PDF"};
+        return nullptr;
+    }
 }
 
 namespace {
@@ -187,26 +351,29 @@ std::string lookup_meta_string(fz_context* ctx, fz_document* doc, const char* ke
 {
     std::vector<char> buf(2048, 0);
     int needed = -1;
-    bool ok = false;
+    int ok = 0;
+    fz_var(needed);
+    fz_var(ok);
     fz_try(ctx) {
         needed = fz_lookup_metadata(ctx, doc, key, buf.data(), static_cast<int>(buf.size()));
-        ok = needed >= 0;
+        ok = needed >= 0 ? 1 : 0;
     }
     fz_catch(ctx) {
-        ok = false;
+        ok = 0;
     }
-    if (!ok || needed <= 0) return {};
+    if (ok == 0 || needed <= 0) return {};
     if (static_cast<size_t>(needed) >= buf.size()) {
+        // buf.assign 在 fz_try 之外分配；失败按 bad_alloc 传播，MuPDF 状态栈干净。
         buf.assign(static_cast<size_t>(needed) + 1, 0);
-        ok = false;
+        ok = 0;
         fz_try(ctx) {
             needed = fz_lookup_metadata(ctx, doc, key, buf.data(), static_cast<int>(buf.size()));
-            ok = needed >= 0;
+            ok = needed >= 0 ? 1 : 0;
         }
         fz_catch(ctx) {
-            ok = false;
+            ok = 0;
         }
-        if (!ok) return {};
+        if (ok == 0) return {};
     }
     size_t len = 0;
     while (len < buf.size() && buf[len] != '\0') ++len;
@@ -231,6 +398,9 @@ void append_outline_nodes(fz_context* ctx, fz_document* doc, int page_count, con
                 fz_location loc{-1, -1};
                 float x = 0.0f;
                 float y = 0.0f;
+                fz_var(loc);
+                fz_var(x);
+                fz_var(y);
                 fz_try(ctx) {
                     loc = fz_resolve_link(ctx, doc, uri.c_str(), &x, &y);
                 }
@@ -276,47 +446,57 @@ model::DocumentMetadata Document::metadata() const
 std::vector<std::string> Document::take_mupdf_messages()
 {
     impl_->log.collect = false;
-    std::vector<std::string> out = std::move(impl_->log.messages);
-    impl_->log.messages.clear();
-    return out;
+    return detail::drain_mupdf_messages(impl_->log);
 }
 
 std::vector<model::OutlineNode> Document::outline() const
 {
     std::vector<model::OutlineNode> out;
     fz_context* ctx = impl_->ctx;
-    fz_outline* root = nullptr;
+    fz_outline* raw = nullptr;
+    fz_var(raw);
     fz_try(ctx) {
-        root = fz_load_outline(ctx, impl_->doc);
+        raw = fz_load_outline(ctx, impl_->doc);
     }
     fz_catch(ctx) {
-        root = nullptr;
+        raw = nullptr;
     }
-    if (root != nullptr) {
-        append_outline_nodes(ctx, impl_->doc, impl_->info.page_count, root, out, 0);
+    // 获取保护：fz_try 已结束，守卫在 setjmp 之外构造；后续任何 C++ 异常（含
+    // engine.outline 故障注入 bad_alloc）或正常返回都由守卫释放 outline。
+    detail::FzOwner<fz_outline, fz_drop_outline> root{ctx, raw};
+    raw = nullptr;
+    ::ofdium::testing::fault_point("engine.outline");
+    if (root.get() != nullptr) {
+        append_outline_nodes(ctx, impl_->doc, impl_->info.page_count, root.get(), out, 0);
     }
-    fz_drop_outline(ctx, root);
     return out;
 }
 
 bool Document::page_box_pt(int page_index, double box[4], EngineError& error) const
 {
-    PageGuard guard{impl_->ctx};
-    std::string msg;
-    if (!load_page(impl_->ctx, impl_->doc, page_index, guard, msg)) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot load page: " + msg};
+    fz_context* ctx = impl_->ctx;
+    char msg[512] = {};
+    PageOwner page{ctx, load_page_raw(ctx, impl_->doc, page_index, msg, sizeof(msg))};
+    if (!page) {
+        error = EngineError{OFDIUM_ERR_OPEN_PDF, page_load_error_message(msg)};
         return false;
     }
     fz_rect r{};
-    std::string caught;
-    fz_try(impl_->ctx) {
-        r = fz_bound_page(impl_->ctx, guard.page);
+    fz_var(r);
+    int bound_ok = 0;
+    fz_var(bound_ok);
+    char caught[512] = {};
+    fz_try(ctx) {
+        r = fz_bound_page(ctx, page.get());
+        bound_ok = 1;
     }
-    fz_catch(impl_->ctx) {
-        caught = fz_caught_message(impl_->ctx);
+    fz_catch(ctx) {
+        copy_caught_message(ctx, caught, sizeof(caught));
     }
-    if (!caught.empty()) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot bound page: " + caught};
+    if (bound_ok == 0) {
+        error = EngineError{OFDIUM_ERR_OPEN_PDF,
+                            "cannot bound page: " +
+                                (caught[0] != '\0' ? std::string(caught) : std::string("unknown MuPDF error"))};
         return false;
     }
     const double w = static_cast<double>(r.x1) - static_cast<double>(r.x0);
@@ -335,47 +515,75 @@ bool Document::page_box_pt(int page_index, double box[4], EngineError& error) co
 bool Document::capture_page(int page_index, model::PageIR& out, EngineError& error,
                             ofdium_font_policy font_policy, uint32_t max_ops_per_page) const
 {
-    PageGuard guard{impl_->ctx};
-    std::string msg;
-    if (!load_page(impl_->ctx, impl_->doc, page_index, guard, msg)) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot load page: " + msg};
+    fz_context* ctx = impl_->ctx;
+    char load_msg[512] = {};
+    PageOwner page{ctx, load_page_raw(ctx, impl_->doc, page_index, load_msg, sizeof(load_msg))};
+    if (!page) {
+        error = EngineError{OFDIUM_ERR_OPEN_PDF, page_load_error_message(load_msg)};
         return false;
     }
-    if (!detail::capture_page_impl(impl_->ctx, guard.page, out, msg, font_policy, max_ops_per_page,
-                                   impl_->cache)) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot capture page: " + msg};
+    std::string capture_msg;
+    // C++ 异常隔离：capture_page_impl 可能因内存分配抛异常；在此转换为 EngineError，
+    // 并保证 page 守卫在展开时释放页面资源。
+    try {
+        if (!detail::capture_page_impl(ctx, page.get(), out, capture_msg, font_policy, max_ops_per_page,
+                                       impl_->cache)) {
+            error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot capture page: " + capture_msg};
+            return false;
+        }
+    }
+    catch (const std::bad_alloc&) {
+        error = EngineError{OFDIUM_ERR_OUT_OF_MEMORY, "out of memory while capturing page"};
+        return false;
+    }
+    catch (const std::exception& e) {
+        error = EngineError{OFDIUM_ERR_INTERNAL, std::string("cannot capture page: ") + e.what()};
+        return false;
+    }
+    catch (...) {
+        error = EngineError{OFDIUM_ERR_INTERNAL, "cannot capture page: internal error"};
         return false;
     }
     return true;
 }
 
-bool Document::render_page(int page_index, int dpi, ofdium_raster_format format, int jpeg_quality,
-                           model::RenderedImage& out, EngineError& error) const
+namespace {
+
+// 渲染窄函数：MuPDF fz_try/fz_always/fz_catch 全部收敛在此，只操作平凡类型。
+// 成功时返回 fz_buffer 原始指针（所有权交给调用方用 FzOwner 持有）与像素尺寸；
+// 失败时返回 false 并写入 caught 文本，同时释放已分配的资源。
+bool render_page_to_buffer(fz_context* ctx, fz_page* page, int dpi, ofdium_raster_format format,
+                           int jpeg_quality, fz_buffer*& out_buf, unsigned char*& out_data, size_t& out_len,
+                           int& out_w, int& out_h, char* caught, size_t caught_size)
 {
-    PageGuard guard{impl_->ctx};
-    std::string msg;
-    if (!load_page(impl_->ctx, impl_->doc, page_index, guard, msg)) {
-        error = EngineError{OFDIUM_ERR_OPEN_PDF, "cannot load page: " + msg};
-        return false;
-    }
-    fz_context* ctx = impl_->ctx;
     fz_pixmap* pix = nullptr;
     fz_device* dev = nullptr;
     fz_buffer* buf = nullptr;
-    std::string caught;
+    unsigned char* data = nullptr;
+    size_t len = 0;
     int w = 0;
     int h = 0;
-    bool ok = false;
+    fz_var(pix);
+    fz_var(dev);
+    fz_var(buf);
+    fz_var(data);
+    fz_var(len);
+    fz_var(w);
+    fz_var(h);
+    if (caught != nullptr && caught_size > 0) caught[0] = '\0';
     fz_try(ctx) {
-        const fz_rect bounds = fz_bound_page(ctx, guard.page);
+        const fz_rect bounds = fz_bound_page(ctx, page);
         const float zoom = static_cast<float>(dpi) / 72.0f;
         const fz_matrix ctm = fz_scale(zoom, zoom);
         const fz_irect bbox = fz_round_rect(fz_transform_rect(bounds, ctm));
         pix = fz_new_pixmap_with_bbox(ctx, fz_device_rgb(ctx), bbox, nullptr, 0);
+        if (pix == nullptr) fz_throw(ctx, FZ_ERROR_GENERIC, "cannot allocate pixmap");
         fz_clear_pixmap_with_value(ctx, pix, 255);
         dev = fz_new_draw_device(ctx, ctm, pix);
-        fz_run_page(ctx, guard.page, dev, fz_identity, nullptr);
+        if (dev == nullptr) fz_throw(ctx, FZ_ERROR_GENERIC, "cannot create draw device");
+        fz_run_page(ctx, page, dev, fz_identity, nullptr);
         fz_close_device(ctx, dev);
+        // 正常路径：关闭后立即释放 device（fz_drop_device 不抛异常）。
         fz_drop_device(ctx, dev);
         dev = nullptr;
         if (format == OFDIUM_RASTER_JPEG) {
@@ -384,29 +592,106 @@ bool Document::render_page(int page_index, int dpi, ofdium_raster_format format,
         else {
             buf = fz_new_buffer_from_pixmap_as_png(ctx, pix, fz_default_color_params);
         }
+        if (buf == nullptr) fz_throw(ctx, FZ_ERROR_GENERIC, "cannot encode rendered page");
         w = pix->w;
         h = pix->h;
-        unsigned char* data = nullptr;
-        const size_t len = fz_buffer_storage(ctx, buf, &data);
-        if (data != nullptr && len > 0) {
-            out.bytes.assign(data, data + len);
-            out.format = (format == OFDIUM_RASTER_JPEG) ? "jpg" : "png";
-            out.width = w;
-            out.height = h;
-            ok = true;
-        }
+        len = fz_buffer_storage(ctx, buf, &data);
     }
     fz_always(ctx) {
-        fz_drop_buffer(ctx, buf);
-        fz_drop_device(ctx, dev);
-        fz_drop_pixmap(ctx, pix);
+        if (pix != nullptr) {
+            fz_drop_pixmap(ctx, pix);
+            pix = nullptr;
+        }
     }
     fz_catch(ctx) {
-        caught = fz_caught_message(ctx);
+        copy_caught_message(ctx, caught, caught_size);
+        if (dev != nullptr) {
+            // 异常路径的 device 尚未 close：fz_do_catch 已弹出当前 try 状态，可安全使用
+            // 独立 fz_try 关闭（fz_close_device 在 always 中禁用设备），避免
+            // fz_drop_device 触发 “dropping unclosed device” 警告；关闭失败不覆盖原错误。
+            fz_try(ctx) {
+                fz_close_device(ctx, dev);
+            }
+            fz_catch(ctx) {
+                // 忽略关闭阶段的次生异常；设备已被 fz_close_device 内部禁用。
+            }
+            fz_drop_device(ctx, dev);
+            dev = nullptr;
+        }
+        if (buf != nullptr) {
+            fz_drop_buffer(ctx, buf);
+            buf = nullptr;
+        }
+        data = nullptr;
+        len = 0;
     }
-    if (!ok) {
+    if (buf == nullptr) return false;
+    out_buf = buf;
+    out_data = data;
+    out_len = len;
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
+}  // namespace
+
+bool Document::render_page(int page_index, int dpi, ofdium_raster_format format, int jpeg_quality,
+                           model::RenderedImage& out, EngineError& error) const
+{
+    fz_context* ctx = impl_->ctx;
+    char load_msg[512] = {};
+    PageOwner page{ctx, load_page_raw(ctx, impl_->doc, page_index, load_msg, sizeof(load_msg))};
+    if (!page) {
+        error = EngineError{OFDIUM_ERR_OPEN_PDF, page_load_error_message(load_msg)};
+        return false;
+    }
+
+    fz_buffer* raw_buf = nullptr;
+    unsigned char* raw_data = nullptr;
+    size_t raw_len = 0;
+    int w = 0;
+    int h = 0;
+    char caught[512] = {};
+    const bool rendered = render_page_to_buffer(ctx, page.get(), dpi, format, jpeg_quality, raw_buf, raw_data,
+                                               raw_len, w, h, caught, sizeof(caught));
+    // 渲染窄函数已返回（无活动 setjmp），此时在 fz_try 之外接管 buffer。
+    detail::FzOwner<fz_buffer, fz_drop_buffer> buf{ctx, raw_buf};
+    if (!rendered || !buf) {
         error = EngineError{OFDIUM_ERR_INTERNAL,
-                            caught.empty() ? "page render produced empty image" : "page render failed: " + caught};
+                            caught[0] != '\0' ? "page render failed: " + std::string(caught)
+                                              : std::string("page render produced empty image")};
+        return false;
+    }
+    if (raw_data == nullptr || raw_len == 0) {
+        error = EngineError{OFDIUM_ERR_INTERNAL, "page render produced empty image"};
+        return false;
+    }
+
+    try {
+        // 故障点：渲染 buffer 复制前（无活动 MuPDF fz_try；bad_alloc 由下方 catch 隔离，
+        // 栈展开时 buf/page 守卫释放 MuPDF 资源）。
+        ::ofdium::testing::fault_point("engine.render");
+        model::RenderedImage image;
+        image.bytes.assign(raw_data, raw_data + raw_len);
+        image.format = (format == OFDIUM_RASTER_JPEG) ? "jpg" : "png";
+        image.width = w;
+        image.height = h;
+        out = std::move(image);
+    }
+    catch (const std::bad_alloc&) {
+        out = model::RenderedImage{};
+        error = EngineError{OFDIUM_ERR_OUT_OF_MEMORY, "out of memory while copying rendered page"};
+        return false;
+    }
+    catch (const std::exception& e) {
+        out = model::RenderedImage{};
+        error = EngineError{OFDIUM_ERR_INTERNAL, std::string("internal error while rendering page: ") + e.what()};
+        return false;
+    }
+    catch (...) {
+        out = model::RenderedImage{};
+        error = EngineError{OFDIUM_ERR_INTERNAL, "internal error while rendering page"};
         return false;
     }
     return true;
@@ -672,7 +957,7 @@ struct CffIndex {
 bool parse_cff_index(const std::vector<uint8_t>& d, size_t pos, CffIndex& out)
 {
     out = CffIndex{};
-    if (pos + 2 > d.size()) return false;
+    if (pos > d.size() || d.size() - pos < 2) return false;
     out.count = rd16(d.data() + pos);
     pos += 2;
     out.offset = pos;
@@ -683,17 +968,39 @@ bool parse_cff_index(const std::vector<uint8_t>& d, size_t pos, CffIndex& out)
     if (pos >= d.size()) return false;
     const uint8_t off_size = d[pos++];
     if (off_size < 1 || off_size > 4) return false;
-    if (pos + static_cast<size_t>(out.count + 1) * off_size > d.size()) return false;
-    out.offsets.resize(static_cast<size_t>(out.count) + 1);
-    for (size_t i = 0; i <= out.count; ++i) {
+    const size_t n_offsets = static_cast<size_t>(out.count) + 1;
+    // 偏移数组必须完整落在数据内（先做除法避免乘法溢出）。
+    if (n_offsets > (d.size() - pos) / off_size) return false;
+    out.offsets.resize(n_offsets);
+    for (size_t i = 0; i < n_offsets; ++i) {
         uint32_t v = 0;
-        for (uint8_t k = 0; k < off_size; ++k) v = (v << 8) | d[pos + i * off_size + k];
-        if (v == 0) return false;
+        for (uint8_t k = 0; k < off_size; ++k) {
+            v = (v << 8) | d[pos + i * off_size + k];
+        }
+        if (v == 0) {
+            out.offsets.clear();
+            return false;
+        }
         out.offsets[i] = static_cast<size_t>(v) - 1;  // 相对数据区起点
     }
-    const size_t data_start = pos + static_cast<size_t>(out.count + 1) * off_size;
-    if (data_start + out.offsets.back() > d.size()) return false;
-    // 统一转成绝对偏移便于取项。
+    // CFF INDEX 第一个偏移必须为 1（即相对数据区偏移 0）。
+    if (out.offsets[0] != 0) {
+        out.offsets.clear();
+        return false;
+    }
+    const size_t data_start = pos + n_offsets * off_size;
+    // 所有偏移必须单调不减，否则后续按 [off[i], off[i+1]) 切片会出现反向区间。
+    for (size_t i = 1; i < n_offsets; ++i) {
+        if (out.offsets[i] < out.offsets[i - 1]) {
+            out.offsets.clear();
+            return false;
+        }
+    }
+    // 末尾偏移不得越过文件剩余数据区（包含 count=1 等所有项）。
+    if (out.offsets.back() > d.size() - data_start) {
+        out.offsets.clear();
+        return false;
+    }
     for (size_t& o : out.offsets) o += data_start;
     out.end = out.offsets.back();
     return true;
@@ -712,6 +1019,8 @@ bool parse_cff_dict_entries(const std::vector<uint8_t>& d, size_t begin, size_t 
                             std::vector<CffDictEntry>& out)
 {
     out.clear();
+    // 调用方传入的 DICT 范围必须先通过区间校验，避免反向区间导致越界读取。
+    if (begin > end || end > d.size()) return false;
     CffDictEntry current;
     size_t i = begin;
     while (i < end) {
@@ -768,7 +1077,8 @@ bool parse_cff_dict_entries(const std::vector<uint8_t>& d, size_t begin, size_t 
         current.values.push_back(value);
         current.is_int.push_back(is_int);
     }
-    return current.op < 0;
+    // 末尾不得残留未跟操作符的操作数（畸形 DICT 拒绝子集化）。
+    return current.op < 0 && current.operands.empty();
 }
 
 void append_cff_int_fixed(std::vector<uint8_t>& out, int32_t v)
@@ -843,17 +1153,33 @@ std::vector<uint8_t> encode_cff_dict(const std::vector<CffDictEntry>& entries,
     return out;
 }
 
-std::vector<uint8_t> build_cff_index(const std::vector<std::vector<uint8_t>>& items)
+bool build_cff_index(const std::vector<std::vector<uint8_t>>& items, std::vector<uint8_t>& out,
+                      std::string& error)
 {
-    std::vector<uint8_t> out;
+    out.clear();
+    if (items.size() > 0xFFFFu) {
+        error = "CFF INDEX item count too large";
+        return false;
+    }
+    size_t data_size = 0;
+    for (const auto& item : items) {
+        if (item.size() > std::numeric_limits<size_t>::max() - data_size) {
+            error = "CFF INDEX size overflow";
+            return false;
+        }
+        data_size += item.size();
+    }
+    // CFF v1 偏移为 32 位：最大偏移 = data_size + 1 必须可表示。
+    if (data_size > 0xFFFFFFFEu) {
+        error = "CFF INDEX data too large";
+        return false;
+    }
     out.push_back(static_cast<uint8_t>((items.size() >> 8) & 0xFF));
     out.push_back(static_cast<uint8_t>(items.size() & 0xFF));
-    if (items.empty()) return out;
-    size_t data_size = 0;
-    for (const auto& item : items) data_size += item.size();
+    if (items.empty()) return true;
     const size_t max_offset = data_size + 1;
     uint8_t off_size = 1;
-    while (off_size < 4 && max_offset >= (size_t(1) << (8 * off_size))) ++off_size;
+    while (off_size < 4 && max_offset >= (static_cast<size_t>(1) << (8 * off_size))) ++off_size;
     out.push_back(off_size);
     size_t running = 1;
     auto put_off = [&](size_t v) {
@@ -867,7 +1193,7 @@ std::vector<uint8_t> build_cff_index(const std::vector<std::vector<uint8_t>>& it
         put_off(running);
     }
     for (const auto& item : items) out.insert(out.end(), item.begin(), item.end());
-    return out;
+    return true;
 }
 
 bool cff_index_span(const std::vector<uint8_t>& d, size_t pos, CffIndex& idx, std::string& error)
@@ -898,10 +1224,15 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
         return false;
     }
     CffIndex name_index;
+    if (!cff_index_span(cff, hdr_size, name_index, error)) return false;
+    if (name_index.count == 0) {
+        error = "CFF has empty name index";
+        return false;
+    }
     CffIndex top_index;
-    if (!cff_index_span(cff, hdr_size, name_index, error) ||
-        !cff_index_span(cff, name_index.end, top_index, error) || top_index.count == 0) {
-        error = "cannot parse CFF indexes";
+    if (!cff_index_span(cff, name_index.end, top_index, error)) return false;
+    if (top_index.count != 1) {
+        error = "invalid CFF top dict index count";
         return false;
     }
     CffIndex string_index;
@@ -911,6 +1242,10 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
 
     const size_t top_begin = top_index.offsets[0];
     const size_t top_end = top_index.offsets[1];
+    if (top_begin > top_end || top_end > cff.size()) {
+        error = "invalid CFF top dict range";
+        return false;
+    }
     std::vector<CffDictEntry> top_entries;
     if (!parse_cff_dict_entries(cff, top_begin, top_end, top_entries)) {
         error = "invalid CFF top dict";
@@ -926,18 +1261,42 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
     bool has_private = false;
     bool is_cid = false;
     for (const CffDictEntry& e : top_entries) {
-        if (e.values.empty()) continue;
-        if (e.op == 15) charset_off = e.values[0];
-        else if (e.op == 16) encoding_off = e.values[0];
-        else if (e.op == 17) charstrings_off = e.values[0];
-        else if (e.op == 18 && e.values.size() >= 2) {
+        if (e.op == 15 || e.op == 16 || e.op == 17 || e.op == 1236 || e.op == 1237) {
+            if (e.values.size() != 1 || e.is_int.size() != 1 || !e.is_int[0]) {
+                error = "invalid CFF top dict operand";
+                return false;
+            }
+            const int v = e.values[0];
+            if (e.op == 15) charset_off = v;
+            else if (e.op == 16) encoding_off = v;
+            else if (e.op == 17) charstrings_off = v;
+            else if (e.op == 1236) fdarray_off = v;
+            else fdselect_off = v;
+        }
+        else if (e.op == 18) {
+            if (e.values.size() != 2 || e.is_int.size() != 2 || !e.is_int[0] || !e.is_int[1]) {
+                error = "invalid CFF private operand";
+                return false;
+            }
             priv_size = e.values[0];
             priv_off = e.values[1];
             has_private = true;
         }
-        else if (e.op == 1236) fdarray_off = e.values[0];
-        else if (e.op == 1237) fdselect_off = e.values[0];
-        else if (e.op == 1230) is_cid = true;
+        else if (e.op == 1230) {
+            is_cid = true;
+        }
+    }
+    if (charset_off < 0) {
+        error = "invalid CFF charset offset";
+        return false;
+    }
+    if (encoding_off < 0) {
+        error = "invalid CFF encoding offset";
+        return false;
+    }
+    if (fdselect_off < 0) {
+        error = "invalid CFF FDSelect offset";
+        return false;
     }
     if (charstrings_off <= 0 || static_cast<size_t>(charstrings_off) >= cff.size()) {
         error = "CFF charstrings offset invalid";
@@ -956,23 +1315,29 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
         if (gid >= 0 && gid < num_glyphs) keep[static_cast<size_t>(gid)] = 1;
     }
     // 重建 CharStrings INDEX：保留 GID 槽位数量不变，未用 CharString 写 endchar(0x0E)。
+    // 切片区间来自已校验的单调 INDEX 偏移，a <= b 且 b <= cff.size()。
     std::vector<std::vector<uint8_t>> new_charstrings;
     new_charstrings.reserve(num_glyphs);
     for (uint16_t gid = 0; gid < num_glyphs; ++gid) {
         const size_t a = charstrings.offsets[gid];
         const size_t b = charstrings.offsets[static_cast<size_t>(gid) + 1];
+        if (a > b || b > cff.size()) {
+            error = "invalid CFF CharString range";
+            return false;
+        }
         if (keep[gid]) {
-            new_charstrings.emplace_back(cff.begin() + a, cff.begin() + b);
+            new_charstrings.emplace_back(cff.begin() + static_cast<ptrdiff_t>(a),
+                                         cff.begin() + static_cast<ptrdiff_t>(b));
         }
         else {
             new_charstrings.push_back(std::vector<uint8_t>{0x0E});
         }
     }
-    std::vector<uint8_t> charstrings_bytes = build_cff_index(new_charstrings);
+    std::vector<uint8_t> charstrings_bytes;
+    if (!build_cff_index(new_charstrings, charstrings_bytes, error)) return false;
 
-    // 复制自定义 Encoding（若非预定义 0/1/2）。
+    // 复制自定义 Encoding（若非预定义 0/1/2）；偏移与读取区间全部校验。
     std::vector<uint8_t> encoding_bytes;
-    size_t encoding_len = 0;
     if (encoding_off > 2) {
         if (static_cast<size_t>(encoding_off) >= cff.size()) {
             error = "invalid CFF encoding offset";
@@ -981,41 +1346,41 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
         size_t pos = static_cast<size_t>(encoding_off);
         const uint8_t fmt = cff[pos++];
         if (fmt & 0x80) {
-            if (pos + 1 + (fmt & 0x7F) * 2 > cff.size()) {
+            const size_t need = 1 + static_cast<size_t>(fmt & 0x7F) * 2;
+            if (need > cff.size() - pos) {
                 error = "truncated CFF encoding";
                 return false;
             }
-            pos += 1 + static_cast<size_t>(fmt & 0x7F) * 2;
+            pos += need;
         }
         else {
-            if (pos + 1 > cff.size()) {
+            if (cff.size() - pos < 1) {
                 error = "truncated CFF encoding";
                 return false;
             }
             const uint8_t n_codes = cff[pos++];
-            if (pos + n_codes > cff.size()) {
+            if (static_cast<size_t>(n_codes) > cff.size() - pos) {
                 error = "truncated CFF encoding";
                 return false;
             }
             pos += n_codes;
         }
-        if (pos >= cff.size()) {
+        if (cff.size() - pos < 1) {
             error = "truncated CFF encoding supplement";
             return false;
         }
         const uint8_t n_sups = cff[pos++];
-        if (pos + static_cast<size_t>(n_sups) * 3 > cff.size()) {
+        if (static_cast<size_t>(n_sups) * 3 > cff.size() - pos) {
             error = "truncated CFF encoding supplement";
             return false;
         }
         pos += static_cast<size_t>(n_sups) * 3;
-        encoding_len = pos - static_cast<size_t>(encoding_off);
-        encoding_bytes.assign(cff.begin() + encoding_off, cff.begin() + pos);
+        encoding_bytes.assign(cff.begin() + static_cast<ptrdiff_t>(encoding_off),
+                              cff.begin() + static_cast<ptrdiff_t>(pos));
     }
 
-    // 复制自定义 Charset（保持 GID->CID 映射不变）。
+    // 复制自定义 Charset（保持 GID->CID 映射不变）；格式与读取区间全部校验。
     std::vector<uint8_t> charset_bytes;
-    size_t charset_len = 0;
     if (charset_off > 2) {
         if (static_cast<size_t>(charset_off) >= cff.size()) {
             error = "invalid CFF charset offset";
@@ -1023,18 +1388,19 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
         }
         size_t pos = static_cast<size_t>(charset_off);
         const uint8_t fmt = cff[pos++];
-        uint32_t gid = 1;
         if (fmt == 0) {
-            if (pos + static_cast<size_t>(num_glyphs - 1) * 2 > cff.size()) {
+            const size_t need = static_cast<size_t>(num_glyphs - 1) * 2;
+            if (need > cff.size() - pos) {
                 error = "truncated CFF charset";
                 return false;
             }
-            pos += static_cast<size_t>(num_glyphs - 1) * 2;
+            pos += need;
         }
         else if (fmt == 1 || fmt == 2) {
+            uint32_t gid = 1;
             while (gid < num_glyphs) {
                 const size_t need = fmt == 1 ? 3 : 4;
-                if (pos + need > cff.size()) {
+                if (need > cff.size() - pos) {
                     error = "truncated CFF charset";
                     return false;
                 }
@@ -1047,15 +1413,14 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
             error = "unsupported CFF charset format";
             return false;
         }
-        charset_len = pos - static_cast<size_t>(charset_off);
-        charset_bytes.assign(cff.begin() + charset_off, cff.begin() + pos);
+        charset_bytes.assign(cff.begin() + static_cast<ptrdiff_t>(charset_off),
+                             cff.begin() + static_cast<ptrdiff_t>(pos));
     }
 
-    // 复制 FDSelect（GID 槽位不变，故内容逐字节保持）。
+    // 复制 FDSelect（GID 槽位不变，故内容逐字节保持）；格式与长度校验。
     std::vector<uint8_t> fdselect_bytes;
-    size_t fdselect_len = 0;
     if (fdselect_off > 0) {
-        if (static_cast<size_t>(fdselect_off) + 1 > cff.size()) {
+        if (static_cast<size_t>(fdselect_off) >= cff.size()) {
             error = "invalid CFF FDSelect offset";
             return false;
         }
@@ -1063,31 +1428,36 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
         size_t pos = start;
         const uint8_t fmt = cff[pos++];
         if (fmt == 0) {
-            if (pos + num_glyphs > cff.size()) {
+            if (static_cast<size_t>(num_glyphs) > cff.size() - pos) {
                 error = "truncated CFF FDSelect";
                 return false;
             }
             pos += num_glyphs;
         }
         else if (fmt == 3) {
-            if (pos + 2 > cff.size()) {
+            if (cff.size() - pos < 2) {
                 error = "truncated CFF FDSelect";
                 return false;
             }
             const uint16_t n_ranges = rd16(cff.data() + pos);
             pos += 2;
-            if (pos + static_cast<size_t>(n_ranges) * 3 + 2 > cff.size()) {
+            if (n_ranges == 0) {
+                error = "invalid CFF FDSelect ranges";
+                return false;
+            }
+            const size_t need = static_cast<size_t>(n_ranges) * 3 + 2;
+            if (need > cff.size() - pos) {
                 error = "truncated CFF FDSelect";
                 return false;
             }
-            pos += static_cast<size_t>(n_ranges) * 3 + 2;
+            pos += need;
         }
         else {
             error = "unsupported CFF FDSelect format";
             return false;
         }
-        fdselect_len = pos - start;
-        fdselect_bytes.assign(cff.begin() + start, cff.begin() + pos);
+        fdselect_bytes.assign(cff.begin() + static_cast<ptrdiff_t>(start),
+                              cff.begin() + static_cast<ptrdiff_t>(pos));
     }
 
     // 解析 FDArray（CID）或顶层 Private，提取各 Private 块（含 Local Subrs，保持相对偏移不变）。
@@ -1105,15 +1475,29 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
         }
         CffIndex fdarray_index;
         if (!cff_index_span(cff, static_cast<size_t>(fdarray_off), fdarray_index, error)) return false;
+        if (fdarray_index.count == 0) {
+            error = "CFF FDArray index is empty";
+            return false;
+        }
         for (uint16_t i = 0; i < fdarray_index.count; ++i) {
+            const size_t a = fdarray_index.offsets[i];
+            const size_t b = fdarray_index.offsets[static_cast<size_t>(i) + 1];
+            if (a > b || b > cff.size()) {
+                error = "invalid CFF FD font dict range";
+                return false;
+            }
             std::vector<CffDictEntry> entries;
-            if (!parse_cff_dict_entries(cff, fdarray_index.offsets[i], fdarray_index.offsets[i + 1], entries)) {
+            if (!parse_cff_dict_entries(cff, a, b, entries)) {
                 error = "invalid CFF FD font dict";
                 return false;
             }
             PrivateBlock block;
             for (const CffDictEntry& e : entries) {
-                if (e.op == 18 && e.values.size() >= 2) {
+                if (e.op == 18) {
+                    if (e.values.size() != 2 || e.is_int.size() != 2 || !e.is_int[0] || !e.is_int[1]) {
+                        error = "invalid CFF FD private operand";
+                        return false;
+                    }
                     block.size = e.values[0];
                     block.offset = e.values[1];
                 }
@@ -1128,28 +1512,54 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
         block.offset = priv_off;
         private_blocks.push_back(std::move(block));
     }
-    // 计算每个 Private 块连同其 Local Subrs INDEX 的原始字节范围。
+
+    // 计算每个 Private 块连同其 Local Subrs INDEX 的原始字节范围；非法范围拒绝子集化。
     for (PrivateBlock& block : private_blocks) {
-        if (block.offset <= 0 || block.size <= 0) continue;
-        if (static_cast<size_t>(block.offset) + static_cast<size_t>(block.size) > cff.size()) {
+        if (block.size < 0 || block.offset < 0) {
             error = "invalid CFF Private DICT range";
             return false;
         }
-        size_t block_end = static_cast<size_t>(block.offset) + static_cast<size_t>(block.size);
-        std::vector<CffDictEntry> priv_entries;
-        if (parse_cff_dict_entries(cff, static_cast<size_t>(block.offset), block_end, priv_entries)) {
-            for (const CffDictEntry& e : priv_entries) {
-                if (e.op == 19 && !e.values.empty() && e.values[0] > 0) {
-                    const size_t subrs_pos = static_cast<size_t>(block.offset) + static_cast<size_t>(e.values[0]);
-                    CffIndex subrs;
-                    if (cff_index_span(cff, subrs_pos, subrs, error)) {
-                        if (subrs.end > block_end) block_end = subrs.end;
-                    }
-                    break;
-                }
-            }
+        if (block.size == 0) continue;
+        if (block.offset <= 0 || static_cast<size_t>(block.offset) >= cff.size() ||
+            static_cast<size_t>(block.size) > cff.size() - static_cast<size_t>(block.offset)) {
+            error = "invalid CFF Private DICT range";
+            return false;
         }
-        block.bytes.assign(cff.begin() + block.offset, cff.begin() + block_end);
+        const size_t block_start = static_cast<size_t>(block.offset);
+        size_t block_end = block_start + static_cast<size_t>(block.size);
+        std::vector<CffDictEntry> priv_entries;
+        if (!parse_cff_dict_entries(cff, block_start, block_end, priv_entries)) {
+            error = "invalid CFF Private DICT";
+            return false;
+        }
+        for (const CffDictEntry& e : priv_entries) {
+            if (e.op != 19) continue;
+            if (e.values.size() != 1 || e.is_int.size() != 1 || !e.is_int[0]) {
+                error = "invalid CFF Subrs operand";
+                return false;
+            }
+            if (e.values[0] < 0) {
+                error = "invalid CFF Subrs offset";
+                return false;
+            }
+            if (e.values[0] == 0) continue;
+            const size_t subrs_rel = static_cast<size_t>(e.values[0]);
+            if (subrs_rel > cff.size() - block_start) {
+                error = "invalid CFF Subrs offset";
+                return false;
+            }
+            CffIndex subrs;
+            // Local Subrs INDEX 非法时拒绝子集化（保留整字体回退），不再静默忽略。
+            if (!cff_index_span(cff, block_start + subrs_rel, subrs, error)) return false;
+            if (subrs.end > block_end) block_end = subrs.end;
+            break;
+        }
+        if (block_end < block_start || block_end > cff.size()) {
+            error = "invalid CFF Private DICT range";
+            return false;
+        }
+        block.bytes.assign(cff.begin() + static_cast<ptrdiff_t>(block_start),
+                           cff.begin() + static_cast<ptrdiff_t>(block_end));
     }
 
     // 先以占位偏移编码 Top DICT / FDArray 以得到固定长度（偏移字段固定 5 字节）。
@@ -1186,40 +1596,74 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
         const size_t off_size = total <= 0xFF ? 1 : (total <= 0xFFFF ? 2 : 4);
         return static_cast<size_t>(2 + 1 + (count + 1) * off_size) + dict_len;
     };
-    size_t pos = header_bytes.size() + name_bytes.size() + index_size(top_dict_len, 1) +
-                 string_bytes.size() + global_bytes.size();
+    size_t pos = header_bytes.size() + name_bytes.size() + index_size(top_dict_len, 1) + string_bytes.size() +
+                 global_bytes.size();
     int new_encoding_off = encoding_off;
     if (encoding_off > 2) {
+        if (pos > 0x7FFFFFFFu) {
+            error = "CFF output too large";
+            return false;
+        }
         new_encoding_off = static_cast<int>(pos);
         pos += encoding_bytes.size();
     }
     int new_charset_off = charset_off;
     if (charset_off > 2) {
+        if (pos > 0x7FFFFFFFu) {
+            error = "CFF output too large";
+            return false;
+        }
         new_charset_off = static_cast<int>(pos);
         pos += charset_bytes.size();
     }
     int new_fdselect_off = fdselect_off;
     if (fdselect_off > 0) {
+        if (pos > 0x7FFFFFFFu) {
+            error = "CFF output too large";
+            return false;
+        }
         new_fdselect_off = static_cast<int>(pos);
         pos += fdselect_bytes.size();
+    }
+    if (pos > 0x7FFFFFFFu) {
+        error = "CFF output too large";
+        return false;
     }
     const int new_charstrings_off = static_cast<int>(pos);
     pos += charstrings_bytes.size();
     int new_fdarray_off = 0;
     size_t fdarray_len = 0;
     if (is_cid) {
+        if (pos > 0x7FFFFFFFu) {
+            error = "CFF output too large";
+            return false;
+        }
         new_fdarray_off = static_cast<int>(pos);
         size_t sum = 0;
-        for (const auto& d : fd_dummy) sum += d.size();
+        for (const auto& d : fd_dummy) {
+            if (d.size() > std::numeric_limits<size_t>::max() - sum) {
+                error = "CFF output too large";
+                return false;
+            }
+            sum += d.size();
+        }
         fdarray_len = index_size(sum, fd_dummy.size());
         pos += fdarray_len;
     }
     std::vector<size_t> private_new_offsets(private_blocks.size(), 0);
     for (size_t i = 0; i < private_blocks.size(); ++i) {
         if (private_blocks[i].size > 0 || !private_blocks[i].bytes.empty()) {
+            if (pos > 0x7FFFFFFFu) {
+                error = "CFF output too large";
+                return false;
+            }
             private_new_offsets[i] = pos;
             pos += private_blocks[i].bytes.size();
         }
+    }
+    if (pos > 0x7FFFFFFFu) {
+        error = "CFF output too large";
+        return false;
     }
 
     // 回填 Top DICT 真实偏移（编码长度与占位版本一致，因为偏移均为固定 5 字节）。
@@ -1231,14 +1675,16 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
     }
     if (charset_off > 2) top_final[15] = new_charset_off;
     if (encoding_off > 2) top_final[16] = new_encoding_off;
-    const int private_off_for_top = (!is_cid && has_private_block) ? static_cast<int>(private_new_offsets[0]) : 0;
+    const int private_off_for_top =
+        (!is_cid && has_private_block) ? static_cast<int>(private_new_offsets[0]) : 0;
     std::vector<uint8_t> top_dict = encode_cff_dict(top_entries, top_final, !is_cid && has_private_block,
                                                     private_off_for_top);
     if (top_dict.size() != top_dict_len) {
         error = "internal CFF top dict length mismatch";
         return false;
     }
-    std::vector<uint8_t> top_index_bytes = build_cff_index({top_dict});
+    std::vector<uint8_t> top_index_bytes;
+    if (!build_cff_index({top_dict}, top_index_bytes, error)) return false;
 
     std::vector<uint8_t> fdarray_index_bytes;
     if (is_cid) {
@@ -1249,7 +1695,7 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
             fd_items.push_back(encode_cff_dict(font_dicts[i], none, true,
                                                static_cast<int>(private_new_offsets[i])));
         }
-        fdarray_index_bytes = build_cff_index(fd_items);
+        if (!build_cff_index(fd_items, fdarray_index_bytes, error)) return false;
         if (fdarray_index_bytes.size() != fdarray_len) {
             error = "internal CFF FDArray length mismatch";
             return false;
@@ -1270,6 +1716,10 @@ bool subset_cff_table(const std::vector<uint8_t>& cff, const std::vector<int>& g
     append(charstrings_bytes);
     append(fdarray_index_bytes);
     for (const PrivateBlock& block : private_blocks) append(block.bytes);
+    if (out.size() != pos) {
+        error = "internal CFF layout mismatch";
+        return false;
+    }
     out_cff = std::move(out);
     return true;
 }

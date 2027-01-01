@@ -40,16 +40,15 @@ namespace ofdium {
 
 namespace {
 
-void set_error(char* error_message, size_t error_message_size, const std::string& message)
+// S08：C ABI 最终错误写入必须全程不分配、不抛，且 UTF-8 安全截断（不拆码点，保证 NUL 结尾）。
+void set_error(char* error_message, size_t error_message_size, const char* message) noexcept
 {
-    if (error_message == nullptr || error_message_size == 0) {
-        return;
-    }
-    const size_t copy_len = message.size() < error_message_size - 1 ? message.size() : error_message_size - 1;
-    if (copy_len > 0) {
-        std::memcpy(error_message, message.data(), copy_len);
-    }
-    error_message[copy_len] = '\0';
+    platform::copy_utf8_truncated(error_message, error_message_size, message);
+}
+
+void set_error_parts(char* error_message, size_t error_message_size, const char* prefix, const char* message) noexcept
+{
+    platform::copy_utf8_truncated(error_message, error_message_size, prefix, message);
 }
 
 const char* error_string_value(ofdium_error_code code)
@@ -120,7 +119,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(const char* pdf_pat
         if (error_message != nullptr && error_message_size > 0) {
             error_message[0] = '\0';
         }
-        const auto fail = [&](ofdium_error_code code, const std::string& msg) -> ofdium_error_code {
+        const auto fail = [&](ofdium_error_code code, const char* msg) -> ofdium_error_code {
             set_error(error_message, error_message_size, msg);
             return code;
         };
@@ -210,12 +209,21 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(const char* pdf_pat
         if (!platform::acp_to_wide(ofd_path, opts.ofd_path)) {
             return fail(OFDIUM_ERR_INVALID_ARGUMENT, "ofd_path is invalid in the system ANSI code page");
         }
-        if (platform::same_lexical_path(opts.pdf_path, opts.ofd_path)) {
-            return fail(OFDIUM_ERR_INVALID_ARGUMENT, "pdf_path and ofd_path must refer to different files");
-        }
         // 报告固定写到输出 OFD 同目录（<ofd_path>.report.json）；调用方无需也不能指定路径。
         opts.report_path = opts.ofd_path + L".report.json";
         opts.has_report_path = true;
+        // S01：输入、输出与报告路径两两不得指向同一文件。除词法规范化外识别 Windows
+        // 别名（大小写、相对/绝对、正反斜杠、尾部点/空格、8.3 短名、符号链接/联接、硬链接）。
+        // 必须在进入 pipeline（OPENING 回调/写报告）之前拒绝，保证取消也不会覆盖输入。
+        if (platform::paths_refer_to_same_file(opts.pdf_path, opts.ofd_path)) {
+            return fail(OFDIUM_ERR_INVALID_ARGUMENT, "pdf_path and ofd_path must refer to different files");
+        }
+        if (platform::paths_refer_to_same_file(opts.pdf_path, opts.report_path)) {
+            return fail(OFDIUM_ERR_INVALID_ARGUMENT, "report path must not refer to pdf_path");
+        }
+        if (platform::paths_refer_to_same_file(opts.ofd_path, opts.report_path)) {
+            return fail(OFDIUM_ERR_INVALID_ARGUMENT, "report path must not refer to ofd_path");
+        }
 
         std::string message;
         const ofdium_error_code rc = pipeline::convert_file(opts, sink, message);
@@ -225,16 +233,24 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(const char* pdf_pat
             }
         }
         else {
-            set_error(error_message, error_message_size, message.empty() ? "conversion failed" : message);
+            set_error(error_message, error_message_size, message.empty() ? "conversion failed" : message.c_str());
         }
         return rc;
     }
     catch (const std::bad_alloc&) {
+        // 兜底路径不得再构造 std::string（否则再次抛 bad_alloc 穿越 C ABI）。
         set_error(error_message, error_message_size, "out of memory");
         return OFDIUM_ERR_OUT_OF_MEMORY;
     }
     catch (const std::exception& e) {
-        set_error(error_message, error_message_size, std::string("internal error: ") + e.what());
+        const char* what = "internal error";
+        try {
+            what = e.what();
+        }
+        catch (...) {
+            what = "internal error";
+        }
+        set_error_parts(error_message, error_message_size, "internal error: ", what);
         return OFDIUM_ERR_INTERNAL;
     }
     catch (...) {

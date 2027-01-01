@@ -1,6 +1,7 @@
 #include "ofd_writer.h"
 
 #include "model.h"
+#include "p0_fault.h"
 #include "platform.h"
 
 #include <zlib.h>
@@ -382,6 +383,13 @@ std::vector<uint8_t> raw_deflate(const uint8_t* data, size_t size)
     if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
         throw std::runtime_error("zlib deflateInit2 failed");
     }
+    // M06：初始化成功后立即由 RAII 守卫接管 z_stream。后续输出缓冲分配、
+    // 压缩失败或注入的 bad_alloc 都会调用 deflateEnd，避免 zlib 内部状态泄漏。
+    struct DeflateGuard {
+        z_stream* stream;
+        ~DeflateGuard() { deflateEnd(stream); }
+    } guard{&zs};
+    ::ofdium::testing::fault_point("writer.deflate");
     std::vector<uint8_t> out;
     out.resize(deflateBound(&zs, static_cast<uLong>(size)) + 16);
     zs.next_in = const_cast<Bytef*>(data);
@@ -390,11 +398,9 @@ std::vector<uint8_t> raw_deflate(const uint8_t* data, size_t size)
     zs.avail_out = static_cast<uInt>(out.size());
     const int rc = deflate(&zs, Z_FINISH);
     if (rc != Z_STREAM_END) {
-        deflateEnd(&zs);
         throw std::runtime_error("zlib deflate failed");
     }
     out.resize(zs.total_out);
-    deflateEnd(&zs);
     return out;
 }
 
@@ -1135,12 +1141,29 @@ public:
     {
         writer_ = writer;
         close_spool();
+        FILE* spool = nullptr;
 #ifdef _MSC_VER
-        if (tmpfile_s(&spool_) != 0) spool_ = nullptr;
+        if (tmpfile_s(&spool) != 0) spool = nullptr;
 #else
-        spool_ = std::tmpfile();
+        spool = std::tmpfile();
 #endif
-        if (spool_ == nullptr) throw std::runtime_error("cannot create temporary spool file");
+        if (spool == nullptr) throw std::runtime_error("cannot create temporary spool file");
+        // M07：spool 一取得就由局部守卫持有；注入点抛 bad_alloc 时关闭 spool 而不泄漏 FILE*。
+        struct SpoolGuard {
+            FILE* file;
+            ~SpoolGuard()
+            {
+                if (file != nullptr) std::fclose(file);
+            }
+            FILE* release()
+            {
+                FILE* f = file;
+                file = nullptr;
+                return f;
+            }
+        } guard{spool};
+        ::ofdium::testing::fault_point("writer.spool");
+        spool_ = guard.release();
         spool_pos_ = 0;
     }
 
@@ -1169,6 +1192,8 @@ public:
         meta.csize = static_cast<uint32_t>(meta.payload_size);
         meta.spool_offset = spool_pos_;
         if (meta.payload_size > 0) {
+            // spool 实际写入前注入点：异常由 StreamWriter::add_page/finish 清理 spool 与输出临时文件。
+            ::ofdium::testing::fault_point("writer.write");
             if (std::fwrite(meta.payload, 1, meta.payload_size, spool_) != meta.payload_size) {
                 throw std::runtime_error("write temporary spool file failed");
             }
@@ -1383,17 +1408,30 @@ bool StreamWriter::begin(const std::wstring& output_path, const std::string& doc
         impl_->sink.attach(&impl_->file);
         impl_->owned_builder = std::make_unique<Builder>(&impl_->sink, std::move(subset_fn), &impl_->subset_names);
         impl_->builder = impl_->owned_builder.get();
+        impl_->doc_id = doc_id_hex;
+        impl_->extras = extras;
+        impl_->active = true;
+        return true;
     }
-    catch (const std::exception& e) {
-        error = e.what();
+    catch (const std::bad_alloc&) {
+        // 清理 spool 与输出临时文件后向上传播，由 ABI 映射为 OUT_OF_MEMORY。
         impl_->sink.close_spool();
         impl_->file.abort();
+        impl_->builder = nullptr;
+        impl_->owned_builder.reset();
+        impl_->active = false;
+        throw;
+    }
+    catch (const std::exception& e) {
+        const char* what = e.what();
+        impl_->sink.close_spool();
+        impl_->file.abort();
+        impl_->builder = nullptr;
+        impl_->owned_builder.reset();
+        impl_->active = false;
+        error = what;
         return false;
     }
-    impl_->doc_id = doc_id_hex;
-    impl_->extras = extras;
-    impl_->active = true;
-    return true;
 }
 
 bool StreamWriter::add_page(const model::PageIR& page, std::string& error)
@@ -1406,9 +1444,14 @@ bool StreamWriter::add_page(const model::PageIR& page, std::string& error)
         impl_->builder->add_page(page);
         return true;
     }
-    catch (const std::exception& e) {
-        error = e.what();
+    catch (const std::bad_alloc&) {
         abort();
+        throw;
+    }
+    catch (const std::exception& e) {
+        const char* what = e.what();
+        abort();
+        error = what;
         return false;
     }
 }
@@ -1426,17 +1469,29 @@ bool StreamWriter::finish(std::vector<std::string>& subset_font_names, uint64_t&
             return false;
         }
     }
-    catch (const std::exception& e) {
-        error = e.what();
+    catch (const std::bad_alloc&) {
         abort();
+        throw;
+    }
+    catch (const std::exception& e) {
+        const char* what = e.what();
+        abort();
+        error = what;
         return false;
     }
-    if (!impl_->file.commit(error)) {
+    try {
+        if (!impl_->file.commit(error)) {
+            abort();
+            return false;
+        }
+    }
+    catch (...) {
         abort();
-        return false;
+        throw;
     }
     impl_->active = false;
-    subset_font_names = impl_->subset_names;
+    // swap 不分配、不抛：避免提交成功后因复制字体名列表 OOM 而误报失败。
+    subset_font_names.swap(impl_->subset_names);
     impl_->sink.close_spool();
     return true;
 }

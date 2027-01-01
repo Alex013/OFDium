@@ -135,6 +135,26 @@ int null_progress_cb(const ofdium_progress* p, void*)
 
 void null_log_cb(ofdium_log_level, const char*, void*) {}
 
+bool is_valid_utf8(const std::string& s)
+{
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char b = static_cast<unsigned char>(s[i]);
+        size_t len = 0;
+        if (b < 0x80) len = 1;
+        else if ((b & 0xE0) == 0xC0) len = 2;
+        else if ((b & 0xF0) == 0xE0) len = 3;
+        else if ((b & 0xF8) == 0xF0) len = 4;
+        else return false;
+        if (i + len > s.size()) return false;
+        for (size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+        }
+        i += len;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main()
@@ -735,6 +755,143 @@ int main()
         const std::filesystem::path pattern = data_dir() / "pattern_fill.pdf";
         CHECK(convert(pattern, existing, &vopt, nullptr, err, sizeof(err)) == OFDIUM_ERR_UNSUPPORTED_FEATURE);
         CHECK(read_text(existing) == "KEEP-ME");
+    }
+
+    // 11) S01：输入/输出/报告路径冲突（Windows 规范化与文件别名），OPENING 取消不得覆盖输入。
+    {
+        const std::filesystem::path dir = work / "s01_alias";
+        std::filesystem::create_directories(dir, ec);
+        ofdium_options opt;
+        ofdium_options_init(&opt);
+        char err[512] = {0};
+        auto expect_conflict = [&](const std::string& in_s, const std::string& out_s, const char* what) -> bool {
+            err[0] = '\0';
+            const ofdium_error_code rc = ofdium_convert_file(in_s.c_str(), out_s.c_str(), &opt, nullptr, err,
+                                                             sizeof(err));
+            if (rc != OFDIUM_ERR_INVALID_ARGUMENT) {
+                std::fprintf(stderr, "S01 conflict case '%s' rc=%d\n", what, static_cast<int>(rc));
+                return false;
+            }
+            return true;
+        };
+
+        const std::filesystem::path alias_in = dir / "alias_in.pdf";
+        std::filesystem::copy_file(simple, alias_in, std::filesystem::copy_options::overwrite_existing);
+        const std::string alias_in_acp = acp(alias_in);
+
+        // 大小写、尾部空格/点、正反斜杠、含 .. 的相对写法都指向同一输入文件。
+        CHECK(expect_conflict(alias_in_acp, acp(dir / "ALIAS_IN.PDF"), "case"));
+        CHECK(expect_conflict(alias_in_acp, alias_in_acp + " ", "trailing-space"));
+        CHECK(expect_conflict(alias_in_acp, alias_in_acp + ".", "trailing-dot"));
+        std::string fwd = alias_in_acp;
+        for (char& ch : fwd) {
+            if (ch == '\\') ch = '/';
+        }
+        CHECK(expect_conflict(alias_in_acp, fwd, "forward-slash"));
+        CHECK(expect_conflict(alias_in_acp, acp(dir) + "\\..\\s01_alias\\alias_in.pdf", "dotdot"));
+
+        // 报告路径（<ofd_path>.report.json）与输入同一路径：参数期即拒绝，输入内容不被报告覆盖。
+        const std::filesystem::path report_in = dir / "report_clash.ofd.report.json";
+        const std::filesystem::path report_out = dir / "report_clash.ofd";
+        std::filesystem::copy_file(simple, report_in, std::filesystem::copy_options::overwrite_existing);
+        const std::vector<uint8_t> report_in_before = read_bytes(report_in);
+        CHECK(expect_conflict(acp(report_in), acp(report_out), "report==input"));
+        CHECK(read_bytes(report_in) == report_in_before);
+        CHECK(!std::filesystem::exists(report_out));
+
+        // OPENING 取消也必须先被冲突检查拒绝：不得回调 progress、不得写报告覆盖输入。
+        CancelState opening_state;
+        opening_state.cancel_stage = static_cast<int>(OFDIUM_STAGE_OPENING);
+        ofdium_callbacks opening_cb;
+        ofdium_callbacks_init(&opening_cb);
+        opening_cb.on_progress = progress_cb;
+        opening_cb.user_data = &opening_state;
+        err[0] = '\0';
+        CHECK(ofdium_convert_file(acp(report_in).c_str(), acp(report_out).c_str(), &opt, &opening_cb, err,
+                                  sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
+        CHECK(opening_state.progress_calls == 0);
+        CHECK(!opening_state.cancelled);
+        CHECK(read_bytes(report_in) == report_in_before);
+
+        // NTFS 硬链接：输出是输入的另一个名字；OPENING 取消路径也不得覆盖输入。
+        const std::filesystem::path hl_in = dir / "hl_in.pdf";
+        const std::filesystem::path hl_out = dir / "hl_out.ofd";
+        std::filesystem::copy_file(simple, hl_in, std::filesystem::copy_options::overwrite_existing);
+        if (CreateHardLinkW(hl_out.c_str(), hl_in.c_str(), nullptr)) {
+            const std::vector<uint8_t> hl_before = read_bytes(hl_in);
+            CHECK(expect_conflict(acp(hl_in), acp(hl_out), "hardlink-io"));
+            CHECK(read_bytes(hl_in) == hl_before);
+            CHECK(!std::filesystem::exists(report_for(hl_out)));
+
+            // 报告路径硬链接到输入：同样拒绝，且不写报告。
+            const std::filesystem::path hr_in = dir / "hr_in.pdf";
+            const std::filesystem::path hr_out = dir / "hr_out.ofd";
+            std::filesystem::copy_file(simple, hr_in, std::filesystem::copy_options::overwrite_existing);
+            if (CreateHardLinkW(report_for(hr_out).c_str(), hr_in.c_str(), nullptr)) {
+                const std::vector<uint8_t> hr_before = read_bytes(hr_in);
+                err[0] = '\0';
+                CHECK(ofdium_convert_file(acp(hr_in).c_str(), acp(hr_out).c_str(), &opt, &opening_cb, err,
+                                          sizeof(err)) == OFDIUM_ERR_INVALID_ARGUMENT);
+                CHECK(opening_state.progress_calls == 0);
+                CHECK(read_bytes(hr_in) == hr_before);
+            }
+        }
+
+        // 报告路径硬链接到输出：拒绝且输出目标保持原内容。
+        const std::filesystem::path out2 = dir / "out_report_link.ofd";
+        write_text(out2, "OUT-KEEP");
+        const std::filesystem::path out2_report = report_for(out2);
+        if (CreateHardLinkW(out2_report.c_str(), out2.c_str(), nullptr)) {
+            CHECK(ofdium_convert_file(acp(simple).c_str(), acp(out2).c_str(), &opt, nullptr, err, sizeof(err)) ==
+                  OFDIUM_ERR_INVALID_ARGUMENT);
+            CHECK(read_text(out2) == "OUT-KEEP");
+            CHECK(read_text(out2_report) == "OUT-KEEP");
+        }
+
+        // 8.3 短名别名（卷启用短名生成时）。
+        const std::filesystem::path long_in = dir / "long_input_file_name_alias_check.pdf";
+        std::filesystem::copy_file(simple, long_in, std::filesystem::copy_options::overwrite_existing);
+        wchar_t short_buf[MAX_PATH] = {};
+        const DWORD short_len = GetShortPathNameW(long_in.c_str(), short_buf, MAX_PATH);
+        if (short_len > 0 && short_len < MAX_PATH && std::wstring(short_buf) != long_in.wstring()) {
+            CHECK(expect_conflict(acp(long_in), acp(std::filesystem::path(short_buf)), "short-name"));
+        }
+
+        // 真正不同的输出路径仍可正常转换（确保冲突检查未误报）。
+        CHECK(convert(alias_in, dir / "ok_out.ofd", &opt, nullptr, err, sizeof(err)) == OFDIUM_OK);
+        CHECK(starts_with_pk(dir / "ok_out.ofd"));
+        CHECK(std::filesystem::exists(report_for(dir / "ok_out.ofd")));
+    }
+
+    // 12) S08：ABI 错误信息写入 NUL 结尾、按缓冲大小截断且保持合法 UTF-8。
+    {
+        ofdium_options bad;
+        ofdium_options_init(&bad);
+        bad.mode = static_cast<ofdium_mode>(99);
+        const std::string in_s = acp(simple);
+        const std::string out_s = acp(work / "s08_truncate.ofd");
+        const std::string full = "options.mode is invalid";
+        char buf[64];
+        for (size_t cap = 1; cap <= 32; ++cap) {
+            std::memset(buf, 'X', sizeof(buf));
+            buf[cap] = 'Y';  // 哨兵：不得越界写
+            CHECK(ofdium_convert_file(in_s.c_str(), out_s.c_str(), &bad, nullptr, buf, cap) ==
+                  OFDIUM_ERR_INVALID_ARGUMENT);
+            CHECK(buf[cap] == 'Y');
+            CHECK(std::memchr(buf, '\0', cap) != nullptr);  // 保证在缓冲范围内 NUL 结尾
+            const std::string text(buf);
+            CHECK(text.size() <= cap - 1);
+            CHECK(is_valid_utf8(text));
+            if (cap - 1 >= full.size()) CHECK(text == full);
+            else CHECK(text.size() <= cap - 1);
+        }
+        // 成功时清空调用方缓冲。
+        ofdium_options good;
+        ofdium_options_init(&good);
+        char ok_buf[16];
+        std::memset(ok_buf, 'Z', sizeof(ok_buf));
+        CHECK(convert(simple, work / "s08_ok.ofd", &good, nullptr, ok_buf, sizeof(ok_buf)) == OFDIUM_OK);
+        CHECK(ok_buf[0] == '\0');
     }
 
     std::filesystem::remove_all(work, ec);

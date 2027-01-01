@@ -4,11 +4,34 @@
 
 #include "model.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace ofdium::engine {
+
+namespace detail {
+
+// P0：MuPDF 警告/错误日志收集器（不含 MuPDF 类型，测试可直接验证回调与截断诊断）。
+// 容量与单条长度均有限制；发生丢弃/截断时 drain 会追加一条可诊断说明。
+struct MupdfMessageLog {
+    static constexpr size_t kMaxMessages = 64;
+    static constexpr size_t kMaxMessageChars = 2048;
+    bool collect = true;
+    bool truncated = false;
+    size_t dropped = 0;
+    size_t clipped = 0;
+    std::vector<std::string> messages;
+};
+
+// 注册到 fz_set_warning_callback / fz_set_error_callback；noexcept，绝不向 MuPDF C 栈抛异常。
+void mupdf_message_cb(void* user, const char* message) noexcept;
+
+// 取出已收集的消息并重置截断计数；若发生容量/长度截断，末尾追加一条诊断字符串。
+std::vector<std::string> drain_mupdf_messages(MupdfMessageLog& log);
+
+}  // namespace detail
 
 struct EngineError {
     ofdium::ofdium_error_code code = OFDIUM_ERR_INTERNAL;

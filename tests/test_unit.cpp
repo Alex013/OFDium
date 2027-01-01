@@ -1,11 +1,23 @@
 #include "model.h"
 #include "ofd_writer.h"
+#include "platform.h"
 
 #include <zlib.h>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <vector>
@@ -71,6 +83,48 @@ bool zip_entry(const std::vector<uint8_t>& zip, const std::string& want, std::st
         pos = data + csize;
     }
     return false;
+}
+
+bool valid_utf8(const std::string& s)
+{
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char b = static_cast<unsigned char>(s[i]);
+        size_t len = 0;
+        if (b < 0x80) len = 1;
+        else if ((b & 0xE0) == 0xC0) len = 2;
+        else if ((b & 0xF0) == 0xE0) len = 3;
+        else if ((b & 0xF8) == 0xF0) len = 4;
+        else return false;
+        if (i + len > s.size()) return false;
+        for (size_t k = 1; k < len; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+        }
+        i += len;
+    }
+    return true;
+}
+
+std::string read_file_text(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void write_file_text(const std::filesystem::path& path, const std::string& text)
+{
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+int count_ofdium_temps(const std::filesystem::path& dir)
+{
+    int count = 0;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().string().find(".ofdium.") != std::string::npos) ++count;
+    }
+    return count;
 }
 
 }  // namespace
@@ -450,6 +504,179 @@ int main()
         std::string annot1;
         CHECK(zip_entry(r.bytes, "Doc_0/Annotations/Page_1.xml", annot1));
         CHECK(annot1.find("<ofd:Goto><ofd:Dest Type=\"Fit\" PageID=") != std::string::npos);
+    }
+
+    // S08：UTF-8 安全截断（不分配、不抛、不拆码点、非法字节替换、NUL 结尾）。
+    {
+        char buf[16];
+        platform::copy_utf8_truncated(nullptr, sizeof(buf), "x");
+        platform::copy_utf8_truncated(buf, 0, "x");
+        platform::copy_utf8_truncated(buf, sizeof(buf), nullptr);
+        CHECK(buf[0] == '\0');
+        platform::copy_utf8_truncated(buf, sizeof(buf), "abcdef");
+        CHECK(std::strcmp(buf, "abcdef") == 0);
+        char one[1] = {'X'};
+        platform::copy_utf8_truncated(one, 1, "abcdef");
+        CHECK(one[0] == '\0');
+
+        // "错误" 每个汉字 3 字节：cap=5 可用 4 字节，只能放下一个完整汉字，不能拆第二个码点。
+        char tiny[5];
+        platform::copy_utf8_truncated(tiny, sizeof(tiny), "错误信息");
+        CHECK(std::string(tiny) == "错");
+        CHECK(valid_utf8(tiny));
+        // cap=2 可用 1 字节，放不下任何汉字 → 空串。
+        char tiny2[2] = {'X', 'Y'};
+        platform::copy_utf8_truncated(tiny2, sizeof(tiny2), "错误");
+        CHECK(tiny2[0] == '\0');
+        // 2 字节 UTF-8（é = C3 A9）：cap=3 可用 2 字节恰好放下一个。
+        char latin[3];
+        platform::copy_utf8_truncated(latin, sizeof(latin), "\xC3\xA9\xC3\xA9");
+        CHECK(std::string(latin) == "\xC3\xA9");
+        CHECK(valid_utf8(latin));
+
+        char prefixed[10];
+        platform::copy_utf8_truncated(prefixed, sizeof(prefixed), "err: ", "错误");
+        CHECK(std::string(prefixed) == "err: 错");
+        char prefixed_full[12];
+        platform::copy_utf8_truncated(prefixed_full, sizeof(prefixed_full), "err: ", "错误");
+        CHECK(std::string(prefixed_full) == "err: 错误");
+        CHECK(valid_utf8(prefixed));
+        // 非法字节逐个替换为 '?'，结果仍是合法 UTF-8。
+        char invalid[8];
+        platform::copy_utf8_truncated(invalid, sizeof(invalid), "\xFF\xFE" "ok");
+        CHECK(std::string(invalid) == "??ok");
+    }
+
+    // S01/M07：Windows 路径规范化、可识别文件别名，以及 hash/临时文件所有权。
+    {
+        namespace fs = std::filesystem;
+        const fs::path work = fs::current_path() / (L"ofdium_unit_paths_" + std::to_wstring(GetCurrentProcessId()));
+        std::error_code ec;
+        fs::remove_all(work, ec);
+        fs::create_directories(work, ec);
+        CHECK(!ec);
+
+        const fs::path original = work / L"CaseFile.TXT";
+        write_file_text(original, "path-alias");
+
+        // 大小写、正反斜杠、相对路径、尾部空格/点。
+        CHECK(platform::paths_refer_to_same_file(original.wstring(), (work / L"casefile.txt").wstring()));
+        std::wstring slash = original.wstring();
+        for (wchar_t& ch : slash) {
+            if (ch == L'\\') ch = L'/';
+        }
+        CHECK(platform::paths_refer_to_same_file(original.wstring(), slash));
+        CHECK(platform::paths_refer_to_same_file(original.wstring(), original.wstring() + L" "));
+        CHECK(platform::paths_refer_to_same_file(original.wstring(), original.wstring() + L"."));
+        CHECK(platform::paths_refer_to_same_file(original.wstring(), original.wstring() + L" . "));
+        const fs::path other = work / L"Other.TXT";
+        write_file_text(other, "other");
+        CHECK(!platform::paths_refer_to_same_file(original.wstring(), other.wstring()));
+        CHECK(!platform::paths_refer_to_same_file(original.wstring(), (work / L"missing.ofd").wstring()));
+        // 不存在的路径：相对/绝对与尾部空格视为相同，便于在写盘前拒绝冲突。
+        CHECK(platform::paths_refer_to_same_file((work / L"nofile.ofd").wstring(),
+                                                 (work / L"nofile.ofd").wstring() + L" "));
+        const fs::path rel_work = fs::relative(work, fs::current_path(), ec);
+        if (!ec && !rel_work.empty()) {
+            CHECK(platform::paths_refer_to_same_file(original.wstring(), (rel_work / L"CaseFile.TXT").wstring()));
+        }
+
+        // 8.3 短名别名（卷启用短名生成时）。
+        const fs::path long_name = work / L"long_alias_file_name_for_short_path_test.pdf";
+        write_file_text(long_name, "short-alias");
+        wchar_t short_buf[MAX_PATH] = {};
+        const DWORD short_len = GetShortPathNameW(long_name.c_str(), short_buf, MAX_PATH);
+        if (short_len > 0 && short_len < MAX_PATH && std::wstring(short_buf) != long_name.wstring()) {
+            CHECK(platform::paths_refer_to_same_file(long_name.wstring(), short_buf));
+        }
+
+        // NTFS 硬链接别名（同一卷+文件索引）。
+        const fs::path hardlink = work / L"hardlink_alias.txt";
+        if (CreateHardLinkW(hardlink.c_str(), original.c_str(), nullptr)) {
+            CHECK(platform::paths_refer_to_same_file(original.wstring(), hardlink.wstring()));
+        }
+
+        // 符号链接别名（无权限/开发者模式关闭时跳过）。
+        const fs::path symlink = work / L"symlink_alias.txt";
+        if (CreateSymbolicLinkW(symlink.c_str(), original.c_str(), 2) != 0) {
+            CHECK(platform::paths_refer_to_same_file(original.wstring(), symlink.wstring()));
+        }
+
+        // M07：hash_file 正常返回、错误路径返回 false；句柄在返回前关闭（可立即删除）。
+        uint64_t h1 = 0;
+        uint64_t h2 = 0;
+        std::string hash_error;
+        CHECK(platform::hash_file(original.wstring(), h1, h2, hash_error));
+        uint64_t h1b = 0;
+        uint64_t h2b = 0;
+        CHECK(platform::hash_file(original.wstring(), h1b, h2b, hash_error));
+        CHECK(h1 == h1b && h2 == h2b && h1 != 0);
+        CHECK(!platform::hash_file((work / L"missing.pdf").wstring(), h1, h2, hash_error));
+        CHECK(!hash_error.empty());
+
+        // M07：write_file_atomic 只跳过已存在的他人临时文件，绝不删除它。
+        const fs::path target = work / L"atomic.ofd";
+        const fs::path foreign = work / (L"atomic.ofd.ofdium." + std::to_wstring(GetCurrentProcessId()) + L".1.tmp");
+        write_file_text(foreign, "FOREIGN-TEMP");
+        std::string write_error;
+        CHECK(platform::write_file_atomic(target.wstring(), "hello", 5, write_error));
+        CHECK(read_file_text(target) == "hello");
+        CHECK(read_file_text(foreign) == "FOREIGN-TEMP");
+        CHECK(count_ofdium_temps(work) == 1);  // 仅剩我们预置的他人临时文件
+        fs::remove(foreign, ec);
+        CHECK(!ec);
+
+        // M07：AtomicFileWriter 同样不得删除他人临时文件；commit 原子替换并清理自身临时文件。
+        const fs::path target2 = work / L"stream.ofd";
+        const fs::path foreign2 = work / (L"stream.ofd.ofdium." + std::to_wstring(GetCurrentProcessId()) + L".1.tmp");
+        write_file_text(foreign2, "FOREIGN-STREAM-TEMP");
+        {
+            platform::AtomicFileWriter writer;
+            CHECK(writer.open(target2.wstring(), write_error));
+            CHECK(writer.write("abc", 3, write_error));
+            CHECK(writer.write("def", 3, write_error));
+            CHECK(writer.bytes_written() == 6);
+            CHECK(writer.commit(write_error));
+        }
+        CHECK(read_file_text(target2) == "abcdef");
+        CHECK(read_file_text(foreign2) == "FOREIGN-STREAM-TEMP");
+        CHECK(count_ofdium_temps(work) == 1);
+        fs::remove(foreign2, ec);
+        CHECK(!ec);
+
+        // abort 保留已有目标文件，且不留下自身临时文件。
+        const fs::path target3 = work / L"keep.ofd";
+        write_file_text(target3, "OLD");
+        {
+            platform::AtomicFileWriter writer;
+            CHECK(writer.open(target3.wstring(), write_error));
+            CHECK(writer.write("NEW", 3, write_error));
+            writer.abort();
+        }
+        CHECK(read_file_text(target3) == "OLD");
+        CHECK(count_ofdium_temps(work) == 0);
+
+        // 目标为目录时原子替换失败：返回 false，目标目录保持，临时文件被清理。
+        const fs::path dir_target = work / L"dir_target.ofd";
+        fs::create_directories(dir_target, ec);
+        CHECK(!ec);
+        write_error.clear();
+        CHECK(!platform::write_file_atomic(dir_target.wstring(), "x", 1, write_error));
+        CHECK(!write_error.empty());
+        CHECK(fs::is_directory(dir_target));
+        CHECK(count_ofdium_temps(work) == 0);
+
+        // 已打开后重复 open 必须失败且不破坏状态。
+        {
+            platform::AtomicFileWriter writer;
+            CHECK(writer.open((work / L"dup.ofd").wstring(), write_error));
+            CHECK(!writer.open((work / L"dup2.ofd").wstring(), write_error));
+            writer.abort();
+        }
+        CHECK(count_ofdium_temps(work) == 0);
+
+        fs::remove_all(work, ec);
+        CHECK(!ec);
     }
 
     if (g_failures != 0) {

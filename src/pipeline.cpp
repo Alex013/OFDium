@@ -11,7 +11,6 @@
 #include <limits>
 #include <map>
 #include <new>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -59,7 +58,8 @@ public:
 
     void set_page_count(uint32_t count) { page_count_ = count; }
 
-    // 返回 false 表示调用方请求取消。
+    // 返回 false 表示调用方请求取消。进度回调异常不得穿越 ABI：
+    // 提交前阶段视为取消；提交后的 WRITING_REPORT 返回值被忽略，因此不会反转成功状态。
     bool call(ofdium_stage stage, uint32_t page_index) const
     {
         if (cb_.on_progress == nullptr) {
@@ -69,7 +69,12 @@ public:
         p.stage = stage;
         p.page_index = (stage == OFDIUM_STAGE_CONVERTING) ? page_index : UINT32_MAX;
         p.page_count = page_count_;
-        return cb_.on_progress(&p, cb_.user_data) == 0;
+        try {
+            return cb_.on_progress(&p, cb_.user_data) == 0;
+        }
+        catch (...) {
+            return false;
+        }
     }
 
     void log(ofdium_log_level level, const std::string& message) const
@@ -337,26 +342,52 @@ void fill_report_options(Report& report, const ConvertOptions& options)
     report.options.max_ops_per_page = options.max_ops_per_page;
 }
 
-void write_report_if_requested(const ConvertOptions& options, const CallbackSink& callbacks, const Report& report)
+// T04：告警兜底只用静态字面量，不分配、不抛（含回调自身抛异常的防御）。
+void log_report_literal(const CallbackSink& callbacks, const char* message) noexcept
+{
+    if (callbacks.on_log == nullptr) return;
+    try {
+        callbacks.on_log(OFDIUM_LOG_WARNING, message, callbacks.user_data);
+    }
+    catch (...) {
+    }
+}
+
+void log_report_warning(const CallbackSink& callbacks, const char* prefix, const char* detail) noexcept
+{
+    if (callbacks.on_log == nullptr) return;
+    try {
+        std::string msg = prefix;
+        if (detail != nullptr) msg += detail;
+        callbacks.on_log(OFDIUM_LOG_WARNING, msg.c_str(), callbacks.user_data);
+    }
+    catch (...) {
+        log_report_literal(callbacks, prefix);
+    }
+}
+
+// 报告写失败不影响转换结果：整个函数 noexcept，任何异常（含 platform.report 注入的
+// bad_alloc、JSON 序列化失败、错误文本分配失败）都只通过日志回调告警，最终兜底不再分配。
+void write_report_if_requested(const ConvertOptions& options, const CallbackSink& callbacks,
+                               const Report& report) noexcept
 {
     if (!options.has_report_path) return;
-    std::string json;
-    std::string err;
     try {
-        json = report::to_json(report);
-    }
-    catch (const std::exception& e) {
-        if (callbacks.on_log != nullptr) {
-            const std::string msg = std::string("failed to serialize report: ") + e.what();
-            callbacks.on_log(OFDIUM_LOG_WARNING, msg.c_str(), callbacks.user_data);
+        std::string json;
+        std::string err;
+        try {
+            json = report::to_json(report);
         }
-        return;
-    }
-    if (!platform::write_file_atomic(options.report_path, json.data(), json.size(), err)) {
-        if (callbacks.on_log != nullptr) {
-            const std::string msg = "failed to write report: " + err;
-            callbacks.on_log(OFDIUM_LOG_WARNING, msg.c_str(), callbacks.user_data);
+        catch (...) {
+            log_report_literal(callbacks, "failed to serialize report");
+            return;
         }
+        if (!platform::write_file_atomic(options.report_path, json.data(), json.size(), err)) {
+            log_report_warning(callbacks, "failed to write report", err.c_str());
+        }
+    }
+    catch (...) {
+        log_report_literal(callbacks, "failed to write report");
     }
 }
 
@@ -593,11 +624,12 @@ void run_conversion(const ConvertOptions& options, const CallbackSink& callbacks
         throw Fatal{OFDIUM_ERR_IO, "failed to build OFD: " + writer_err};
     }
     if (!subset_names.empty()) {
-        std::set<std::string> subset_set(subset_names.begin(), subset_names.end());
+        // writer.finish 已提交输出：此处起不得再有可抛出分配（原 std::set 构造在 OOM 时会把
+        // 已提交的成功反转为失败）。改用不分配的线性查找，字体数量很小，开销可忽略。
         for (ReportPage& rp : report.pages) {
             for (ReportFont& rf : rp.fonts) {
                 if ((rf.strategy == "embedded" || rf.strategy == "substituted") &&
-                    subset_set.count(rf.name) != 0) {
+                    std::find(subset_names.begin(), subset_names.end(), rf.name) != subset_names.end()) {
                     rf.subset = true;
                 }
             }

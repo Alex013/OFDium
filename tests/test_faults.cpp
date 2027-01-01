@@ -1,0 +1,614 @@
+// 故障注入与异常清理测试。
+// 本目标由 CMake 单独编译 src 源副本并定义 OFDIUM_ENABLE_FAULT_INJECTION；
+// 生产 ofdium_core / OFDium.dll 不编译启用分支。
+#include <ofdium/ofdium.h>
+
+#include "p0_fault.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#if defined(_DEBUG) && defined(_MSC_VER)
+#include <crtdbg.h>
+#endif
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <new>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+using namespace ofdium;
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+void check_impl(bool ok, const char* expr, const char* file, int line)
+{
+    ++g_checks;
+    if (!ok) {
+        ++g_failures;
+        std::fprintf(stderr, "[FAIL] %s:%d: %s\n", file, line, expr);
+    }
+}
+
+#define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
+
+const fs::path& data_dir()
+{
+    static const fs::path dir = fs::path(OFDIUM_TEST_DATA_DIR);
+    return dir;
+}
+
+// 把宽路径转换为 ABI 要求的普通窄字符（CP_ACP）；测试路径均为 ASCII。
+std::string to_acp(const fs::path& path)
+{
+    const std::wstring wide = path.wstring();
+    if (wide.empty()) return {};
+    const int wide_len = static_cast<int>(wide.size());
+    const int needed = WideCharToMultiByte(CP_ACP, 0, wide.c_str(), wide_len, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    const int written = WideCharToMultiByte(CP_ACP, 0, wide.c_str(), wide_len, out.data(), needed, nullptr, nullptr);
+    if (written != needed) return {};
+    return out;
+}
+
+bool read_bytes(const fs::path& path, std::vector<unsigned char>& out)
+{
+    out.clear();
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size < 0) return false;
+    in.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(size));
+    if (size > 0) {
+        in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
+        if (!in) return false;
+    }
+    return true;
+}
+
+bool write_text(const fs::path& path, const std::string& text)
+{
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(out);
+}
+
+uint16_t rd16(const unsigned char* p)
+{
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint32_t rd32_le(const unsigned char* p)
+{
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+// 最小 ZIP 结构校验：EOCD、中央目录、OFD.xml 条目存在。
+bool is_valid_ofd_zip(const fs::path& path)
+{
+    std::vector<unsigned char> b;
+    if (!read_bytes(path, b) || b.size() < 22) return false;
+    if (b[0] != 'P' || b[1] != 'K' || b[2] != 3 || b[3] != 4) return false;
+    const size_t no_pos = static_cast<size_t>(-1);
+    size_t eocd = no_pos;
+    const size_t scan_min = b.size() > 22 + 65535 ? b.size() - 22 - 65535 : 0;
+    for (size_t i = b.size() - 21; i-- > scan_min;) {
+        if (b[i] == 0x50 && b[i + 1] == 0x4b && b[i + 2] == 0x05 && b[i + 3] == 0x06) {
+            eocd = i;
+            break;
+        }
+    }
+    if (eocd == no_pos) return false;
+    const uint16_t count = rd16(&b[eocd + 10]);
+    const uint32_t cd_size = rd32_le(&b[eocd + 12]);
+    const uint32_t cd_offset = rd32_le(&b[eocd + 16]);
+    if (count == 0) return false;
+    if (static_cast<uint64_t>(cd_offset) + static_cast<uint64_t>(cd_size) > b.size()) return false;
+    size_t pos = cd_offset;
+    bool has_ofd_xml = false;
+    for (uint16_t i = 0; i < count; ++i) {
+        if (pos + 46 > b.size()) return false;
+        if (rd32_le(&b[pos]) != 0x02014b50u) return false;
+        const uint16_t name_len = rd16(&b[pos + 28]);
+        const uint16_t extra_len = rd16(&b[pos + 30]);
+        const uint16_t comment_len = rd16(&b[pos + 32]);
+        if (pos + 46 + name_len + extra_len + comment_len > b.size()) return false;
+        const char* name = reinterpret_cast<const char*>(&b[pos + 46]);
+        if (name_len == 7 && std::memcmp(name, "OFD.xml", 7) == 0) has_ofd_xml = true;
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    return has_ofd_xml;
+}
+
+bool report_exists_and_nonempty(const fs::path& ofd_path)
+{
+    fs::path report_path = ofd_path;
+    report_path += ".report.json";
+    std::vector<unsigned char> b;
+    return read_bytes(report_path, b) && b.size() > 2 && b.front() == '{';
+}
+
+// 统计输出目录中残留的原子写临时文件（命名规则由 platform.cpp join_temp_path 决定）。
+int count_temp_leftovers(const fs::path& dir)
+{
+    int count = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.find(".ofdium.") != std::string::npos) ++count;
+    }
+    return count;
+}
+
+struct ConvertResult {
+    ofdium_error_code code = OFDIUM_ERR_INTERNAL;
+    std::string message;
+};
+
+void OFDIUM_CALL collect_warning_log(ofdium_log_level level, const char* message, void* user_data) noexcept
+{
+    if (level != OFDIUM_LOG_WARNING || message == nullptr || user_data == nullptr) return;
+    auto* warnings = static_cast<std::string*>(user_data);
+    try {
+        if (!warnings->empty()) *warnings += "; ";
+        *warnings += message;
+    }
+    catch (...) {
+    }
+}
+
+ConvertResult convert_file(const fs::path& pdf, const fs::path& ofd, ofdium_mode mode,
+                           ofdium_font_policy font_policy = OFDIUM_FONT_POLICY_AUTO,
+                           std::string* warning_log = nullptr)
+{
+    ofdium_options options{};
+    ofdium_options_init(&options);
+    options.mode = mode;
+    options.font_policy = font_policy;
+    ofdium_callbacks callbacks{};
+    const ofdium_callbacks* callbacks_ptr = nullptr;
+    if (warning_log != nullptr) {
+        warning_log->clear();
+        ofdium_callbacks_init(&callbacks);
+        callbacks.on_log = collect_warning_log;
+        callbacks.user_data = warning_log;
+        callbacks_ptr = &callbacks;
+    }
+    const std::string pdf_s = to_acp(pdf);
+    const std::string ofd_s = to_acp(ofd);
+    char error[512] = {};
+    ConvertResult result;
+    try {
+        result.code =
+            ofdium_convert_file(pdf_s.c_str(), ofd_s.c_str(), &options, callbacks_ptr, error, sizeof(error));
+    }
+    catch (...) {
+        ++g_checks;
+        ++g_failures;
+        std::fprintf(stderr, "[FAIL] exception escaped ofdium_convert_file\n");
+        result.code = OFDIUM_ERR_INTERNAL;
+    }
+    result.message = error;
+    return result;
+}
+
+// 工作目录固定在本次构建树（OFDIUM_TEST_WORK_DIR），不使用系统临时目录。
+fs::path make_temp_root()
+{
+    std::error_code ec;
+    const fs::path base = fs::path(OFDIUM_TEST_WORK_DIR);
+    fs::create_directories(base, ec);
+    if (ec) return {};
+    wchar_t name[128] = {};
+    std::swprintf(name, 128, L"run_%lu_%llu", static_cast<unsigned long>(GetCurrentProcessId()),
+                  static_cast<unsigned long long>(GetTickCount64()));
+    const fs::path dir = base / name;
+    fs::create_directories(dir, ec);
+    if (ec) return {};
+    return dir;
+}
+
+fs::path g_temp_root;
+
+struct IterOutcome {
+    ofdium_error_code code = OFDIUM_ERR_INTERNAL;
+    bool hit = false;
+    bool warned_report = false;
+};
+
+// 执行一次注入转换并只返回标量结果；选项、路径字符串、错误缓冲与结果容器都在本函数内析构，
+// 保证调用方采样时被测路径的局部资源已离开作用域。
+IterOutcome run_injected_iteration(const fs::path& pdf, const fs::path& target, ofdium_mode mode,
+                                   ofdium_font_policy font_policy, const char* point,
+                                   const std::string& sentinel, bool expect_report_warning = false)
+{
+    IterOutcome outcome;
+    if (!write_text(target, sentinel)) {
+        return outcome;
+    }
+    std::string warning_log;
+    ofdium::testing::reset_fault();
+    ofdium::testing::arm_fault(point);
+    const ConvertResult r =
+        convert_file(pdf, target, mode, font_policy, expect_report_warning ? &warning_log : nullptr);
+    outcome.hit = ofdium::testing::fault_hit();
+    outcome.code = r.code;
+    outcome.warned_report = expect_report_warning && warning_log.find("failed to write report") != std::string::npos;
+    ofdium::testing::reset_fault();
+    return outcome;
+}
+
+#if defined(_DEBUG) && defined(_MSC_VER)
+struct CrtNormalSnapshot {
+    size_t blocks = 0;
+    size_t bytes = 0;
+    bool valid = false;
+};
+#endif
+
+struct ResourceSnapshot {
+#if defined(_DEBUG) && defined(_MSC_VER)
+    CrtNormalSnapshot crt;
+#endif
+    DWORD handles = 0;
+    bool handles_valid = false;
+};
+
+// 只读取计数，不分配堆内存（_CrtMemCheckpoint 写入栈上状态；GetProcessHandleCount 为系统调用）。
+ResourceSnapshot take_resource_snapshot()
+{
+    ResourceSnapshot snapshot;
+    DWORD handle_count = 0;
+    if (GetProcessHandleCount(GetCurrentProcess(), &handle_count)) {
+        snapshot.handles = handle_count;
+        snapshot.handles_valid = true;
+    }
+#if defined(_DEBUG) && defined(_MSC_VER)
+    _CrtMemState state{};
+    _CrtMemCheckpoint(&state);
+    snapshot.crt.blocks = state.lCounts[_NORMAL_BLOCK];
+    snapshot.crt.bytes = state.lSizes[_NORMAL_BLOCK];
+    snapshot.crt.valid = true;
+#endif
+    return snapshot;
+}
+
+// 持续泄漏判定：预热后的稳定基线与重复执行后的计数必须完全一致（句柄、Debug CRT normal 块/字节）。
+void check_resource_stability(const char* point, const ResourceSnapshot& base, const ResourceSnapshot& after)
+{
+    const bool handles_ok = base.handles_valid && after.handles_valid && base.handles == after.handles;
+    CHECK(handles_ok);
+    if (!handles_ok) {
+        std::fprintf(stderr, "  [LEAK] %s process handles base=%lu after=%lu delta=%lld\n", point,
+                     static_cast<unsigned long>(base.handles), static_cast<unsigned long>(after.handles),
+                     static_cast<long long>(after.handles) - static_cast<long long>(base.handles));
+    }
+#if defined(_DEBUG) && defined(_MSC_VER)
+    const bool crt_ok = base.crt.valid && after.crt.valid && base.crt.blocks == after.crt.blocks &&
+                        base.crt.bytes == after.crt.bytes;
+    CHECK(crt_ok);
+    if (!crt_ok) {
+        const long long block_delta =
+            static_cast<long long>(after.crt.blocks) - static_cast<long long>(base.crt.blocks);
+        const long long byte_delta =
+            static_cast<long long>(after.crt.bytes) - static_cast<long long>(base.crt.bytes);
+        std::fprintf(stderr,
+                     "  [LEAK] %s CRT normal blocks base=%llu after=%llu delta=%lld bytes base=%llu after=%llu "
+                     "delta=%lld\n",
+                     point, static_cast<unsigned long long>(base.crt.blocks),
+                     static_cast<unsigned long long>(after.crt.blocks), block_delta,
+                     static_cast<unsigned long long>(base.crt.bytes),
+                     static_cast<unsigned long long>(after.crt.bytes), byte_delta);
+    }
+#else
+    (void)base;
+    (void)after;
+#endif
+}
+
+void test_probe_semantics()
+{
+    using namespace ofdium::testing;
+    reset_fault();
+    CHECK(!fault_hit());
+    CHECK(!fault_armed());
+
+    bool threw = false;
+    try {
+        fault_point("any");
+    }
+    catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    CHECK(!threw);
+
+    arm_fault("unit.a");
+    CHECK(fault_armed());
+    threw = false;
+    try {
+        fault_point("unit.b");
+    }
+    catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    CHECK(!threw);
+    CHECK(!fault_hit());
+    CHECK(fault_armed());
+
+    threw = false;
+    try {
+        fault_point("unit.a");
+    }
+    catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(fault_hit());
+    CHECK(!fault_armed());
+
+    threw = false;
+    try {
+        fault_point("unit.a");
+    }
+    catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    CHECK(!threw);  // 一次性，不重复触发
+    CHECK(consume_fault_hit());
+    CHECK(!fault_hit());
+
+    {
+        ScopedFault guard("unit.scope");
+        CHECK(fault_armed());
+    }
+    CHECK(!fault_armed());
+
+    // 线程局部：其他线程不受当前线程布防影响。
+    reset_fault();
+    arm_fault("unit.thread");
+    bool other_threw = false;
+    std::thread worker([&other_threw]() {
+        try {
+            ofdium::testing::fault_point("unit.thread");
+        }
+        catch (const std::bad_alloc&) {
+            other_threw = true;
+        }
+        if (ofdium::testing::fault_hit()) other_threw = true;
+    });
+    worker.join();
+    CHECK(!other_threw);
+    bool main_threw = false;
+    try {
+        fault_point("unit.thread");
+    }
+    catch (const std::bad_alloc&) {
+        main_threw = true;
+    }
+    CHECK(main_threw);
+    reset_fault();
+
+    // 过长名称直接拒绝布防，避免截断误命中。
+    const std::string long_name(200, 'x');
+    arm_fault(long_name.c_str());
+    CHECK(!fault_armed());
+    reset_fault();
+}
+
+void run_recovery(const fs::path& dir)
+{
+    ofdium::testing::reset_fault();
+    static int seq = 0;
+    ++seq;
+    const fs::path pdf = data_dir() / "simple.pdf";
+    const fs::path out = dir / ("recovery_" + std::to_string(seq) + ".ofd");
+    const ConvertResult r = convert_file(pdf, out, OFDIUM_MODE_AUTO);
+    if (r.code != OFDIUM_OK) {
+        std::fprintf(stderr, "  recovery failed rc=%d msg=%s\n", static_cast<int>(r.code), r.message.c_str());
+    }
+    CHECK(r.code == OFDIUM_OK);
+    CHECK(is_valid_ofd_zip(out));
+    CHECK(report_exists_and_nonempty(out));
+    CHECK(count_temp_leftovers(dir) == 0);
+}
+
+std::string case_dir_name(const char* point)
+{
+    std::string name = point;
+    for (char& ch : name) {
+        if (ch == '.') ch = '_';
+    }
+    return name;
+}
+
+// 提交前故障：预热后重复注入，验证目标保持原状、无临时文件、无句柄/CRT 持续泄漏，随后同进程恢复。
+void test_precommit_fault(const char* point, const char* fixture, ofdium_mode mode,
+                          ofdium_font_policy font_policy)
+{
+    const fs::path dir = g_temp_root / case_dir_name(point);
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    CHECK(!ec);
+    const fs::path pdf = data_dir() / fixture;
+    const fs::path target = dir / "out.ofd";
+    const std::string sentinel = "OFDIUM-SENTINEL-ORIGINAL-TARGET";
+    CHECK(write_text(target, sentinel));
+
+    std::vector<unsigned char> input_before;
+    std::vector<unsigned char> target_before;
+    CHECK(read_bytes(pdf, input_before));
+    CHECK(read_bytes(target, target_before));
+
+    // 预热一次并完成目标/输入/残留校验，覆盖 CRT/stdio/MuPDF/zlib 首次懒分配。
+    const IterOutcome warm = run_injected_iteration(pdf, target, mode, font_policy, point, sentinel);
+    CHECK(warm.hit);
+    CHECK(warm.code == OFDIUM_ERR_OUT_OF_MEMORY);
+    {
+        std::vector<unsigned char> warm_target;
+        std::vector<unsigned char> warm_input;
+        CHECK(read_bytes(target, warm_target));
+        CHECK(warm_target == target_before);
+        CHECK(read_bytes(pdf, warm_input));
+        CHECK(warm_input == input_before);
+    }
+    CHECK(count_temp_leftovers(dir) == 0);
+
+    // 稳态基线：warm 及校验产生的局部容器均已析构。
+    const ResourceSnapshot base = take_resource_snapshot();
+    constexpr int kRepeat = 3;
+    IterOutcome outcomes[kRepeat];
+    for (int i = 0; i < kRepeat; ++i) {
+        outcomes[i] = run_injected_iteration(pdf, target, mode, font_policy, point, sentinel);
+    }
+    // 最后一次注入调用的局部资源已析构；先采样，再做会分配内存的文件校验。
+    const ResourceSnapshot after = take_resource_snapshot();
+
+    std::fprintf(stderr, "[CASE] %-18s fixture=%-18s warm_rc=%-2d warm_hit=%d repeat=%d last_rc=%-2d\n", point,
+                 fixture, static_cast<int>(warm.code), warm.hit ? 1 : 0, kRepeat,
+                 static_cast<int>(outcomes[kRepeat - 1].code));
+    for (int i = 0; i < kRepeat; ++i) {
+        CHECK(outcomes[i].hit);
+        CHECK(outcomes[i].code == OFDIUM_ERR_OUT_OF_MEMORY);
+    }
+    check_resource_stability(point, base, after);
+
+    std::vector<unsigned char> target_after;
+    std::vector<unsigned char> input_after;
+    CHECK(read_bytes(target, target_after));
+    CHECK(target_after == target_before);
+    CHECK(read_bytes(pdf, input_after));
+    CHECK(input_after == input_before);
+    CHECK(count_temp_leftovers(dir) == 0);
+
+    run_recovery(dir);
+
+    fs::remove_all(dir, ec);
+    CHECK(!ec);
+}
+
+// 报告写失败：OFD 已提交，必须仍是完整有效包；重复执行后无临时文件/句柄/CRT 持续泄漏。
+void test_report_fault()
+{
+    const fs::path dir = g_temp_root / "platform_report";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    CHECK(!ec);
+    const fs::path pdf = data_dir() / "structure.pdf";
+    const fs::path target = dir / "out.ofd";
+    const std::string sentinel = "OFDIUM-SENTINEL-REPORT-TARGET";
+    CHECK(write_text(target, sentinel));
+    std::vector<unsigned char> input_before;
+    CHECK(read_bytes(pdf, input_before));
+
+    const IterOutcome warm = run_injected_iteration(pdf, target, OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO,
+                                                    "platform.report", sentinel, true);
+    CHECK(warm.hit);
+    // 报告写失败不影响已提交 OFD：转换仍返回成功，目标为完整有效包，并通过日志回调告警。
+    CHECK(warm.code == OFDIUM_OK);
+    CHECK(warm.warned_report);
+    CHECK(is_valid_ofd_zip(target));
+    {
+        std::vector<unsigned char> warm_input;
+        CHECK(read_bytes(pdf, warm_input));
+        CHECK(warm_input == input_before);
+    }
+    CHECK(count_temp_leftovers(dir) == 0);
+
+    const ResourceSnapshot base = take_resource_snapshot();
+    constexpr int kRepeat = 3;
+    IterOutcome outcomes[kRepeat];
+    for (int i = 0; i < kRepeat; ++i) {
+        outcomes[i] = run_injected_iteration(pdf, target, OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO,
+                                             "platform.report", sentinel, true);
+    }
+    const ResourceSnapshot after = take_resource_snapshot();
+
+    std::fprintf(stderr, "[CASE] %-18s fixture=%-18s warm_rc=%-2d warm_hit=%d repeat=%d last_rc=%-2d\n",
+                 "platform.report", "structure.pdf", static_cast<int>(warm.code), warm.hit ? 1 : 0, kRepeat,
+                 static_cast<int>(outcomes[kRepeat - 1].code));
+    for (int i = 0; i < kRepeat; ++i) {
+        CHECK(outcomes[i].hit);
+        CHECK(outcomes[i].code == OFDIUM_OK);
+        CHECK(outcomes[i].warned_report);
+    }
+    check_resource_stability("platform.report", base, after);
+    CHECK(is_valid_ofd_zip(target));
+
+    std::vector<unsigned char> input_after;
+    CHECK(read_bytes(pdf, input_after));
+    CHECK(input_after == input_before);
+    CHECK(count_temp_leftovers(dir) == 0);
+
+    run_recovery(dir);
+
+    fs::remove_all(dir, ec);
+    CHECK(!ec);
+}
+
+}  // namespace
+
+int main()
+{
+    using namespace ofdium::testing;
+    test_probe_semantics();
+
+    g_temp_root = make_temp_root();
+    CHECK(!g_temp_root.empty());
+    if (g_temp_root.empty()) {
+        std::fprintf(stderr, "cannot create temp directory\n");
+        return 1;
+    }
+
+    // 基准正常转换，确认夹具与基础链路可用。
+    {
+        const fs::path dir = g_temp_root / "baseline";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const fs::path out = dir / "baseline.ofd";
+        const ConvertResult r = convert_file(data_dir() / "simple.pdf", out, OFDIUM_MODE_AUTO);
+        CHECK(r.code == OFDIUM_OK);
+        CHECK(is_valid_ofd_zip(out));
+        CHECK(report_exists_and_nonempty(out));
+        fs::remove_all(dir, ec);
+    }
+
+    test_precommit_fault("capture.device", "simple.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_precommit_fault("capture.callback", "simple.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_precommit_fault("capture.image", "scan_flate.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_precommit_fault("capture.font", "cff_raw.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_PREFER_TEXT);
+    test_precommit_fault("capture.links", "structure.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_precommit_fault("engine.render", "simple.pdf", OFDIUM_MODE_RASTER, OFDIUM_FONT_POLICY_AUTO);
+    test_precommit_fault("engine.outline", "structure.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_precommit_fault("platform.hash", "simple.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_precommit_fault("writer.deflate", "simple.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_precommit_fault("writer.spool", "simple.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_precommit_fault("platform.write", "simple.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_precommit_fault("writer.write", "simple.pdf", OFDIUM_MODE_AUTO, OFDIUM_FONT_POLICY_AUTO);
+    test_report_fault();
+
+    // 清理全局临时根目录，残留句柄会导致删除失败。
+    std::error_code ec;
+    fs::remove_all(g_temp_root, ec);
+    CHECK(!ec);
+
+    std::fprintf(stderr, "ofdium_test_faults: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
