@@ -35,6 +35,16 @@
         "OFDIUM_BUILD_TESTS": "ON",
         "OFDIUM_MUPDF_CONFIG": "debug"
       }
+    },
+    {
+      "name": "asan",
+      "displayName": "Windows x64 Release + AddressSanitizer",
+      "inherits": "windows-x64-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "OFDIUM_BUILD_TESTS": "ON",
+        "OFDIUM_ENABLE_ASAN": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -47,6 +57,11 @@
       "name": "debug",
       "configurePreset": "debug",
       "configuration": "Debug"
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "configuration": "Release"
     }
   ],
   "testPresets": [
@@ -62,6 +77,14 @@
       "name": "debug",
       "configurePreset": "debug",
       "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "configuration": "Release",
       "output": {
         "outputOnFailure": true
       }

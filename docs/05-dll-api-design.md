@@ -45,9 +45,9 @@ extern "C" {
 
 #define OFDIUM_ABI_VERSION 1u
 #define OFDIUM_VERSION_MAJOR 0u
-#define OFDIUM_VERSION_MINOR 1u
-#define OFDIUM_VERSION_PATCH 0u
-#define OFDIUM_VERSION_STRING "0.1.0"
+#define OFDIUM_VERSION_MINOR 2u
+#define OFDIUM_VERSION_PATCH 1u
+#define OFDIUM_VERSION_STRING "1.0.0"
 
 /* 错误码：数值稳定，只追加，不重排；OFDIUM_OK=0 表示无错误。 */
 typedef enum ofdium_error_code {
@@ -178,7 +178,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 - **C++ 命名空间**：公开头文件在 `__cplusplus` 下用 `namespace ofdium` 包裹全部类型与函数声明，C++ 调用方使用 `ofdium::ofdium_options`、`ofdium::ofdium_convert_file`、`ofdium::OFDIUM_OK` 等限定名；声明保持 `extern "C"`，因此 DLL 导出符号与 C 调用方看到的全局符号仍是 `ofdium_*`，不产生 C++ 修饰名，C 编译器不感知命名空间。`OFDIUM_API`、`OFDIUM_CALL`、`OFDIUM_ABI_VERSION` 等宏在命名空间外（预处理宏无命名空间）。
 - v1 仅提供文件转文件接口，不提供内存缓冲接口（`ofdium_convert_memory` / `ofdium_free_buffer` 已按 D-25 移除）；后续如需内存或流式能力，通过追加新函数实现，不破坏现有 ABI。
 - 公开头文件不包含 `<windows.h>`、`<stdbool.h>` 之外的平台头或任何 C++ 头；`<stddef.h>`、`<stdint.h>` 为唯一依赖。
-- 版本策略：`OFDIUM_ABI_VERSION` 只在破坏性变更时递增；新增函数、追加枚举值、在结构体末尾追加字段不递增 ABI。`OFDIUM_VERSION_STRING` 与 CMake 工程版本、报告 `tool.version` 保持一致（当前 `0.1.0`）。
+- 版本策略：`OFDIUM_ABI_VERSION` 只在破坏性变更时递增；新增函数、追加枚举值、在结构体末尾追加字段不递增 ABI。`OFDIUM_VERSION_STRING` 与 CMake 工程版本、报告 `tool.version` 保持一致（当前 `1.0.0`，D-55/D-59）。
 
 ### 2.2 x64 结构体布局冻结表（实现须用 `static_assert` 校验）
 
@@ -255,7 +255,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 | 4 | `OFDIUM_ERR_PASSWORD_REQUIRED` | `PASSWORD_REQUIRED` | 加密 PDF 需要口令而未提供（`password == NULL`） |
 | 5 | `OFDIUM_ERR_WRONG_PASSWORD` | `WRONG_PASSWORD` | 提供了口令但认证失败 |
 | 6 | `OFDIUM_ERR_UNSUPPORTED_INPUT` | `UNSUPPORTED_INPUT` | 可打开但不支持的输入形态（如 XFA-only；P1 实测后固化边界） |
-| 7 | `OFDIUM_ERR_UNSUPPORTED_FEATURE` | `UNSUPPORTED_FEATURE` | `VECTOR_ONLY` 命中需回退的特性；错误信息含页号与原因码 |
+| 7 | `OFDIUM_ERR_UNSUPPORTED_FEATURE` | `UNSUPPORTED_FEATURE` | `VECTOR_ONLY` 命中需回退的特性时含页号与原因码；ZIP32 格式容量超限时指出超限字段（D-49） |
 | 8 | `OFDIUM_ERR_CANCELLED` | `CANCELLED` | 进度回调返回非 0；输出不提交 |
 | 9 | `OFDIUM_ERR_BUDGET_EXCEEDED` | `BUDGET_EXCEEDED` | 像素/图元预算无法满足（例如回退 DPI 降到 72 仍超 `max_raster_pixels`，或 `VECTOR_ONLY` 超 `max_ops_per_page`） |
 | 10 | `OFDIUM_ERR_OUT_OF_MEMORY` | `OUT_OF_MEMORY` | 内存分配失败 |
@@ -301,7 +301,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 ```json
 {
   "schema": "ofdium.report/1",
-  "tool": { "name": "OFDium", "version": "0.1.0", "mupdf_version": "1.28.7" },
+  "tool": { "name": "OFDium", "version": "1.0.0", "mupdf_version": "1.28.7" },
   "result": { "error": "OK", "error_code": 0, "message": "" },
   "input": { "page_count": 12, "selected_pages": 12, "first_page": 1, "last_page": 12, "encrypted": false },
   "output": { "pages_written": 12, "byte_size": 345678 },
@@ -362,7 +362,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 | `output.pages_written` / `byte_size` | 成功时为已提交页数与最终 OFD 字节数；失败/取消时为已写出页数（0）与 0 |
 | `options.*` | 解析默认值后的有效请求值（如 `fallback_dpi` 写 300 而非 0）；字符串小写：`mode` = `auto`/`vector_only`/`raster`，`font_policy` = `auto`/`prefer_text`/`prefer_visual`，`fallback_format` = `png`/`jpeg` |
 | `summary.pages_total` | 实际记录在 `pages` 中的页数；成功时等于 `selected_pages` |
-| `summary.pages_vector` / `pages_raster_fallback` / `pages_raster_forced` | 按 `pages[].mode` 统计各自页数 |
+| `summary.pages_vector` / `pages_raster_fallback` / `pages_raster_forced` | 按 `pages[].mode` 统计已完成页，排除 D 级触发页（D-52） |
 | `summary.scan_pages` | 判定为扫描件的页数（源页特征统计；`RASTER` 模式不做捕获时可用低成本判定或恒为 0，P1 基线时固化；同一判定在报告中保持一致） |
 | `summary.warning_count` | 顶层 `warnings[]` 条目数 |
 | `summary.fallback_reason_counts` | 原因码 → 含该原因码的页数；每页同一原因只计 1 次；键按字母升序输出 |
@@ -375,9 +375,10 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 | `pages[].raster_dpi` | 整页光栅化（含 AUTO 回退与 RASTER 模式）实际使用的整数 DPI；矢量页为 0 |
 | `pages[].objects` | 矢量页为实际写出对象计数（`text`/`paths`/`images`/`shadings`/`clips`）；光栅页固定 `{ "text": 0, "paths": 0, "images": 1, "shadings": 0, "clips": 0 }` |
 | `pages[].fonts[]` | 实际使用字体：`name` 为写入 OFD 的逻辑/嵌入字体名；`strategy` 为 `embedded` / `system_reference` / `substituted` / `outlined`；`subset` 布尔（`system_reference` 恒 false）；按首次使用顺序去重 |
+| `pages[].fonts[].subset` | 按实际写出资源判定，合并条目仅在关联的字体资源全部子集化时为 true。子集失败后保留整字体应产生全局 `FONT_SUBSET_FAILED` 告警；单纯未缩小不算失败（D-51）。 |
 | `pages[].warnings[]` | 该页告警事件（含 `code`/`message`；页内对象的 `page` 字段可省略） |
 | `warnings[]` | 全局告警列表，每事件一条：`code`（稳定）、`page`（源 PDF 1 起始页号；文档级为 null）、`message`（英文可读，不稳定） |
-| 失败/取消时 | `result` 反映真实状态；`pages` 只包含已完成的页；`summary` 与 `pages` 一致；`output` 为 0/0（或已提交文件字节数仅在成功时） |
+| 失败/取消时 | `result` 反映真实状态；`pages` 包含已完成页及 `VECTOR_ONLY` 的 D 级触发页；后者保留原因并计入总记录和等级分布，不计入成功模式页数（D-52）；`output` 为 0/0（或已提交文件字节数仅在成功时） |
 
 - 报告 JSON 输出必须做合法 JSON 字符串转义（控制字符、引号、反斜杠、非 ASCII UTF-8 原样输出或 `\u` 转义均可，但必须合法且 UTF-8）。
 - 稳定性：`code`、枚举字符串、字段名、字段语义稳定；`message` 不稳定。原因码完整表见 04 文档 7.2 节。
@@ -465,7 +466,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 6. **无 `temp_dir` 选项**：文件输出临时文件放目标同目录，不设独立临时目录字段。
 7. **每调用错误缓冲**：不增加线程局部 `ofdium_last_error`；错误信息通过每次调用的 `error_message` 返回，日志通过 `on_log` 回调。
 8. **报告失败不改变状态**：报告固定写到 `<ofd_path>.report.json`，写失败只告警。
-9. **版本**：首个 P1 版本号 `0.1.0`、ABI v1；`OFDIUM_VERSION_STRING` 与报告一致。
+9. **版本**：产品版本 `1.0.0`、ABI v1；头文件、DLL、CLI、报告、OFD CreatorVersion 及交付包与当前发布版本一致（D-55）。
 10. **`max_raster_pixels` 下限**：显式设置时最小 `1,000,000`（便于测试小预算），`0` 默认 64,000,000；`fallback_dpi` 自动钳制下限 72。
 11. **仅文件接口**：按用户要求（D-25）不提供 `ofdium_convert_memory` 与 `ofdium_free_buffer`；v1 导出 6 个函数。
 12. **路径与口令编码（D-26、D-36）**：路径参数 `pdf_path`/`ofd_path` 与 `options.password` 使用普通窄字符（Windows 系统 ANSI 代码页 `CP_ACP`），不限制为 UTF-8；错误信息、日志与报告内容仍为 UTF-8。

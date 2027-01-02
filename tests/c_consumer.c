@@ -9,9 +9,16 @@ int main(void)
         fprintf(stderr, "unexpected abi version\n");
         return 1;
     }
-    if (strcmp(ofdium_version_string(), "0.1.0") != 0) {
-        fprintf(stderr, "unexpected version string\n");
-        return 1;
+    {
+        char expected[32];
+        snprintf(expected, sizeof(expected), "%u.%u.%u",
+                 (unsigned)OFDIUM_VERSION_MAJOR, (unsigned)OFDIUM_VERSION_MINOR, (unsigned)OFDIUM_VERSION_PATCH);
+        if (strcmp(expected, "1.0.0") != 0 || strcmp(OFDIUM_VERSION_STRING, expected) != 0 ||
+            strcmp(ofdium_version_string(), expected) != 0) {
+            fprintf(stderr, "unexpected version string: header=%s macro=%s runtime=%s\n",
+                    expected, OFDIUM_VERSION_STRING, ofdium_version_string());
+            return 1;
+        }
     }
     if (strcmp(ofdium_error_string(OFDIUM_OK), "OK") != 0) {
         fprintf(stderr, "unexpected error string\n");

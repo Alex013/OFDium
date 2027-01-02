@@ -68,7 +68,7 @@
 - 资源登记必须发生在引用它的 `Content.xml` 写出之前（或至少保证收尾的 `PublicRes.xml` / `DocumentRes.xml` 包含全部被引用资源）。
 - 资源池支持**检查点回滚**：AUTO 模式下某页矢量写出失败转回退时，恢复到该页开始前的资源池大小与 ID 计数状态（或允许保留无害的未引用资源并统一重编号，二选一在实现时固定，优先回滚以保持确定性）。
 - 强制不变量：`PublicRes.xml` 与 `DocumentRes.xml` 中不出现未被任何页面引用的资源；被引用的资源必须存在且可读。
-- **P2 实现方式**：每页捕获后、加入 `output_pages` 前先调用 `ofd::preflight_page` 在独立临时 `Builder` 中生成该页 XML（几何非有限值等写出异常在此抛出）；失败时该页尚未登记任何资源/ID，等价于页级资源回滚，随后按 `VECTOR_WRITE_FAILED` 改走整页光栅回退（`AUTO`）或返回 `UNSUPPORTED_FEATURE`（`VECTOR_ONLY`）。最终 `build_ofd` 只处理已通过预检的页。
+- **P2 实现方式**：每页捕获后、加入 `output_pages` 前先调用 `ofd::preflight_page` 做等价轻量校验（D-57：裁剪节点/引用、路径命令与所有写出数值的有限性和范围；不再完整序列化页面 XML，避免与 `add_page` 重复序列化）；失败时该页尚未登记任何资源/ID，等价于页级资源回滚，随后按 `VECTOR_WRITE_FAILED` 改走整页光栅回退（`AUTO`）或返回 `UNSUPPORTED_FEATURE`（`VECTOR_ONLY`）。最终 `build_ofd` 只处理已通过预检的页。
 
 ### 3.3 元数据（DocInfo）
 
@@ -99,7 +99,7 @@
 ### 5.2 裁剪（Clips）
 
 - 标准语义（第 8.4 节、表 33、表 34、附录 A 的 `CT_Clip`）：`Clips` 是图元的子元素；多个 `Clip` 取**交集**；每个 `Clip` 由若干 `Area` 组成，`Area` 可以是 `Path` 或 `Text`，同一 `Clip` 内各 `Area` 取**并集**；**裁剪区数据采用对象空间坐标系，相对于被修饰图元的外接矩形**；`Area` 可带 `DrawParam`（线宽、连接、端点样式会影响裁剪结果）与 `CTM`。
-- 捕获阶段已把裁剪栈快照为每个图元的 `clips[]`。写出时把 IR 的绝对毫米裁剪区域换算到对应图元的对象空间（相对 `Boundary`），按“Clip 交集 / Area 并集”组织，并正确处理 `Clip`/`Area` 的 CTM 语义；该换算在 P0 用参考渲染器验证并写成单测。
+- 捕获阶段用 `clip_set` 引用页内共享的裁剪父链，写出时按外到内读取（D-53）。写出时把 IR 的绝对毫米裁剪区域换算到对应图元的对象空间（相对 `Boundary`），按“Clip 交集 / Area 并集”组织，并正确处理 `Clip`/`Area` 的 CTM 语义；该换算在 P0 用参考渲染器验证并写成单测。
 - **P0 增量实现约定**（已在 CMP 29 页与 Sifter 4 页上通过 zc310 strict 校验及 OFDRW/zc310 渲染比对）：每个活动裁剪路径写成一个 `<ofd:Clip><ofd:Area><ofd:Path .../></ofd:Area></ofd:Clip>`，`Clips` 上写 `TransFlag="false"`（裁剪坐标已是图元局部毫米坐标，不再叠加图元 CTM；与 zc310/ofd 输出一致）；裁剪 `Path` 的 `Boundary` 相对于被修饰图元的 `Boundary`（可为负值/超出图元），其 `AbbreviatedData` 再相对于裁剪 `Path` 自己的 `Boundary` 左上角，填充规则写 `Rule="Even-Odd"/"NonZero"`、`Stroke="false"`、`Fill="true"`。该写法在 OFDRW/zc310 与 MuPDF 渲染对比中一致，数科/福昕/WPS 兼容性仍需复核。
 - **P2 增量实现**：
   - 偶奇裁剪路径（`W*`）在捕获阶段按轮廓包含深度重定向（偶数层正向、奇数层反向），以 `Rule="NonZero"` 写出；对参考渲染器忽略 `Clip/Area/Path@Rule="Even-Odd"` 的情况保持兼容，退化/零面积或无法归一化时显式回退 `COMPLEX_CLIP`。
@@ -118,7 +118,7 @@
   - `DeltaX`：相邻字形原点在 X 方向的前进量序列；`DeltaY` 用于竖排或基线变化；
   - 支持规范的 `g N v` 重复压缩（可选优化，先正确后压缩；压缩器需单测）；
   - 多个 `TextCode` 用于同一对象内换行/不连续位置（按需）。
-- 文本转义（规范表 45）：不在 XML 编码字符范围内的字符采用 `\` 加四位十六进制数转义；文本中出现的空格也需要转义；当 `TextCode` 仅作占位符使用（配合 `CGTransform`/`Glyphs`）时一律使用 `¤`（U+00A4）占位；禁止输出非法 XML 控制字符；文本内容统一 UTF-8（IR 内部为 Unicode 码点）。
+- 文本转义（规范表 45）：不在 XML 编码字符范围内的字符采用 `\` 加四位十六进制数转义；空格采用 XML 数字字符引用 `&#x20;`，解析后仍对应一个字符，避免破坏 `DeltaX` 对齐；字面反斜杠写作 `\005C`，回车写作 `\000D`；当 `TextCode` 仅作占位符使用（配合 `CGTransform`/`Glyphs`）时一律使用 `¤`（U+00A4）占位；禁止输出非法 XML 控制字符；文本内容统一 UTF-8（IR 内部为 Unicode 码点）。
 - 方向：水平文字默认；竖排使用 `wmode` 与 `ReadDirection/CharDirection`、`DeltaY`；旋转文字用 `CTM`（旋转角来自捕获到的基线方向）。**P2 实现**：捕获阶段记录基线单位向量 `(dir_x, dir_y)`（来自 `fz_text_span.trm` 与页面 CTM 的乘积的 x 轴方向）；写出时若方向非 `(1,0)`，以 `Boundary` 为轴对齐外接框，`TextCode X=0/Y=字号`、`DeltaX/DeltaY` 取相邻字形原点在基线/垂直方向的投影，并写 `CTM="ux uy vx vy tx ty"`（`v=(-uy,ux)`，`t = p0 - Boundary.origin - 字号*v`），与 zc310/ofd 对旋转文字的输出约定一致；镜像/反射文字（gm 行列式为正）仍标记 `MIRRORED_TEXT` 回退。竖排、复杂双向文字样本继续列为 P3 专项；无法保证正确时走字体/轮廓回退并记录。
 - 字形与字符非一一对应（连字、组合字符）：使用 `CGTransform`（属性 `CodePosition` 必选、`CodeCount` 默认 1、`GlyphCount` 默认 1，子元素 `Glyphs` 给出字形索引序列）表达“多个字符对应同一字形”等关系（GB/T 33190-2016 第 11.4 节）；P0 用 `fi` 连字样本验证“显示、复制、检索”三者一致。
 
@@ -162,7 +162,7 @@
   - 标准表 19 列出的图片格式为 BMP、JPEG、PNG、TIFF（不支持多页）、AVS；本设计只输出 PNG 与 JPEG（阅读器兼容性最好、工具链简单）；JBIG2/CCITT/JPX 等 PDF 内部编码由 MuPDF 解码后转 PNG；
   - JPEG 压缩流可直通且阅读器兼容：保留原始 JPEG 字节（不重编码）；
   - 其余情况解码为 pixmap 后输出 PNG（无损，支持 alpha）；照片类大图在 `fallback_format=JPEG` 且非回退页时是否重编码由选项/策略决定，默认对源图与扫描件优先无损；
-  - 无损转 PNG 后文件体积可能显著增大，在报告中记录 `IMAGE_REENCODED`（信息级）与体积变化。
+  - 无损转 PNG 后文件体积可能显著增大，在报告中记录 `IMAGE_REENCODED`（信息级）与体积变化；其中 1-bit 黑白/Indexed 扫描图按 D-56/D-57/D-58 直接编码为 1-bit PNG（CCITTFax DeviceGray 同样适用；Flate Predictor 15 可直接复用原始压缩流为 IDAT，反色调色板使用 1-bit 索引 PNG + PLTE；不转 RGB、不记 `COLOR_CONVERTED`），不满足准入条件时回退通用 PNG 路径。
 - 掩码与透明：PDF 软蒙版（`/SMask`，`clip_image_mask`）合并为 PNG alpha；PDF 模板图（`fill_image_mask`，二值 `/ImageMask`）按填充/描边颜色着色并合成 RGBA PNG；两者均记录 `IMAGE_REENCODED`。对极小的图像/模板（最大边 ≤16 px）做最近邻整数放大到约 256 px，避免 OFDRW 双线性放大把二值/高对比小图严重模糊，几何和比例不变。若图片解码/编码失败则整页回退（`IMAGE_DECODE_FALLBACK` 或 `SOFT_MASK`）。
 - 色彩：保留 Gray/RGB/CMYK（OFD 支持的颜色空间直接写）；P2 当前 IR 统一为 RGB，PDF 的 DeviceCMYK/Indexed/ICC/专色经 MuPDF 转换到 RGB 并记录 `COLOR_CONVERTED`；`tests/data/cmyk.pdf`、`cmyk_image.pdf`、`indexed_image.pdf` 覆盖矢量和图像路径。CMYK JPEG 的 Adobe 反转在 P4 长尾专项继续验证。
 - 透明/Alpha：图片自身 alpha 与软蒙版 alpha 相乘后写入 PNG（带 alpha 时按 MuPDF 预乘规则保存，PNG 写出时反预乘）；`ImageObject@Alpha` 显式写 255 或对应图元 alpha。
@@ -185,6 +185,9 @@
 - 普通组（blend=Normal、alpha=1、非隔离、非挖空）：压平为组内顺序图元。
 - 含混合模式、非 1 的组透明度、隔离组、挖空组的 `begin_group/end_group`：`BLEND_MODE` / `GROUP_TRANSPARENCY`，AUTO 下整页回退。
 - 软蒙版（`begin_mask/end_mask`）及非图像图元上的 `/SMask`：`SOFT_MASK`，整页回退（`tests/data/group_softmask.pdf` 覆盖）；仅图片 `/SMask` 由 `clip_image_mask` 烘焙进 PNG alpha。
+- 安全治理 P1：图片软蒙版经页面坐标映射到源图像网格，在不同 CTM 下按像素中心双线性采样；无效映射或无法等价表达的蒙版不静默忽略。轴向渐变若变换后轴线与等色线不再垂直，回退 `SHADING`。
+- 偶奇裁剪在确定轮廓无自交、相交、触碰或退化时才按包含关系调整方向。相交或退化等几何不可靠情形用 `COMPLEX_CLIP`。按 D-53，超过 256 个轮廓、4096 个展开点，或曲线细分到深度 16 仍不满足平坦度，均按内部预算超限处理（`PAGE_BUDGET_EXCEEDED`），不输出截断路径。
+- 非相似变换的填充文字优先转轮廓并标注 `FONT_OUTLINED`；标量线宽无法表达的路径或文字描边回退 `UNSUPPORTED_EVENT`。强制光栅模式单独提取链接，不为保留链接而再捕获整页矢量对象；书签因深度、数量或选页截断时记录 `MUPDF_WARNING`。
 - 不允许“把透明组当普通组压平后不记录”，这会导致视觉错误且不可发现。
 
 ### 5.9 其他结构
@@ -238,6 +241,7 @@
 | 环境 | `RASTER_RENDER_FAILED` | 回退渲染失败 | 转换失败 |
 | 字体 | `FONT_SYSTEM_REFERENCE` | 字体未嵌入，写逻辑字体引用系统字体（默认行为，D-17） | 告警（非回退，记录环境依赖） |
 | 字体 | `FONT_PROGRAM_UNUSABLE` | 源嵌入字体程序无法取出/不可用，转系统引用或轮廓化 | 告警（非回退） |
+| 字体 | `FONT_SUBSET_FAILED` | 字体子集化失败，仍嵌入可用的完整字体程序（不含单纯未缩小） | 全局告警，见 D-51 |
 | 字体 | `FONT_SUBSTITUTED` | 字体被替换为随库开源字体（`PREFER_TEXT` 或兜底） | 告警（非回退） |
 | 字体 | `FONT_OUTLINED` | 字体被轮廓化 | 告警（非回退，文本层丢失） |
 | 字体 | `TYPE3_FONT` | Type3 字体无法轮廓化 | 回退 |
@@ -255,10 +259,12 @@
 
 ## 8. XML 与 ZIP 写出约束
 
+按 D-49，压缩前后长度、条目数、文件名长度、局部头偏移以及中央目录起点与长度须在窄化前检查。不得通过截断字段或写入 ZIP64 哨兵值冒充合法 ZIP32 包。超限发生在临时输出阶段时必须中止并清理，不能提交。
+
 - XML 1.0、UTF-8（无 BOM）；每个文件以 `<?xml version="1.0" encoding="UTF-8"?>` 开头；根节点声明 `xmlns:ofd="http://www.ofdspec.org/2016"`；元素均带 `ofd:` 前缀；不带命名空间的属性（规范要求）不加前缀。
 - 元素顺序严格遵循 XSD 的 `sequence`；可选元素缺省时不写空标签；数值、日期、布尔值按 XSD 类型格式化。
 - XML 特殊字符（`& < > " '`）按上下文转义；文本内容额外执行 OFD 的 TextCode 转义规则；非法控制字符在捕获阶段清理或触发回退。
-- ZIP：DEFLATE 压缩（已压缩的 JPEG 也可存储，按体积策略）；条目名 UTF-8、正斜杠、无前导斜杠、无重复；不写目录条目；先写资源与页面，最后写 `PublicRes.xml`、`DocumentRes.xml`、`Document.xml`、`OFD.xml`（ZIP 中央目录顺序合理即可，内容顺序以固定为原则）。
+- ZIP：DEFLATE 压缩（已压缩的 JPEG 也可存储，按体积策略）；条目名 UTF-8、正斜杠、无前导斜杠、无重复；不写目录条目；按 D-54，内存和流式写出的 ZIP 本地头与中央目录均按 `OFD.xml`、`Document.xml`、可选注释索引及注释页、公共与文档资源描述、页面、图片、字体分组，同组保持生成顺序而非文件名字典序。临时 spool 的物理写入顺序不代表最终包顺序。writer 重开须清空上一轮资源及诊断，失败码保留至重开。
 - 所有出包文件在集成测试中通过 XSD 校验（Schema 电子化自标准附录 A，放 `references/xsd/`，并与公开实现交叉核对）；同时检查：无未引用资源、无重复 ID、每页 `BaseLoc` 可解析、所有相对路径大小写与条目一致。
 - 输出写入策略：页面 `Content.xml` 边生成边写入 ZIP；`PublicRes.xml`、`DocumentRes.xml`、`Document.xml`、`OFD.xml` 在收尾阶段根据已登记的资源/页面写出。若失败或取消，临时输出整体丢弃（D-12）。
 

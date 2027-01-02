@@ -1,6 +1,6 @@
 # 09 限制清单与已知问题
 
-> 更新时间：2027-01-01（P5 交付前）
+> 更新时间：2027-01-01（安全与质量治理 P2）
 
 ## 1. 范围限制（设计决定）
 
@@ -27,14 +27,14 @@
 | `COMPLEX_CLIP` | 退化零面积/无法归一化偶奇裁剪 | 整页光栅回退 |
 | `TYPE3_FONT` | Type3 字体且 MuPDF 无法提供字形轮廓 | 整页光栅回退 |
 | `MESH_SHADING` | 函数型（type 1）或网格（type 4–7）着色 | 整页光栅回退 |
-| `SHADING` | 退化/无效渐变参数 | 整页光栅回退（旋转/非均匀缩放的径向渐变已原生映射，D-41） |
+| `SHADING` | 退化/无效渐变参数或不能保持等色线方向的轴向渐变 | 整页光栅回退（旋转/非均匀缩放的径向渐变已原生映射，D-41） |
 | `IMAGE_DECODE_FALLBACK` | 图像解码失败或无有效像素 | 整页光栅回退 |
-| `PAGE_BUDGET_EXCEEDED` | 超过 `max_ops_per_page`（捕获期提前停止） | 整页光栅回退；VECTOR_ONLY 返回 `BUDGET_EXCEEDED` |
+| `PAGE_BUDGET_EXCEEDED` | 超过 `max_ops_per_page` 或触发裁剪、蒙版内部保护（D-53） | 整页光栅回退；VECTOR_ONLY 返回 `BUDGET_EXCEEDED` |
 | `VECTOR_WRITE_FAILED` | AUTO 矢量页写出预检失败 | 回滚资源并整页回退 |
 | `RASTER_RENDER_FAILED` | 回退渲染失败 | 转换失败 |
-| `UNSUPPORTED_EVENT` | 未知/无法识别事件 | 整页回退 |
+| `UNSUPPORTED_EVENT` | 未知事件或标量线宽无法表示的非相似描边 | 整页回退 |
 
-告警类（非回退）：`COLOR_CONVERTED`、`IMAGE_REENCODED`、`RASTER_DPI_CLAMPED`、`FONT_SYSTEM_REFERENCE`、`FONT_PROGRAM_UNUSABLE`、`FONT_SUBSTITUTED`、`FONT_OUTLINED`、`UNICODE_UNMAPPED`、`PDF_REPAIRED`、`MUPDF_WARNING`。
+告警类（非回退）：`COLOR_CONVERTED`、`IMAGE_REENCODED`、`RASTER_DPI_CLAMPED`、`FONT_SYSTEM_REFERENCE`、`FONT_PROGRAM_UNUSABLE`、`FONT_SUBSET_FAILED`、`FONT_SUBSTITUTED`、`FONT_OUTLINED`、`UNICODE_UNMAPPED`、`PDF_REPAIRED`、`MUPDF_WARNING`。
 
 ## 3. 字体相关已知限制
 

@@ -138,6 +138,8 @@ PDF 侧渲染：使用固定版本 MuPDF 的 draw device，按同一页面范围
 
 ## 8. 持续集成门禁（P1 起逐步启用）
 
+**逐页回归模式（D-50）**：以已留存的同模式、同 DPI、同像素差值阈值的参考结果为输入；对每个样本分别核对源页、输出页和两套渲染结果的页数及页码。逐页、逐渲染器比较 `diff_ratio`、`mae`，不得以其他页的改善抵消单页回归。结构校验或渲染失败、缺基线数据、尺寸不符均不能视为通过。无渲染的结构检查不等于视觉验收。
+
 **硬门禁（一开始就启用）**：
 
 - 编译通过（Debug/Release，`/W4 /WX`）；
@@ -180,10 +182,29 @@ PDF 侧渲染：使用固定版本 MuPDF 的 draw device，按同一页面范围
 - `tools/ofdium_metrics.py`：已实现的自动化度量编排脚本（Python 标准库 + 外部工具），职责：
   1. 批量调用转换器（默认 `tests/data/` 固定样本，可用 `--input` 指定 PDF），收集报告 JSON；
   2. 直接执行 18 个 XSD 校验与 zc310 `strict` 校验；
-  3. 用 MuPDF（`p0_probe`）渲染 PDF、用 OFDRW 与 zc310 渲染 OFD（同 DPI），调用 `ImageCompare` 计算视觉指标；
-  4. 输出 `out/metrics/summary.json`、`summary.csv` 及逐页中间产物。文本指标、HTML 报告与基线回归对比留到 P3/P5 扩展。
+  3. 用独立的 `tools/visual/` 工程（`ofdium-pdf-render`，MuPDF）渲染 PDF、用 OFDRW 与 zc310 渲染 OFD（同 DPI），调用 `ImageCompare` 计算视觉指标；
+  4. 输出 `out/metrics/summary.json`、`summary.csv` 及逐页中间产物。使用 `--baseline` 逐页比较；`--report-only` 仅采集数据，不作视觉验收。文本指标与 HTML 报告仍后置。
 - `tools/ofd_xsd_validate.py`：加载 `references/xsd/` 全部 18 个 XSD，按根元素选择主 Schema 校验 XML；也可单独命令行调用或接入 CTest `ofdium.xsd`。
 - 工具输出与临时渲染图放 `out/`（已忽略），不提交大文件。
+
+### 11.1 安全治理 P1 的复测方式
+
+在仓库根目录使用 VS 2022 x64 构建独立工具。先构建主工程 Release；Python 环境需可用 lxml，准备 JDK、OFDRW、zc310 校验及转换工具，具体路径参数见 `--help`。
+
+```powershell
+cmake -S tools/visual -B build/p1-visual/tools -G "Visual Studio 17 2022" -A x64 -DOFDIUM_MUPDF_ROOT="$PWD/third_party/mupdf"
+cmake --build build/p1-visual/tools --config Release
+python -B tests/test_metrics_gate.py
+python -B tools/ofdium_metrics.py --cli build/release/bin/Release/ofdium-cli.exe --pdf-renderer build/p1-visual/tools/bin/Release/ofdium-pdf-render.exe --out build/p1-repeat --baseline out/metrics_phaseB/summary.json
+```
+
+默认转换器只取当前 Release，旧版对照只能显式指定 `--cli`。基线须事先留存，不能用当前结果覆盖。验收查看退出码、`gate.executed=true` 和 `gate.status=passed`；`not_executed` 不代表视觉通过。`ofdium.metrics_gate` 覆盖门禁逻辑，不能代替完整样本复测。
+
+### 11.2 治理 P2 的完整验收
+
+- 各构建预设配置时附加 `-DOFDIUM_REQUIRE_FULL_DEPS=ON`。Python、`lxml.etree` 或 XSD 缺失不得静默略过；视觉工具或参考数据不全造成的门禁自测跳过，在完整验收中视为失败。另行执行 11.1 的逐页比较。
+- `ofdium.p2_cli` 验证参数、口令处理、退出码及实际输出；`ofdium.deploy` 只用于可部署的非 ASan 发布配置，验证版本、运行库、安装与压缩包及拒绝覆盖行为。
+- 性能对照使用 `python -B tools/bench_p2.py --cli build/release/bin/Release/ofdium-cli.exe --out build/p2-measure`，为每组指定新的输出目录。全量需要本机 `corpus/5M.pdf`、`corpus/30M.pdf`，这两份文件不入库。`--only deep_clip,vector_ir_fallback` 可仅执行合成样本，不代表全部基准。
 
 ## 12. 当前状态
 

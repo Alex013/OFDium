@@ -207,3 +207,19 @@ build\release\bin\Release\ofdium-cli.exe tests\data\simple.pdf out\simple.ofd
 #### P4 渐变补充（D-41）
 
 - 新增 `radial_shading_eccentric.pdf`（径向渐变经旋转 30° + x 方向 1.5 倍非均匀缩放）：OFD 输出 `RadialShd Eccentricity="0.745356" Angle="150"` 且全矢量；zc310 渲染与 PDF 差异 **0.48% / MAE 0.49**（符合 PDF）；OFDRW 2.5.5 忽略椭圆参数差异 63.86% / MAE 21.45，记为参考渲染器局限。
+
+## 安全与质量治理 P1 回归（2027-01-01）
+
+本节以独立提交 `2a5a78b` 为安全治理 P0，对应 D-49～52，不替代前文产品阶段的历史结果。
+
+- MSVC v143 x64：Debug、Release、ASan 各通过 11/11 项 CTest；每种配置含 24 项 DLL 黑盒、24 项门禁用例及 351 项捕获检查。Debug 与 Release 的 `ofdium_test_memory --full` 均通过，额外并发复测各 480/480，句柄均为 59 → 59，工作目录清理成功。Debug CRT 净增 0 块、0 字节；预编译 SDK 不属于完整插桩范围。
+- Release，AUTO、150 DPI、通道阈值 16，XSD 与 zc310 strict 通过。固定 30 份、32 页对照 `out/metrics_phaseB/summary.json`，两阅读器的 `diff_ratio`、`mae` 共 128 项与基线相同。新增 7 份动态样本、7 页对照 P0 同机渲染，28 项中 20 项不变、8 项改善、0 项退化。两组均实际执行门禁，结果分别位于本机 `build/p1-final-fixed/summary.json`、`build/p1-final-shapes/summary.json`。
+- 非等比描边差异像素比（OFDRW / zc310）由 1.35% / 1.36% 降至 0.58% / 0.00%（四舍五入），斜切文字由 1.90% / 2.11% 降至 0.51% / 0.61%。不能据此认定所有阅读器均已达到低绝对误差：复合偶奇裁剪的 OFDRW 差异仍为 15.31%，普通渐变对照的 zc310 差异仍为 76.82%。
+- ABI v1 的 6 个导出保持不变；以上为本机回归结果，不是正式发布或覆盖全部 PDF 特性的保证。
+
+## 安全治理 P2（2027-01-01，D-53～55）
+
+- 相对 `93a7321`，开启 `OFDIUM_REQUIRE_FULL_DEPS=ON`，Debug 12/12、Release 13/13、ASan 12/12，无跳过。仅普通 Release 执行部署测试。隔离配置模拟 Python 缺失，XSD、部署两项均失败，CTest 退出 8。
+- `ofdium_test_memory --full`：Release 通过。Debug 首次并发额外复测三步私有字节分别增加 152、124、9056 KiB，连续超过 64 KiB，触发原有失败判据；当时另有构建和测试，未证实因果。停止其他项目负载后同一程序连续两次完整通过，额外并发各 480/480，末步分别回落 8844、10708 KiB。三次 Debug 句柄均 59 → 59，CRT 净增 0 块、0 字节，未调整阈值。首次异常原因未定位，后续仍须关注；预编译 SDK 非完整插桩，不作无泄漏保证。
+- `build/p2-final-fixed` 与 `build/p2-final-shapes` 的 `summary.json` 分别对照同名 P1 组。37 份、39 页均通过 XSD 与 zc310 strict，两个 gate 均实际执行并通过。OFDRW、zc310 每页 `diff_ratio` 与 `mae` 共 128 + 28 项全部相同。仅表示相对无退化，未消除历史高绝对误差。
+- 部署首轮未输出 MuPDF 依赖检查结论，补齐两个 PE 的实际检查后通过。安装、暂存与 ZIP 文件一致，拒绝覆盖和 Debug 打包。产品 0.2.1、文件版本 0.2.1.0、ABI v1 六个导出；沿用既有标签版本号，不表示已发布此工作区。性能数据见 [同机对照](10-performance-comparison-report.md)。

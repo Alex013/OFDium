@@ -33,6 +33,14 @@ struct ClipPath {
     double bbox[4] = {0, 0, 0, 0};  // x0 y0 x1 y1
 };
 
+// 共享不可变裁剪节点：parent 指向外层裁剪节点，-1 表示最外层。
+// PageIR::clip_sets 中父节点索引必须小于子节点索引；操作仅引用末端节点索引，
+// 展开时沿 parent 链由外到内还原，压栈/弹栈不再复制整份裁剪栈。
+struct ClipNode {
+    int parent = -1;
+    ClipPath path;
+};
+
 struct StrokeStyle {
     double line_width = 0.3;  // 页面毫米
     int cap = 0;              // 0 butt, 1 round, 2 square
@@ -107,7 +115,7 @@ struct TextOp {
 
 struct ImageOp {
     std::string format;  // "png" 或 "jpg"
-    std::string codec;   // "jpeg-passthrough" 或 "png-reencoded"
+    std::string codec;   // "jpeg-passthrough" / "png-reencoded" / "png-bilevel"
     std::vector<uint8_t> bytes;
     int width = 0;
     int height = 0;
@@ -230,7 +238,7 @@ struct PageIR {
     std::vector<ShadingOp> shadings;
     std::vector<LinkAnnot> links;  // 页面链接注释
     std::vector<OpRef> z_order;  // 绘制顺序（从底到顶）
-    std::vector<std::vector<ClipPath>> clip_sets;
+    std::vector<ClipNode> clip_sets;  // 共享裁剪节点（父索引共享，见 ClipNode）
 
     Counts counts;
     std::vector<std::string> fallback_reasons;  // 去重后的回退原因码
@@ -313,7 +321,7 @@ struct ReportOptions {
 struct Report {
     std::string schema = "ofdium.report/1";
     std::string tool_name = "OFDium";
-    std::string tool_version = "0.1.0";
+    std::string tool_version;  // 生产由 pipeline 填 OFDIUM_VERSION_STRING，不在此设默认版本
     std::string mupdf_version = "1.28.7";
     ofdium::ofdium_error_code error_code = OFDIUM_OK;
     std::string error_message;
@@ -365,6 +373,7 @@ inline constexpr const char* kVectorWriteFailed = "VECTOR_WRITE_FAILED";
 inline constexpr const char* kUnsupportedEvent = "UNSUPPORTED_EVENT";
 inline constexpr const char* kFontSystemReference = "FONT_SYSTEM_REFERENCE";
 inline constexpr const char* kFontProgramUnusable = "FONT_PROGRAM_UNUSABLE";
+inline constexpr const char* kFontSubsetFailed = "FONT_SUBSET_FAILED";
 inline constexpr const char* kFontSubstituted = "FONT_SUBSTITUTED";
 inline constexpr const char* kFontOutlined = "FONT_OUTLINED";
 inline constexpr const char* kPdfRepaired = "PDF_REPAIRED";

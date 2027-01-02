@@ -3,13 +3,15 @@ import java.io.File;
 import javax.imageio.ImageIO;
 
 /**
- * P0 像素对比工具（仅依赖 JDK）：比较两张 PNG 的视觉差异。
+ * OFDium 视觉度量工具：独立像素比较器（仅依赖 JDK，指标定义与已批准基线一致）。
  *
  * 用法: java -Djava.awt.headless=true -cp classes ImageCompare <a.png> <b.png> [threshold=16] [diffOut.png]
- * 输出一行 JSON 指标。尺寸不一致时在重叠区域比较并报告尺寸差异；>2px 的尺寸差会在 JSON 中标记 size_mismatch=true。
+ * 输出一行 JSON 指标。
+ *
+ * 尺寸规则（docs/06 5.1）：只允许 ±1 px 的取整差；超过 1 px 时 size_mismatch=true，
+ * 由门禁判失败（本工具仍计算重叠区域指标用于诊断，不自行判定通过）。
  */
 public class ImageCompare {
-    static int rgb(int argb) { return argb & 0xFFFFFF; }
     static int r(int argb) { return (argb >> 16) & 0xFF; }
     static int g(int argb) { return (argb >> 8) & 0xFF; }
     static int b(int argb) { return argb & 0xFF; }
@@ -30,10 +32,12 @@ public class ImageCompare {
         }
         int aw = ia.getWidth(), ah = ia.getHeight();
         int bw = ib.getWidth(), bh = ib.getHeight();
+        int dw = Math.abs(aw - bw);
+        int dh = Math.abs(ah - bh);
         int w = Math.min(aw, bw), h = Math.min(ah, bh);
-        boolean sizeMismatch = Math.abs(aw - bw) > 2 || Math.abs(ah - bh) > 2;
+        boolean sizeMismatch = dw > 1 || dh > 1;
 
-        // 若尺寸相差不超过 2 像素，以中心对齐裁掉多出来的边缘，避免 1px 取整误差造成全图偏移。
+        // 尺寸差不超过 1 像素时按中心对齐裁掉多出的边缘，避免取整差造成全图偏移。
         int awOff = (aw - w) / 2, ahOff = (ah - h) / 2;
         int bwOff = (bw - w) / 2, bhOff = (bh - h) / 2;
 
@@ -71,10 +75,11 @@ public class ImageCompare {
         double mae = total == 0 ? 0 : (double) sumAbs / (double) (total * 3);
         double lumaMae = total == 0 ? 0 : (double) sumLumaAbs / (double) total;
         System.out.printf(
-            "{\"aw\":%d,\"ah\":%d,\"bw\":%d,\"bh\":%d,\"compare_w\":%d,\"compare_h\":%d,\"size_mismatch\":%s," +
+            "{\"aw\":%d,\"ah\":%d,\"bw\":%d,\"bh\":%d,\"compare_w\":%d,\"compare_h\":%d," +
+            "\"size_mismatch\":%s,\"size_delta_w\":%d,\"size_delta_h\":%d," +
             "\"threshold\":%d,\"diff_pixels\":%d,\"diff_ratio\":%.6f,\"diff_ratio_gt32\":%.6f," +
             "\"diff_ratio_gt64\":%.6f,\"mae\":%.4f,\"luma_mae\":%.4f,\"max_diff\":%d}%n",
-            aw, ah, bw, bh, w, h, sizeMismatch, threshold, diffPixels,
+            aw, ah, bw, bh, w, h, sizeMismatch, dw, dh, threshold, diffPixels,
             total == 0 ? 0 : (double) diffPixels / total,
             total == 0 ? 0 : (double) diffPixels32 / total,
             total == 0 ? 0 : (double) diffPixels64 / total,
