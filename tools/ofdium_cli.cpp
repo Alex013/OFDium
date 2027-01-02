@@ -64,7 +64,7 @@ void print_usage()
         stdout);
 }
 
-// 版本来源固定为公开头的数值宏与字符串宏（D-55：0.2.1，ABI v1）。
+// 版本来源固定为公开头的数值宏与字符串宏（D-55/D-59：1.0.0，ABI v1）。
 void print_version()
 {
     std::printf("ofdium-cli %s (ABI v%u)\n", OFDIUM_VERSION_STRING,

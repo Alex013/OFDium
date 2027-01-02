@@ -47,7 +47,7 @@ extern "C" {
 #define OFDIUM_VERSION_MAJOR 0u
 #define OFDIUM_VERSION_MINOR 2u
 #define OFDIUM_VERSION_PATCH 1u
-#define OFDIUM_VERSION_STRING "0.2.1"
+#define OFDIUM_VERSION_STRING "1.0.0"
 
 /* 错误码：数值稳定，只追加，不重排；OFDIUM_OK=0 表示无错误。 */
 typedef enum ofdium_error_code {
@@ -178,7 +178,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 - **C++ 命名空间**：公开头文件在 `__cplusplus` 下用 `namespace ofdium` 包裹全部类型与函数声明，C++ 调用方使用 `ofdium::ofdium_options`、`ofdium::ofdium_convert_file`、`ofdium::OFDIUM_OK` 等限定名；声明保持 `extern "C"`，因此 DLL 导出符号与 C 调用方看到的全局符号仍是 `ofdium_*`，不产生 C++ 修饰名，C 编译器不感知命名空间。`OFDIUM_API`、`OFDIUM_CALL`、`OFDIUM_ABI_VERSION` 等宏在命名空间外（预处理宏无命名空间）。
 - v1 仅提供文件转文件接口，不提供内存缓冲接口（`ofdium_convert_memory` / `ofdium_free_buffer` 已按 D-25 移除）；后续如需内存或流式能力，通过追加新函数实现，不破坏现有 ABI。
 - 公开头文件不包含 `<windows.h>`、`<stdbool.h>` 之外的平台头或任何 C++ 头；`<stddef.h>`、`<stdint.h>` 为唯一依赖。
-- 版本策略：`OFDIUM_ABI_VERSION` 只在破坏性变更时递增；新增函数、追加枚举值、在结构体末尾追加字段不递增 ABI。`OFDIUM_VERSION_STRING` 与 CMake 工程版本、报告 `tool.version` 保持一致（当前 `0.2.1`，D-55）。
+- 版本策略：`OFDIUM_ABI_VERSION` 只在破坏性变更时递增；新增函数、追加枚举值、在结构体末尾追加字段不递增 ABI。`OFDIUM_VERSION_STRING` 与 CMake 工程版本、报告 `tool.version` 保持一致（当前 `1.0.0`，D-55/D-59）。
 
 ### 2.2 x64 结构体布局冻结表（实现须用 `static_assert` 校验）
 
@@ -301,7 +301,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 ```json
 {
   "schema": "ofdium.report/1",
-  "tool": { "name": "OFDium", "version": "0.2.1", "mupdf_version": "1.28.7" },
+  "tool": { "name": "OFDium", "version": "1.0.0", "mupdf_version": "1.28.7" },
   "result": { "error": "OK", "error_code": 0, "message": "" },
   "input": { "page_count": 12, "selected_pages": 12, "first_page": 1, "last_page": 12, "encrypted": false },
   "output": { "pages_written": 12, "byte_size": 345678 },
@@ -466,7 +466,7 @@ OFDIUM_API ofdium_error_code OFDIUM_CALL ofdium_convert_file(
 6. **无 `temp_dir` 选项**：文件输出临时文件放目标同目录，不设独立临时目录字段。
 7. **每调用错误缓冲**：不增加线程局部 `ofdium_last_error`；错误信息通过每次调用的 `error_message` 返回，日志通过 `on_log` 回调。
 8. **报告失败不改变状态**：报告固定写到 `<ofd_path>.report.json`，写失败只告警。
-9. **版本**：产品版本 `0.2.1`、ABI v1；头文件、DLL、CLI、报告、OFD CreatorVersion 及交付包与当前发布版本一致（D-55）。
+9. **版本**：产品版本 `1.0.0`、ABI v1；头文件、DLL、CLI、报告、OFD CreatorVersion 及交付包与当前发布版本一致（D-55）。
 10. **`max_raster_pixels` 下限**：显式设置时最小 `1,000,000`（便于测试小预算），`0` 默认 64,000,000；`fallback_dpi` 自动钳制下限 72。
 11. **仅文件接口**：按用户要求（D-25）不提供 `ofdium_convert_memory` 与 `ofdium_free_buffer`；v1 导出 6 个函数。
 12. **路径与口令编码（D-26、D-36）**：路径参数 `pdf_path`/`ofd_path` 与 `options.password` 使用普通窄字符（Windows 系统 ANSI 代码页 `CP_ACP`），不限制为 UTF-8；错误信息、日志与报告内容仍为 UTF-8。

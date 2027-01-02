@@ -1,6 +1,6 @@
 # OFDium（Pdf2Ofd）
 
-产品版本 **0.2.1**，Windows x64、纯 C ABI v1。治理 P2 的资源约束、写出及交付规则见 [D-53～55](docs/decisions.md)。下文产品里程碑与安全治理优先级分别编号。
+产品版本 **1.0.0**，Windows x64、纯 C ABI v1。治理 P2 的资源约束、写出及交付规则见 [D-53～55](docs/decisions.md)。下文产品里程碑与安全治理优先级分别编号。
 
 将 PDF 转换为 OFD（GB/T 33190-2016《电子文件存储与交换格式 版式文档》）的 Windows C++ 动态库项目。
 

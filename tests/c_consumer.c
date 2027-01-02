@@ -13,7 +13,7 @@ int main(void)
         char expected[32];
         snprintf(expected, sizeof(expected), "%u.%u.%u",
                  (unsigned)OFDIUM_VERSION_MAJOR, (unsigned)OFDIUM_VERSION_MINOR, (unsigned)OFDIUM_VERSION_PATCH);
-        if (strcmp(expected, "0.2.1") != 0 || strcmp(OFDIUM_VERSION_STRING, expected) != 0 ||
+        if (strcmp(expected, "1.0.0") != 0 || strcmp(OFDIUM_VERSION_STRING, expected) != 0 ||
             strcmp(ofdium_version_string(), expected) != 0) {
             fprintf(stderr, "unexpected version string: header=%s macro=%s runtime=%s\n",
                     expected, OFDIUM_VERSION_STRING, ofdium_version_string());

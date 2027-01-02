@@ -25,10 +25,10 @@ extern "C" {
 
 /* 版本来源（D-55）：三个数值宏是唯一版本源，VERSION_STRING 与它们保持一致。 */
 #define OFDIUM_ABI_VERSION 1u
-#define OFDIUM_VERSION_MAJOR 0u
-#define OFDIUM_VERSION_MINOR 2u
-#define OFDIUM_VERSION_PATCH 1u
-#define OFDIUM_VERSION_STRING "0.2.1"
+#define OFDIUM_VERSION_MAJOR 1u
+#define OFDIUM_VERSION_MINOR 0u
+#define OFDIUM_VERSION_PATCH 0u
+#define OFDIUM_VERSION_STRING "1.0.0"
 
 /* 错误码：数值稳定，只追加，不重排；OFDIUM_OK=0 表示无错误。 */
 typedef enum ofdium_error_code {

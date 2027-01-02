@@ -133,8 +133,8 @@ def main(argv: list[str]) -> int:
          f"deploy test only applies to /MD release-family configs, got {config}")
 
     version, major, minor, patch = public_header_version(root)
-    need_eq((major, minor, patch), (0, 2, 1), "D-55 version macros must align with Git tag v0.2.1")
-    need_eq(version, "0.2.1", "D-55 version string")
+    need_eq((major, minor, patch), (1, 0, 0), "D-55/D-59 version macros must align with Git tag v1.0.0")
+    need_eq(version, "1.0.0", "D-55/D-59 version string")
 
     script = root / "tools" / "package_deliverable.ps1"
     need(script.is_file(), f"packaging script missing: {script}")

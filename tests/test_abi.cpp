@@ -416,12 +416,12 @@ int main()
 
     // 1) 版本、默认值与错误字符串。
     CHECK(ofdium_abi_version() == 1u);
-    CHECK(OFDIUM_VERSION_MAJOR == 0u && OFDIUM_VERSION_MINOR == 2u && OFDIUM_VERSION_PATCH == 1u);
+    CHECK(OFDIUM_VERSION_MAJOR == 1u && OFDIUM_VERSION_MINOR == 0u && OFDIUM_VERSION_PATCH == 0u);
     CHECK(sizeof(ofdium_options) == 56 && sizeof(ofdium_callbacks) == 32 && sizeof(ofdium_progress) == 12);
     const std::string expected_version = std::to_string(OFDIUM_VERSION_MAJOR) + "." +
                                          std::to_string(OFDIUM_VERSION_MINOR) + "." +
                                          std::to_string(OFDIUM_VERSION_PATCH);
-    CHECK(expected_version == "0.2.1");
+    CHECK(expected_version == "1.0.0");
     CHECK(std::strcmp(OFDIUM_VERSION_STRING, expected_version.c_str()) == 0);
     CHECK(std::strcmp(ofdium_version_string(), OFDIUM_VERSION_STRING) == 0);
     {

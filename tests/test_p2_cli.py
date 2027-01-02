@@ -3,7 +3,7 @@
 """OFDium P2 CLI 严格参数解析黑盒回归。
 
 覆盖目标（D-55，CLI 仅链接公开 C ABI v1）：
-- --help / -h / --version：输出对齐公开头文件版本宏（0.2.1）与 ABI v1，退出码 0；
+- --help / -h / --version：输出对齐公开头文件版本宏（1.0.0）与 ABI v1，退出码 0；
 - 保留既有合法语法与静默默认：位置参数可选项任意交错、选项别名（vector_only、
   prefer_text、prefer_visual、jpg）、未指定选项时使用库默认值；
 - 严格报错（退出码 2，stdout 为空，stderr 明确指出选项与原因）：未知选项、
@@ -34,8 +34,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HEADER_PATH = REPO_ROOT / "include" / "ofdium" / "ofdium.h"
 
-# D-55：产品版本对齐发布标签 v0.2.1，ABI 仍为 v1。
-EXPECTED_VERSION = "0.2.1"
+# D-55/D-59：产品版本对齐发布标签 v1.0.0，ABI 仍为 v1。
+EXPECTED_VERSION = "1.0.0"
 EXPECTED_ABI = "1"
 EXPECTED_VERSION_LINE = f"ofdium-cli {EXPECTED_VERSION} (ABI v{EXPECTED_ABI})\n"
 
@@ -143,7 +143,7 @@ def expect_success(res: CliResult, out: Path, label: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 01 帮助与版本：对齐公开头文件宏 0.2.1 / ABI v1
+# 01 帮助与版本：对齐公开头文件宏 1.0.0 / ABI v1
 # ---------------------------------------------------------------------------
 
 

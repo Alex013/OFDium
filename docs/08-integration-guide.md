@@ -8,7 +8,7 @@
 
 ```
 install/
-├─ bin/OFDium.dll                 动态库（导出 6 个 C ABI 函数，含版本资源 0.2.1.0）
+├─ bin/OFDium.dll                 动态库（导出 6 个 C ABI 函数，含版本资源 1.0.0.0）
 ├─ bin/ofdium-cli.exe             调试/批量转换命令行
 ├─ lib/OFDium.lib                 导入库
 ├─ include/ofdium/ofdium.h        唯一公开头文件（C99 / C++ 兼容，C++ 下 namespace ofdium）
@@ -56,7 +56,7 @@ if (rc != OFDIUM_OK) {
 | 函数 | 说明 |
 |---|---|
 | `ofdium_abi_version` | 返回 `OFDIUM_ABI_VERSION`（1） |
-| `ofdium_version_string` | 返回 `"0.2.1"` |
+| `ofdium_version_string` | 返回 `"1.0.0"` |
 | `ofdium_error_string` | 错误码 → 稳定英文名 |
 | `ofdium_options_init` | 初始化选项结构与默认值（0 表示采用库默认） |
 | `ofdium_callbacks_init` | 初始化回调结构 |
