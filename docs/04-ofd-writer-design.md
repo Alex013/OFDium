@@ -68,7 +68,7 @@
 - 资源登记必须发生在引用它的 `Content.xml` 写出之前（或至少保证收尾的 `PublicRes.xml` / `DocumentRes.xml` 包含全部被引用资源）。
 - 资源池支持**检查点回滚**：AUTO 模式下某页矢量写出失败转回退时，恢复到该页开始前的资源池大小与 ID 计数状态（或允许保留无害的未引用资源并统一重编号，二选一在实现时固定，优先回滚以保持确定性）。
 - 强制不变量：`PublicRes.xml` 与 `DocumentRes.xml` 中不出现未被任何页面引用的资源；被引用的资源必须存在且可读。
-- **P2 实现方式**：每页捕获后、加入 `output_pages` 前先调用 `ofd::preflight_page` 在独立临时 `Builder` 中生成该页 XML（几何非有限值等写出异常在此抛出）；失败时该页尚未登记任何资源/ID，等价于页级资源回滚，随后按 `VECTOR_WRITE_FAILED` 改走整页光栅回退（`AUTO`）或返回 `UNSUPPORTED_FEATURE`（`VECTOR_ONLY`）。最终 `build_ofd` 只处理已通过预检的页。
+- **P2 实现方式**：每页捕获后、加入 `output_pages` 前先调用 `ofd::preflight_page` 做等价轻量校验（D-57：裁剪节点/引用、路径命令与所有写出数值的有限性和范围；不再完整序列化页面 XML，避免与 `add_page` 重复序列化）；失败时该页尚未登记任何资源/ID，等价于页级资源回滚，随后按 `VECTOR_WRITE_FAILED` 改走整页光栅回退（`AUTO`）或返回 `UNSUPPORTED_FEATURE`（`VECTOR_ONLY`）。最终 `build_ofd` 只处理已通过预检的页。
 
 ### 3.3 元数据（DocInfo）
 
@@ -162,7 +162,7 @@
   - 标准表 19 列出的图片格式为 BMP、JPEG、PNG、TIFF（不支持多页）、AVS；本设计只输出 PNG 与 JPEG（阅读器兼容性最好、工具链简单）；JBIG2/CCITT/JPX 等 PDF 内部编码由 MuPDF 解码后转 PNG；
   - JPEG 压缩流可直通且阅读器兼容：保留原始 JPEG 字节（不重编码）；
   - 其余情况解码为 pixmap 后输出 PNG（无损，支持 alpha）；照片类大图在 `fallback_format=JPEG` 且非回退页时是否重编码由选项/策略决定，默认对源图与扫描件优先无损；
-  - 无损转 PNG 后文件体积可能显著增大，在报告中记录 `IMAGE_REENCODED`（信息级）与体积变化。
+  - 无损转 PNG 后文件体积可能显著增大，在报告中记录 `IMAGE_REENCODED`（信息级）与体积变化；其中 1-bit 黑白/Indexed 扫描图按 D-56/D-57/D-58 直接编码为 1-bit PNG（CCITTFax DeviceGray 同样适用；Flate Predictor 15 可直接复用原始压缩流为 IDAT，反色调色板使用 1-bit 索引 PNG + PLTE；不转 RGB、不记 `COLOR_CONVERTED`），不满足准入条件时回退通用 PNG 路径。
 - 掩码与透明：PDF 软蒙版（`/SMask`，`clip_image_mask`）合并为 PNG alpha；PDF 模板图（`fill_image_mask`，二值 `/ImageMask`）按填充/描边颜色着色并合成 RGBA PNG；两者均记录 `IMAGE_REENCODED`。对极小的图像/模板（最大边 ≤16 px）做最近邻整数放大到约 256 px，避免 OFDRW 双线性放大把二值/高对比小图严重模糊，几何和比例不变。若图片解码/编码失败则整页回退（`IMAGE_DECODE_FALLBACK` 或 `SOFT_MASK`）。
 - 色彩：保留 Gray/RGB/CMYK（OFD 支持的颜色空间直接写）；P2 当前 IR 统一为 RGB，PDF 的 DeviceCMYK/Indexed/ICC/专色经 MuPDF 转换到 RGB 并记录 `COLOR_CONVERTED`；`tests/data/cmyk.pdf`、`cmyk_image.pdf`、`indexed_image.pdf` 覆盖矢量和图像路径。CMYK JPEG 的 Adobe 反转在 P4 长尾专项继续验证。
 - 透明/Alpha：图片自身 alpha 与软蒙版 alpha 相乘后写入 PNG（带 alpha 时按 MuPDF 预乘规则保存，PNG 写出时反预乘）；`ImageObject@Alpha` 显式写 255 或对应图元 alpha。

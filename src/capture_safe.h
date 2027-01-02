@@ -512,6 +512,52 @@ inline SafeCall safe_buffer_storage(fz_context* ctx, fz_buffer* buf, unsigned ch
     return SafeCall{true, false};
 }
 
+inline SafeCall safe_open_image_decomp_stream(fz_context* ctx, fz_compressed_buffer* cb, fz_stream** out,
+                                              char* err = nullptr, size_t cap = 0) noexcept
+{
+    fz_stream* stream = nullptr;
+    bool failed = false;
+    bool oom = false;
+    fz_var(stream);
+    fz_var(failed);
+    fz_var(oom);
+    fz_try(ctx) {
+        stream = fz_open_image_decomp_stream_from_buffer(ctx, cb, nullptr);
+    }
+    fz_catch(ctx) {
+        failed = true;
+        stream = nullptr;
+        copy_error_text(err, cap, fz_caught_message(ctx));
+        oom = caught_is_oom(ctx);
+        fz_ignore_error(ctx);
+    }
+    *out = stream;
+    return SafeCall{!failed && stream != nullptr, failed && oom};
+}
+
+inline SafeCall safe_read_stream(fz_context* ctx, fz_stream* stream, unsigned char* data, size_t len,
+                                 size_t& out_read, char* err = nullptr, size_t cap = 0) noexcept
+{
+    size_t read = 0;
+    bool failed = false;
+    bool oom = false;
+    fz_var(read);
+    fz_var(failed);
+    fz_var(oom);
+    fz_try(ctx) {
+        read = fz_read(ctx, stream, data, len);
+    }
+    fz_catch(ctx) {
+        failed = true;
+        read = 0;
+        copy_error_text(err, cap, fz_caught_message(ctx));
+        oom = caught_is_oom(ctx);
+        fz_ignore_error(ctx);
+    }
+    out_read = read;
+    return SafeCall{!failed, failed && oom};
+}
+
 inline SafeCall safe_get_pixmap_from_image(fz_context* ctx, fz_image* image, int* w, int* h, fz_pixmap** out,
                                        char* err = nullptr, size_t cap = 0) noexcept
 {

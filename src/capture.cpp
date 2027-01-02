@@ -2,6 +2,7 @@
 #include "capture_internal.h"
 
 #include "capture_clip.h"
+#include "capture_png.h"
 #include "capture_safe.h"
 #include "fz_owner.h"
 #include "model.h"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <new>
 #include <stdexcept>
@@ -280,11 +282,22 @@ void push_mask_clip(CaptureDevice* dev, std::shared_ptr<SoftMask> mask)
     page.counts.image_clips++;
 }
 
-std::vector<std::shared_ptr<SoftMask>> active_soft_masks(const CaptureDevice* dev)
+// D-57：按当前裁剪栈一次性准备活跃软蒙版采样器（完成矩阵求逆/尺寸校验），
+// 像素循环内只做映射与查表。蒙版对象由 clip_stack 帧保证生命周期覆盖本次回调。
+std::vector<SoftMaskSampler> prepare_active_soft_masks(const CaptureDevice* dev, bool& all_valid)
 {
-    std::vector<std::shared_ptr<SoftMask>> out;
+    all_valid = true;
+    std::vector<SoftMaskSampler> out;
     for (const ClipFrame& frame : dev->state->clip_stack) {
-        if (frame.mask != nullptr) out.push_back(frame.mask);
+        if (frame.mask == nullptr) continue;
+        const SoftMask& mask = *frame.mask;
+        SoftMaskSampler sampler;
+        if (!init_soft_mask_sampler(mask.matrix, mask.has_scissor, mask.scissor, mask.w, mask.h, mask.alpha,
+                                    sampler)) {
+            all_valid = false;
+            return {};
+        }
+        out.push_back(sampler);
     }
     return out;
 }
@@ -1270,6 +1283,153 @@ void record_text(fz_context* ctx, CaptureDevice* dev, const fz_text* text, fz_ma
 
 // ---------- 图像 ----------
 
+bool palette_entry_is(const unsigned char* entry, int n, unsigned char value) noexcept
+{
+    for (int i = 0; i < n; ++i) {
+        if (entry[i] != value) return false;
+    }
+    return true;
+}
+
+// 1-bit 黑白扫描图快路径准入（D-56/D-57）：接受 Flate/RAW 的 2 色黑白 Indexed
+// （base 为 DeviceRGB/DeviceGray）或 DeviceGray，以及 CCITTFaxDecode 的 DeviceGray
+// （无蒙版/Decode/色键）。返回 true 时 invert 表示调色板 index 0 为白、index 1 为黑，
+// 需对打包位取反才能符合 PNG 灰度 1=白 的约定。
+bool classify_bilevel_image(const fz_image* img, const fz_compressed_buffer* cb, bool& invert) noexcept
+{
+    invert = false;
+    if (img == nullptr || cb == nullptr || cb->buffer == nullptr) return false;
+    const int image_type = cb->params.type;
+    const bool is_fax = image_type == FZ_IMAGE_FAX;
+    if (!is_fax && image_type != FZ_IMAGE_FLATE && image_type != FZ_IMAGE_RAW) return false;
+    if (img->w <= 0 || img->h <= 0 || img->bpc != 1) return false;
+    if (img->imagemask || img->use_decode || img->use_colorkey || img->mask != nullptr) return false;
+    const fz_colorspace* cs = img->colorspace;
+    if (cs == nullptr) return false;
+    if (cs->type == FZ_COLORSPACE_GRAY && (cs->flags & FZ_COLORSPACE_IS_DEVICE) != 0) {
+        if (is_fax) {
+            // Fax 解码流以 Columns 决定行打包宽度；必须与图像宽度一致，否则尺寸校验会拒绝。
+            if (cb->params.u.fax.columns != img->w) return false;
+        }
+        // MuPDF fax 过滤器的输出位与通用路径解包后的 0=黑/1=白一致，直接作为 PNG 灰度位。
+        return true;
+    }
+    if (is_fax) return false;
+    if (cs->type == FZ_COLORSPACE_INDEXED) {
+        if (cs->u.indexed.high != 1) return false;
+        const fz_colorspace* base = cs->u.indexed.base;
+        const unsigned char* lookup = cs->u.indexed.lookup;
+        if (base == nullptr || lookup == nullptr) return false;
+        const bool base_is_rgb =
+            base->type == FZ_COLORSPACE_RGB && (base->flags & FZ_COLORSPACE_IS_DEVICE) != 0 && base->n == 3;
+        const bool base_is_gray =
+            base->type == FZ_COLORSPACE_GRAY && (base->flags & FZ_COLORSPACE_IS_DEVICE) != 0 && base->n == 1;
+        if (!base_is_rgb && !base_is_gray) return false;
+        const int n = base->n;
+        const bool e0_black = palette_entry_is(lookup, n, 0x00);
+        const bool e0_white = palette_entry_is(lookup, n, 0xFF);
+        const bool e1_black = palette_entry_is(lookup + n, n, 0x00);
+        const bool e1_white = palette_entry_is(lookup + n, n, 0xFF);
+        if (e0_black && e1_white) return true;
+        if (e0_white && e1_black) {
+            invert = true;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+// D-58：Flate + Predictor 15 的 1-bit 图像且无蒙版/Decode/色键时，原始 Flate 压缩流
+// 本身就是含逐行 PNG filter 字节的 zlib 数据，可直接作为 PNG IDAT 复用，无需解压再压缩。
+// 反色调色板（index 0=白、1=黑）通过 1-bit 索引 PNG + PLTE 保持像素语义，避免重排位流。
+bool classify_flate_passthrough(const fz_image* img, const fz_compressed_buffer* cb, int& color_type,
+                                uint8_t palette[6], size_t& palette_len) noexcept
+{
+    color_type = 0;
+    palette_len = 0;
+    if (img == nullptr || cb == nullptr || cb->buffer == nullptr) return false;
+    if (cb->params.type != FZ_IMAGE_FLATE) return false;
+    if (cb->params.u.flate.predictor != 15 || cb->params.u.flate.colors != 1 ||
+        cb->params.u.flate.bpc != 1 || cb->params.u.flate.columns != img->w) {
+        return false;
+    }
+    if (img->w <= 0 || img->h <= 0 || img->bpc != 1) return false;
+    if (img->imagemask || img->use_decode || img->use_colorkey || img->mask != nullptr) return false;
+    const fz_colorspace* cs = img->colorspace;
+    if (cs == nullptr) return false;
+    if (cs->type == FZ_COLORSPACE_GRAY && (cs->flags & FZ_COLORSPACE_IS_DEVICE) != 0) return true;
+    if (cs->type != FZ_COLORSPACE_INDEXED || cs->u.indexed.high != 1) return false;
+    const fz_colorspace* base = cs->u.indexed.base;
+    const unsigned char* lookup = cs->u.indexed.lookup;
+    if (base == nullptr || lookup == nullptr) return false;
+    const bool base_is_rgb =
+        base->type == FZ_COLORSPACE_RGB && (base->flags & FZ_COLORSPACE_IS_DEVICE) != 0 && base->n == 3;
+    const bool base_is_gray =
+        base->type == FZ_COLORSPACE_GRAY && (base->flags & FZ_COLORSPACE_IS_DEVICE) != 0 && base->n == 1;
+    if (!base_is_rgb && !base_is_gray) return false;
+    const int n = base->n;
+    const bool e0_black = palette_entry_is(lookup, n, 0x00);
+    const bool e0_white = palette_entry_is(lookup, n, 0xFF);
+    const bool e1_black = palette_entry_is(lookup + n, n, 0x00);
+    const bool e1_white = palette_entry_is(lookup + n, n, 0xFF);
+    if (e0_black && e1_white) return true;  // 与 PNG 灰度 0=黑/1=白一致
+    if (e0_white && e1_black) {
+        color_type = 3;
+        palette[0] = 0xFF;
+        palette[1] = 0xFF;
+        palette[2] = 0xFF;
+        palette[3] = 0x00;
+        palette[4] = 0x00;
+        palette[5] = 0x00;
+        palette_len = 6;
+        return true;
+    }
+    return false;
+}
+
+enum class BilevelStatus { Ok, Fallback, Oom };
+
+// 读取 1-bit 打包行并编码为 1-bit 灰度 PNG；任何非 OOM 异常/截断/编码失败均回退通用路径，
+// 真实 OOM 通过 note_safe_oom 记录后由捕获入口统一抛 bad_alloc（不降级为普通回退）。
+BilevelStatus try_bilevel_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_compressed_buffer* cb,
+                                bool invert, std::vector<uint8_t>& png_out)
+{
+    const size_t row_stride = (static_cast<size_t>(img->w) + 7u) / 8u;
+    if (static_cast<size_t>(img->h) > std::numeric_limits<size_t>::max() / row_stride) {
+        return BilevelStatus::Fallback;
+    }
+    const size_t packed_size = row_stride * static_cast<size_t>(img->h);
+    if (packed_size == 0) return BilevelStatus::Fallback;
+    std::vector<uint8_t> packed(packed_size);
+    char err[192] = {};
+    fz_stream* stream_raw = nullptr;
+    const SafeCall open_call = safe_open_image_decomp_stream(ctx, cb, &stream_raw, err, sizeof(err));
+    if (!open_call) {
+        if (open_call.oom) {
+            note_safe_oom(dev, open_call, "out of memory opening bilevel image stream");
+            return BilevelStatus::Oom;
+        }
+        return BilevelStatus::Fallback;
+    }
+    FzOwner<fz_stream, fz_drop_stream> stream_guard(ctx, stream_raw);
+    size_t got = 0;
+    const SafeCall read_call =
+        safe_read_stream(ctx, stream_guard.get(), packed.data(), packed_size, got, err, sizeof(err));
+    if (!read_call) {
+        if (read_call.oom) {
+            note_safe_oom(dev, read_call, "out of memory decoding bilevel image");
+            return BilevelStatus::Oom;
+        }
+        return BilevelStatus::Fallback;
+    }
+    if (got != packed_size) return BilevelStatus::Fallback;
+    if (!encode_gray1_png(img->w, img->h, packed.data(), row_stride, invert, png_out)) {
+        return BilevelStatus::Fallback;
+    }
+    return BilevelStatus::Ok;
+}
+
 void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix ctm, float alpha)
 {
     PageIR& page = *dev->page;
@@ -1315,15 +1475,12 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
     item.width = img->w;
     item.height = img->h;
 
-    const auto soft_masks = active_soft_masks(dev);
-    for (const auto& mask : soft_masks) {
+    bool soft_masks_valid = true;
+    const auto soft_masks = prepare_active_soft_masks(dev, soft_masks_valid);
+    if (!soft_masks_valid) {
         // 防御损坏蒙版：尺寸必须为正且 alpha 缓冲区覆盖全部采样；CTM 矩阵必须可逆。
-        double inv[6];
-        if (mask == nullptr || !mask_buffer_valid(mask->w, mask->h, mask->alpha.size()) ||
-            !affine_invert(mask->matrix, inv)) {
-            set_failure(dev, "invalid soft mask buffer");
-            return;
-        }
+        set_failure(dev, "invalid soft mask buffer");
+        return;
     }
 
     // 图像解码/分配前先按有效裁剪链命令数记账，避免大裁剪被大量图像重复展开。
@@ -1356,7 +1513,51 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
         }
     }
 
-    if (!passthrough) {
+    // D-56/D-58：1-bit 黑白/Indexed 扫描图直接输出 1-bit PNG；优先复用 Flate Predictor 15
+    // 原始压缩流作为 IDAT（免解压/重压缩），不可复用时再走打包位重编码路径。
+    bool bilevel_done = false;
+    if (!passthrough && soft_masks.empty() && cb != nullptr) {
+        int pass_color_type = 0;
+        uint8_t pass_palette[6] = {};
+        size_t pass_palette_len = 0;
+        if (classify_flate_passthrough(img, cb, pass_color_type, pass_palette, pass_palette_len)) {
+            unsigned char* raw_data = nullptr;
+            size_t raw_len = 0;
+            const SafeCall storage_call = safe_buffer_storage(ctx, cb->buffer, &raw_data, raw_len, err, sizeof(err));
+            if (!storage_call) {
+                if (storage_call.oom) {
+                    note_safe_oom(dev, storage_call, "out of memory reading bilevel compressed stream");
+                    return;
+                }
+            }
+            else if (raw_data != nullptr && raw_len > 0 &&
+                     validate_flate_as_png_idat(raw_data, raw_len, img->w, img->h) &&
+                     encode_png_from_idat(img->w, img->h, pass_color_type, pass_palette, pass_palette_len,
+                                          raw_data, raw_len, item.bytes)) {
+                item.format = "png";
+                item.codec = "png-bilevel";
+                item.width = img->w;
+                item.height = img->h;
+                bilevel_done = true;
+            }
+        }
+        if (!bilevel_done) {
+            bool invert = false;
+            if (classify_bilevel_image(img, cb, invert)) {
+                const BilevelStatus status = try_bilevel_image(ctx, dev, img, cb, invert, item.bytes);
+                if (status == BilevelStatus::Oom) return;
+                if (status == BilevelStatus::Ok) {
+                    item.format = "png";
+                    item.codec = "png-bilevel";
+                    item.width = img->w;
+                    item.height = img->h;
+                    bilevel_done = true;
+                }
+            }
+        }
+    }
+
+    if (!passthrough && !bilevel_done) {
         int w = 0;
         int h = 0;
         fz_pixmap* pix_raw = nullptr;
@@ -1371,7 +1572,6 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
             ::ofdium::testing::fault_point("capture.image");
             fz_pixmap* pix = pix_guard.get();
             FzOwner<fz_pixmap, fz_drop_pixmap> rgb_guard(ctx, nullptr);
-            FzOwner<fz_pixmap, fz_drop_pixmap> alpha_guard(ctx, nullptr);
             FzOwner<fz_pixmap, fz_drop_pixmap> scaled_guard(ctx, nullptr);
             FzOwner<fz_buffer, fz_drop_buffer> png_guard(ctx, nullptr);
             bool ok = true;
@@ -1379,15 +1579,28 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
             int out_h = 0;
 
             if (!soft_masks.empty()) {
-                fz_pixmap* rgb_raw = nullptr;
-                const SafeCall rgb_convert = safe_convert_pixmap(ctx, pix, dev->rgb, 0, &rgb_raw, err, sizeof(err));
-                note_safe_oom(dev, rgb_convert, "out of memory converting image for soft mask");
-                if (!rgb_convert || rgb_raw == nullptr) {
-                    ok = false;
+                // D-57/D-58：主图已为 DeviceRGB/DeviceGray 且无 alpha 时直接复用解码 pixmap；
+                // 烘焙结果按 MuPDF 反预乘公式直接写入 RGBA 扫描线，并用自有 zlib 编码 PNG。
+                fz_pixmap* rgb = nullptr;
+                const bool direct_rgb = pix->colorspace == dev->rgb && pix->alpha == 0 && pix->n == 3;
+                const bool direct_gray = pix->colorspace == dev->gray && pix->alpha == 0 && pix->n == 1;
+                if (direct_rgb || direct_gray) {
+                    rgb = pix;
                 }
                 else {
-                    rgb_guard.reset(rgb_raw);
-                    fz_pixmap* rgb = rgb_guard.get();
+                    fz_pixmap* rgb_raw = nullptr;
+                    const SafeCall rgb_convert =
+                        safe_convert_pixmap(ctx, pix, dev->rgb, 0, &rgb_raw, err, sizeof(err));
+                    note_safe_oom(dev, rgb_convert, "out of memory converting image for soft mask");
+                    if (!rgb_convert || rgb_raw == nullptr) {
+                        ok = false;
+                    }
+                    else {
+                        rgb_guard.reset(rgb_raw);
+                        rgb = rgb_guard.get();
+                    }
+                }
+                if (ok && rgb != nullptr) {
                     const int rw = rgb->w;
                     const int rh = rgb->h;
                     const int rn = rgb->n;
@@ -1395,91 +1608,77 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
                         rgb->stride < static_cast<int>(static_cast<int64_t>(rw) * rn)) {
                         ok = false;
                     }
-                    fz_pixmap* alpha_raw = nullptr;
-                    const SafeCall alpha_alloc =
-                        ok ? safe_new_pixmap(ctx, dev->rgb, rw, rh, 1, &alpha_raw, err, sizeof(err))
-                           : SafeCall{true, false};
-                    note_safe_oom(dev, alpha_alloc, "out of memory allocating soft mask alpha pixmap");
-                    if (ok && (!alpha_alloc || alpha_raw == nullptr)) {
-                        ok = false;
-                    }
+                    unsigned char* rp = nullptr;
+                    const SafeCall rp_call =
+                        ok ? safe_pixmap_samples(ctx, rgb, &rp, err, sizeof(err)) : SafeCall{true, false};
+                    note_safe_oom(dev, rp_call, "out of memory accessing soft mask pixmap samples");
+                    if (ok && (!rp_call || rp == nullptr)) ok = false;
+                    const size_t rgba_row_bytes = 1u + static_cast<size_t>(rw) * 4u;
+                    std::vector<uint8_t> rgba_rows;
                     if (ok) {
-                        alpha_guard.reset(alpha_raw);
-                        fz_pixmap* alpha_pix = alpha_guard.get();
-                        if (alpha_pix->w != rw || alpha_pix->h != rh || alpha_pix->n != 4 ||
-                            alpha_pix->stride < static_cast<int>(static_cast<int64_t>(rw) * 4)) {
-                            ok = false;
-                        }
-                    }
-                    if (ok) {
-                        fz_pixmap* alpha_pix = alpha_guard.get();
-                        unsigned char* rp = nullptr;
-                        unsigned char* ap = nullptr;
-                        const SafeCall rp_call = safe_pixmap_samples(ctx, rgb, &rp, err, sizeof(err));
-                        const SafeCall ap_call =
-                            rp_call ? safe_pixmap_samples(ctx, alpha_pix, &ap, err, sizeof(err))
-                                    : SafeCall{true, false};
-                        note_safe_oom(dev, rp_call, "out of memory accessing soft mask pixmap samples");
-                        note_safe_oom(dev, ap_call, "out of memory accessing soft mask alpha samples");
-                        if (!rp_call || !ap_call || rp == nullptr || ap == nullptr) {
+                        if (static_cast<size_t>(rh) > std::numeric_limits<size_t>::max() / rgba_row_bytes) {
                             ok = false;
                         }
                         else {
-                            for (int y = 0; y < rh && ok; ++y) {
-                                const unsigned char* rrow =
-                                    rp + static_cast<size_t>(y) * static_cast<size_t>(rgb->stride);
-                                unsigned char* arow =
-                                    ap + static_cast<size_t>(y) * static_cast<size_t>(alpha_pix->stride);
-                                for (int x = 0; x < rw; ++x) {
-                                    const unsigned char* sp = rrow + static_cast<size_t>(x) * static_cast<size_t>(rn);
-                                    uint32_t opacity = 255;
-                                    // 图片像素中心 -> 页面毫米 -> 各蒙版逆变换，正确支持蒙版与图片 CTM 不同
-                                    // 以及旋转/非等比/裁剪区域外的透明处理。
-                                    const double u = (static_cast<double>(x) + 0.5) / static_cast<double>(rw);
-                                    const double v = (static_cast<double>(y) + 0.5) / static_cast<double>(rh);
-                                    double px = 0.0;
-                                    double py = 0.0;
-                                    affine_apply(item.matrix, u, v, px, py);
-                                    for (const auto& mask : soft_masks) {
-                                        uint8_t mv = 0;
-                                        const double* scissor =
-                                            mask->has_scissor ? mask->scissor : nullptr;
-                                        if (!mask_sample_transformed(px, py, mask->matrix, scissor,
-                                                                     mask->w, mask->h, mask->alpha, mv)) {
-                                            ok = false;
-                                            break;
-                                        }
-                                        // 乘法前提升到 64 位，避免窄类型中间结果溢出。
-                                        opacity = static_cast<uint32_t>((static_cast<uint64_t>(opacity) *
-                                                                         static_cast<uint64_t>(mv)) /
-                                                                        255u);
+                            rgba_rows.assign(rgba_row_bytes * static_cast<size_t>(rh), 0);
+                        }
+                    }
+                    if (ok) {
+                        for (int y = 0; y < rh && ok; ++y) {
+                            const unsigned char* rrow =
+                                rp + static_cast<size_t>(y) * static_cast<size_t>(rgb->stride);
+                            unsigned char* out_row = rgba_rows.data() + static_cast<size_t>(y) * rgba_row_bytes;
+                            for (int x = 0; x < rw; ++x) {
+                                const unsigned char* sp =
+                                    rrow + static_cast<size_t>(x) * static_cast<size_t>(rn);
+                                uint32_t opacity = 255;
+                                const double u = (static_cast<double>(x) + 0.5) / static_cast<double>(rw);
+                                const double v = (static_cast<double>(y) + 0.5) / static_cast<double>(rh);
+                                double px = 0.0;
+                                double py = 0.0;
+                                affine_apply(item.matrix, u, v, px, py);
+                                for (const SoftMaskSampler& mask : soft_masks) {
+                                    uint8_t mv = 0;
+                                    if (!soft_mask_sample(mask, px, py, mv)) {
+                                        ok = false;
+                                        break;
                                     }
-                                    if (!ok) break;
-                                    const uint32_t cr = sp[0];
-                                    const uint32_t cg = rn >= 3 ? sp[1] : sp[0];
-                                    const uint32_t cblue = rn >= 3 ? sp[2] : sp[0];
-                                    unsigned char* dp = arow + static_cast<size_t>(x) * 4u;
-                                    // MuPDF pixmap 带 alpha 时使用预乘颜色；PNG writer 会再除 alpha。
-                                    dp[0] = static_cast<unsigned char>((static_cast<uint64_t>(cr) * opacity) / 255u);
-                                    dp[1] = static_cast<unsigned char>((static_cast<uint64_t>(cg) * opacity) / 255u);
-                                    dp[2] = static_cast<unsigned char>((static_cast<uint64_t>(cblue) * opacity) / 255u);
-                                    dp[3] = static_cast<unsigned char>(opacity);
+                                    opacity = static_cast<uint32_t>((static_cast<uint64_t>(opacity) *
+                                                                     static_cast<uint64_t>(mv)) /
+                                                                    255u);
                                 }
+                                if (!ok) break;
+                                const uint32_t cr = sp[0];
+                                const uint32_t cg = rn >= 3 ? sp[1] : sp[0];
+                                const uint32_t cblue = rn >= 3 ? sp[2] : sp[0];
+                                const uint32_t pr =
+                                    static_cast<uint32_t>((static_cast<uint64_t>(cr) * opacity) / 255u);
+                                const uint32_t pg =
+                                    static_cast<uint32_t>((static_cast<uint64_t>(cg) * opacity) / 255u);
+                                const uint32_t pb =
+                                    static_cast<uint32_t>((static_cast<uint64_t>(cblue) * opacity) / 255u);
+                                // 与 MuPDF output-png.c 的反预乘公式逐位一致：
+                                // inva = a ? 256*255/a : 0; out = (pre * inva + 128) >> 8。
+                                const uint32_t inva = opacity != 0u ? (256u * 255u) / opacity : 0u;
+                                unsigned char* dp = out_row + 1u + static_cast<size_t>(x) * 4u;
+                                dp[0] = static_cast<unsigned char>((pr * inva + 128u) >> 8);
+                                dp[1] = static_cast<unsigned char>((pg * inva + 128u) >> 8);
+                                dp[2] = static_cast<unsigned char>((pb * inva + 128u) >> 8);
+                                dp[3] = static_cast<unsigned char>(opacity);
                             }
                         }
                     }
                     if (ok) {
-                        fz_buffer* png_raw = nullptr;
-                        const SafeCall png_call =
-                            safe_pixmap_as_png(ctx, alpha_guard.get(), &png_raw, err, sizeof(err));
-                        note_safe_oom(dev, png_call, "out of memory encoding soft mask PNG");
-                        if (!png_call || png_raw == nullptr) {
+                        std::vector<uint8_t> encoded;
+                        if (!encode_png_rgba8_raw(rw, rh, rgba_rows.data(), rgba_rows.size(), encoded)) {
                             ok = false;
                         }
                         else {
-                            png_guard.reset(png_raw);
-                            out_w = rw;
-                            out_h = rh;
+                            item.width = rw;
+                            item.height = rh;
+                            item.format = "png";
+                            item.bytes = std::move(encoded);
+                            item.codec = "png-reencoded";
                         }
                     }
                 }
@@ -1613,7 +1812,11 @@ void record_image(fz_context* ctx, CaptureDevice* dev, fz_image* img, fz_matrix 
     if (item.codec == "png-reencoded") {
         page.add_warning(reason::kImageReencoded, "image re-encoded as PNG");
     }
-    if (img->colorspace != nullptr && img->colorspace != dev->rgb && img->colorspace != dev->gray) {
+    else if (item.codec == "png-bilevel") {
+        page.add_warning(reason::kImageReencoded, "bilevel image re-encoded as 1-bit PNG");
+    }
+    // 1-bit 灰度快路径保持原始黑白像素语义，不涉及色彩空间转换，不记录 COLOR_CONVERTED。
+    if (!bilevel_done && img->colorspace != nullptr && img->colorspace != dev->rgb && img->colorspace != dev->gray) {
         page.add_warning(reason::kColorConverted, "image color space converted to RGB");
     }
     page.push_image(std::move(item));

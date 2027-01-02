@@ -115,7 +115,7 @@ struct TextOp {
 
 struct ImageOp {
     std::string format;  // "png" 或 "jpg"
-    std::string codec;   // "jpeg-passthrough" 或 "png-reencoded"
+    std::string codec;   // "jpeg-passthrough" / "png-reencoded" / "png-bilevel"
     std::vector<uint8_t> bytes;
     int width = 0;
     int height = 0;

@@ -73,47 +73,76 @@ inline bool affine_is_similarity(double a, double b, double c, double d, double 
 // mask_matrix 为蒙版图像单位正方形到页面毫米的仿射矩阵；scissor_mm 为空表示无裁剪。
 // 返回 false 仅表示参数/缓冲/矩阵无效（调用方应显式回退）；返回 true 时 out 为采样结果：
 // 页面点位于蒙版/裁剪范围之外时 out 为 0（透明），范围内按双线性重采样。
+//
+// D-57：逐像素采样前先构造 SoftMaskSampler（完成尺寸/缓冲校验、矩阵求逆与 scissor
+// 边界预计算），像素循环内只做坐标映射和查表，避免每个像素重复求逆与合法性检查。
 
-inline bool mask_sample_transformed(double px, double py, const double mask_matrix[6],
-                                    const double* scissor_mm, int mask_w, int mask_h,
-                                    const std::vector<uint8_t>& alpha, uint8_t& out) noexcept
+struct SoftMaskSampler {
+    double inv[6] = {1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
+    int w = 0;
+    int h = 0;
+    const uint8_t* alpha = nullptr;
+    bool has_scissor = false;
+    double scissor_min_x = 0.0;
+    double scissor_min_y = 0.0;
+    double scissor_max_x = 0.0;
+    double scissor_max_y = 0.0;
+};
+
+inline bool init_soft_mask_sampler(const double mask_matrix[6], bool has_scissor, const double scissor_mm[4],
+                                   int mask_w, int mask_h, const std::vector<uint8_t>& alpha,
+                                   SoftMaskSampler& out) noexcept
 {
-    out = 0;
-    if (!std::isfinite(px) || !std::isfinite(py)) return false;
+    out = SoftMaskSampler{};
     if (mask_w <= 0 || mask_h <= 0) return false;
     const uint64_t need = static_cast<uint64_t>(mask_w) * static_cast<uint64_t>(mask_h);
     if (need > static_cast<uint64_t>(alpha.size())) return false;
-    if (scissor_mm != nullptr) {
+    if (!affine_invert(mask_matrix, out.inv)) return false;
+    out.w = mask_w;
+    out.h = mask_h;
+    out.alpha = alpha.data();
+    if (has_scissor && scissor_mm != nullptr) {
         const double eps = 1e-7;
-        if (px < scissor_mm[0] - eps || px > scissor_mm[2] + eps || py < scissor_mm[1] - eps ||
-            py > scissor_mm[3] + eps) {
-            return true;
-        }
+        out.has_scissor = true;
+        out.scissor_min_x = scissor_mm[0] - eps;
+        out.scissor_min_y = scissor_mm[1] - eps;
+        out.scissor_max_x = scissor_mm[2] + eps;
+        out.scissor_max_y = scissor_mm[3] + eps;
     }
-    double inv[6];
-    if (!affine_invert(mask_matrix, inv)) return false;
+    return true;
+}
+
+inline bool soft_mask_sample(const SoftMaskSampler& sampler, double px, double py, uint8_t& out) noexcept
+{
+    out = 0;
+    if (!std::isfinite(px) || !std::isfinite(py)) return false;
+    if (sampler.w <= 0 || sampler.h <= 0 || sampler.alpha == nullptr) return false;
+    if (sampler.has_scissor && (px < sampler.scissor_min_x || px > sampler.scissor_max_x ||
+                                py < sampler.scissor_min_y || py > sampler.scissor_max_y)) {
+        return true;
+    }
     double u = 0.0;
     double v = 0.0;
-    affine_apply(inv, px, py, u, v);
+    affine_apply(sampler.inv, px, py, u, v);
     if (!std::isfinite(u) || !std::isfinite(v)) return false;
     if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) return true;
 
     // 像素中心对齐：相同 CTM 与相同尺寸时，目标像素中心精确映射到蒙版像素中心。
-    double fx = u * static_cast<double>(mask_w) - 0.5;
-    double fy = v * static_cast<double>(mask_h) - 0.5;
-    const double max_x = static_cast<double>(mask_w - 1);
-    const double max_y = static_cast<double>(mask_h - 1);
+    double fx = u * static_cast<double>(sampler.w) - 0.5;
+    double fy = v * static_cast<double>(sampler.h) - 0.5;
+    const double max_x = static_cast<double>(sampler.w - 1);
+    const double max_y = static_cast<double>(sampler.h - 1);
     fx = std::clamp(fx, 0.0, max_x);
     fy = std::clamp(fy, 0.0, max_y);
     const int x0 = static_cast<int>(std::floor(fx));
     const int y0 = static_cast<int>(std::floor(fy));
-    const int x1 = std::min(x0 + 1, mask_w - 1);
-    const int y1 = std::min(y0 + 1, mask_h - 1);
+    const int x1 = std::min(x0 + 1, sampler.w - 1);
+    const int y1 = std::min(y0 + 1, sampler.h - 1);
     const double wx = fx - static_cast<double>(x0);
     const double wy = fy - static_cast<double>(y0);
-    const auto at = [&alpha, mask_w](int x, int y) -> double {
-        return static_cast<double>(
-            alpha[static_cast<size_t>(y) * static_cast<size_t>(mask_w) + static_cast<size_t>(x)]);
+    const auto at = [&sampler](int x, int y) -> double {
+        return static_cast<double>(sampler.alpha[static_cast<size_t>(y) * static_cast<size_t>(sampler.w) +
+                                                 static_cast<size_t>(x)]);
     };
     const double top = at(x0, y0) * (1.0 - wx) + at(x1, y0) * wx;
     const double bottom = at(x0, y1) * (1.0 - wx) + at(x1, y1) * wx;
@@ -122,6 +151,18 @@ inline bool mask_sample_transformed(double px, double py, const double mask_matr
     const long rounded = std::lround(value);
     out = static_cast<uint8_t>(std::clamp<long>(rounded, 0L, 255L));
     return true;
+}
+
+inline bool mask_sample_transformed(double px, double py, const double mask_matrix[6],
+                                    const double* scissor_mm, int mask_w, int mask_h,
+                                    const std::vector<uint8_t>& alpha, uint8_t& out) noexcept
+{
+    SoftMaskSampler sampler;
+    if (!init_soft_mask_sampler(mask_matrix, scissor_mm != nullptr, scissor_mm, mask_w, mask_h, alpha, sampler)) {
+        out = 0;
+        return false;
+    }
+    return soft_mask_sample(sampler, px, py, out);
 }
 
 // ---------- 偶奇裁剪归一化 ----------

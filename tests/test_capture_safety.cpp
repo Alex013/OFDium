@@ -7,6 +7,8 @@
 #include "model.h"
 #include "p0_fault.h"
 
+#include <zlib.h>
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -514,6 +516,109 @@ std::string pdf_stream(const std::string& dict, const std::string& data)
     return s;
 }
 
+std::string zlib_compress_string(const std::string& data)
+{
+    uLongf bound = ::compressBound(static_cast<uLong>(data.size()));
+    std::string out(static_cast<size_t>(bound), '\0');
+    const int rc = ::compress2(reinterpret_cast<Bytef*>(out.data()), &bound,
+                               reinterpret_cast<const Bytef*>(data.data()), static_cast<uLong>(data.size()),
+                               Z_DEFAULT_COMPRESSION);
+    if (rc != Z_OK) return {};
+    out.resize(static_cast<size_t>(bound));
+    return out;
+}
+
+bool png_gray1_raw(const std::vector<uint8_t>& png, int& width, int& height, std::vector<uint8_t>& raw)
+{
+    static const uint8_t sig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (png.size() < 8 || std::memcmp(png.data(), sig, 8) != 0) return false;
+    auto be32 = [](const uint8_t* p) -> uint32_t {
+        return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+               (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+    };
+    size_t pos = 8;
+    std::vector<uint8_t> idat;
+    bool ihdr_ok = false;
+    bool iend_ok = false;
+    while (pos + 12 <= png.size()) {
+        const uint32_t len = be32(png.data() + pos);
+        if (len > png.size() - pos - 12) return false;
+        const uint8_t* type = png.data() + pos + 4;
+        const uint8_t* data = png.data() + pos + 8;
+        if (std::memcmp(type, "IHDR", 4) == 0) {
+            if (len != 13) return false;
+            width = static_cast<int>(be32(data));
+            height = static_cast<int>(be32(data + 4));
+            ihdr_ok = (data[8] == 1 && data[9] == 0 && data[10] == 0 && data[11] == 0 && data[12] == 0);
+            if (!ihdr_ok) return false;
+        }
+        else if (std::memcmp(type, "IDAT", 4) == 0) {
+            idat.insert(idat.end(), data, data + len);
+        }
+        else if (std::memcmp(type, "IEND", 4) == 0) {
+            iend_ok = len == 0;
+        }
+        pos += 12 + len;
+    }
+    if (!ihdr_ok || !iend_ok || pos != png.size() || idat.empty() || width <= 0 || height <= 0) return false;
+    const size_t stride = (static_cast<size_t>(width) + 7u) / 8u;
+    const size_t expect = (stride + 1u) * static_cast<size_t>(height);
+    raw.assign(expect, 0);
+    uLongf dest_len = static_cast<uLongf>(raw.size());
+    if (::uncompress(raw.data(), &dest_len, idat.data(), static_cast<uLong>(idat.size())) != Z_OK) return false;
+    return static_cast<size_t>(dest_len) == expect;
+}
+
+bool png_palette1_raw(const std::vector<uint8_t>& png, int& width, int& height, std::vector<uint8_t>& palette,
+                      std::vector<uint8_t>& raw)
+{
+    static const uint8_t sig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (png.size() < 8 || std::memcmp(png.data(), sig, 8) != 0) return false;
+    auto be32 = [](const uint8_t* p) -> uint32_t {
+        return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+               (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+    };
+    size_t pos = 8;
+    std::vector<uint8_t> idat;
+    bool ihdr_ok = false;
+    bool plte_ok = false;
+    bool iend_ok = false;
+    palette.clear();
+    while (pos + 12 <= png.size()) {
+        const uint32_t len = be32(png.data() + pos);
+        if (len > png.size() - pos - 12) return false;
+        const uint8_t* type = png.data() + pos + 4;
+        const uint8_t* data = png.data() + pos + 8;
+        if (std::memcmp(type, "IHDR", 4) == 0) {
+            if (len != 13) return false;
+            width = static_cast<int>(be32(data));
+            height = static_cast<int>(be32(data + 4));
+            ihdr_ok = (data[8] == 1 && data[9] == 3 && data[10] == 0 && data[11] == 0 && data[12] == 0);
+            if (!ihdr_ok) return false;
+        }
+        else if (std::memcmp(type, "PLTE", 4) == 0) {
+            palette.assign(data, data + len);
+            plte_ok = (len == 6);
+        }
+        else if (std::memcmp(type, "IDAT", 4) == 0) {
+            idat.insert(idat.end(), data, data + len);
+        }
+        else if (std::memcmp(type, "IEND", 4) == 0) {
+            iend_ok = len == 0;
+        }
+        pos += 12 + len;
+    }
+    if (!ihdr_ok || !plte_ok || !iend_ok || pos != png.size() || idat.empty() || width <= 0 || height <= 0) {
+        return false;
+    }
+    const size_t stride = (static_cast<size_t>(width) + 7u) / 8u;
+    const size_t expect = (stride + 1u) * static_cast<size_t>(height);
+    raw.assign(expect, 0);
+    uLongf dest_len = static_cast<uLongf>(raw.size());
+    if (::uncompress(raw.data(), &dest_len, idat.data(), static_cast<uLong>(idat.size())) != Z_OK) return false;
+    return static_cast<size_t>(dest_len) == expect;
+}
+
 PdfBuilder make_page_pdf(const std::string& resources, const std::string& content,
                          const std::vector<std::string>& extras = {})
 {
@@ -770,6 +875,21 @@ void test_affine_and_mask_mapping()
     CHECK(sample == 200);
     CHECK(mask_sample_transformed(12.5, 12.5, offset, scissor, 2, 2, alpha2, sample));
     CHECK(sample == 0);
+    // D-57：预计算 SoftMaskSampler 与逐像素包装结果一致，且无效矩阵/缓冲在初始化时拒绝。
+    {
+        ofdium::engine::detail::SoftMaskSampler sampler;
+        CHECK(ofdium::engine::detail::init_soft_mask_sampler(offset, true, scissor, 2, 2, alpha2, sampler));
+        uint8_t pre = 0;
+        CHECK(ofdium::engine::detail::soft_mask_sample(sampler, 7.5, 12.5, pre));
+        CHECK(pre == 200);
+        CHECK(ofdium::engine::detail::soft_mask_sample(sampler, 12.5, 12.5, pre));
+        CHECK(pre == 0);
+        ofdium::engine::detail::SoftMaskSampler bad;
+        CHECK(!ofdium::engine::detail::init_soft_mask_sampler(singular, false, nullptr, 2, 2, alpha2, bad));
+        CHECK(!ofdium::engine::detail::init_soft_mask_sampler(ident, false, nullptr, 0, 2, alpha2, bad));
+        const std::vector<uint8_t> short_alpha{1, 2, 3};
+        CHECK(!ofdium::engine::detail::init_soft_mask_sampler(ident, false, nullptr, 2, 2, short_alpha, bad));
+    }
     // 无效参数/缓冲/矩阵显式失败。
     CHECK(!mask_sample_transformed(0.5, 0.5, singular, nullptr, 2, 2, alpha2, sample));
     CHECK(!mask_sample_transformed(0.5, 0.5, ident, nullptr, 0, 2, alpha2, sample));
@@ -1607,6 +1727,204 @@ void test_generated_mask_cases()
     }
 }
 
+void test_generated_bilevel_image_cases()
+{
+    const int w = 17;
+    const int h = 5;
+    const size_t stride = (static_cast<size_t>(w) + 7u) / 8u;
+    std::vector<uint8_t> rows(stride * static_cast<size_t>(h), 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            if (((x + y) % 3) == 0) rows[static_cast<size_t>(y) * stride + static_cast<size_t>(x / 8)] |=
+                static_cast<uint8_t>(0x80u >> (x % 8));
+        }
+    }
+    auto image_pdf = [&](const std::string& color_space, bool predictor) {
+        std::string raw;
+        for (int y = 0; y < h; ++y) {
+            if (predictor) raw.push_back('\0');  // PNG filter type 0，供 Predictor 15 还原
+            raw.append(reinterpret_cast<const char*>(rows.data() + static_cast<size_t>(y) * stride), stride);
+        }
+        const std::string compressed = zlib_compress_string(raw);
+        std::string dict = "/Type /XObject /Subtype /Image /Width " + std::to_string(w) + " /Height " +
+                           std::to_string(h) + " /ColorSpace " + color_space +
+                           " /BitsPerComponent 1 /Filter /FlateDecode";
+        if (predictor) {
+            dict += " /DecodeParms << /Predictor 15 /Columns " + std::to_string(w) +
+                    " /Colors 1 /BitsPerComponent 1 >>";
+        }
+        return pdf_stream(dict, compressed);
+    };
+    auto expect_raw = [&](bool invert) {
+        std::vector<uint8_t> out;
+        for (int y = 0; y < h; ++y) {
+            out.push_back(0);
+            for (size_t i = 0; i < stride; ++i) {
+                uint8_t v = rows[static_cast<size_t>(y) * stride + i];
+                if (invert) v = static_cast<uint8_t>(~v);
+                if (i + 1 == stride) v &= static_cast<uint8_t>(0xFFu << (8 - (w % 8 == 0 ? 8 : w % 8)));
+                out.push_back(v);
+            }
+        }
+        return out;
+    };
+    const std::string content = "q 200 0 0 200 0 0 cm /Im0 Do Q\n";
+    // index 0=黑、1=白：打包位与 PNG 灰度位一致，不取反。
+    {
+        const std::string cs = "[/Indexed /DeviceRGB 1 <000000FFFFFF>]";
+        const CaptureResult r = capture_pdf(
+            "d56_bilevel_direct.pdf",
+            make_page_pdf("/XObject << /Im0 5 0 R >>", content, {image_pdf(cs, true)}).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.page.images.size() == 1);
+            if (r.page.images.size() == 1) {
+                const auto& img = r.page.images.front();
+                CHECK(img.format == "png");
+                CHECK(img.codec == "png-bilevel");
+                CHECK(is_png(img));
+                CHECK(img.width == w && img.height == h);
+                int pw = 0, ph = 0;
+                std::vector<uint8_t> raw;
+                CHECK(png_gray1_raw(img.bytes, pw, ph, raw));
+                CHECK(pw == w && ph == h);
+                CHECK(raw == expect_raw(false));
+            }
+            CHECK(has_warning(r.page, ofdium::model::reason::kImageReencoded));
+            CHECK(!has_warning(r.page, ofdium::model::reason::kColorConverted));
+            CHECK(r.page.fallback_reasons.empty());
+        }
+    }
+    // index 0=白、1=黑：需对每个像素位取反后输出 PNG 灰度位。
+    {
+        const std::string cs = "[/Indexed /DeviceRGB 1 <FFFFFF000000>]";
+        const CaptureResult r = capture_pdf(
+            "d56_bilevel_invert.pdf",
+            make_page_pdf("/XObject << /Im0 5 0 R >>", content, {image_pdf(cs, false)}).build());
+        CHECK(r.ok);
+        if (r.ok) {
+            CHECK(r.page.images.size() == 1);
+            if (r.page.images.size() == 1) {
+                const auto& img = r.page.images.front();
+                CHECK(img.codec == "png-bilevel");
+                int pw = 0, ph = 0;
+                std::vector<uint8_t> raw;
+                CHECK(png_gray1_raw(img.bytes, pw, ph, raw));
+                CHECK(pw == w && ph == h);
+                CHECK(raw == expect_raw(true));
+            }
+            CHECK(!has_warning(r.page, ofdium::model::reason::kColorConverted));
+        }
+    }
+    // DeviceGray 1-bit 默认 Decode [0 1]：0=黑、1=白，直接映射。
+    {
+        const CaptureResult r = capture_pdf(
+            "d56_bilevel_gray.pdf",
+            make_page_pdf("/XObject << /Im0 5 0 R >>", content, {image_pdf("/DeviceGray", false)}).build());
+        CHECK(r.ok);
+        if (r.ok && r.page.images.size() == 1) {
+            const auto& img = r.page.images.front();
+            CHECK(img.codec == "png-bilevel");
+            int pw = 0, ph = 0;
+            std::vector<uint8_t> raw;
+            CHECK(png_gray1_raw(img.bytes, pw, ph, raw));
+            CHECK(raw == expect_raw(false));
+        }
+    }
+    // 非黑白调色板不满足准入条件，必须回退通用路径并保留 COLOR_CONVERTED 告警。
+    {
+        const std::string cs = "[/Indexed /DeviceRGB 1 <FF00000000FF>]";
+        const CaptureResult r = capture_pdf(
+            "d56_bilevel_not_eligible.pdf",
+            make_page_pdf("/XObject << /Im0 5 0 R >>", content, {image_pdf(cs, false)}).build());
+        CHECK(r.ok);
+        if (r.ok && r.page.images.size() == 1) {
+            const auto& img = r.page.images.front();
+            CHECK(img.codec == "png-reencoded");
+            CHECK(has_warning(r.page, ofdium::model::reason::kColorConverted));
+        }
+    }
+    // D-57：CCITTFaxDecode 1-bit DeviceGray 快路径（8x1 G4 半白半黑行）。
+    {
+        const std::string fax_data("\x36\xC0", 2);
+        const std::string fax_obj = pdf_stream(
+            "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray "
+            "/BitsPerComponent 1 /Filter /CCITTFaxDecode "
+            "/DecodeParms << /K -1 /Columns 8 /Rows 1 >>",
+            fax_data);
+        const CaptureResult r = capture_pdf(
+            "d57_ccitt_gray.pdf",
+            make_page_pdf("/XObject << /Im0 5 0 R >>",
+                          "q 200 0 0 200 0 0 cm /Im0 Do Q\n", {fax_obj}).build());
+        CHECK(r.ok);
+        if (r.ok && r.page.images.size() == 1) {
+            const auto& img = r.page.images.front();
+            CHECK(img.format == "png");
+            CHECK(img.codec == "png-bilevel");
+            CHECK(is_png(img));
+            CHECK(img.width == 8 && img.height == 1);
+            int pw = 0, ph = 0;
+            std::vector<uint8_t> raw;
+            CHECK(png_gray1_raw(img.bytes, pw, ph, raw));
+            CHECK(pw == 8 && ph == 1);
+            CHECK(raw.size() == 2 && raw[0] == 0 && raw[1] == 0xF0);
+        }
+        CHECK(!has_warning(r.page, ofdium::model::reason::kColorConverted));
+    }
+    // D-58：Predictor 15 + 反色调色板复用原始 Flate 流为 PNG 索引色 IDAT（PLTE 白/黑）。
+    {
+        const std::string cs = "[/Indexed /DeviceRGB 1 <FFFFFF000000>]";
+        const CaptureResult r = capture_pdf(
+            "d58_flate_passthrough_indexed.pdf",
+            make_page_pdf("/XObject << /Im0 5 0 R >>", content, {image_pdf(cs, true)}).build());
+        CHECK(r.ok);
+        if (r.ok && r.page.images.size() == 1) {
+            const auto& img = r.page.images.front();
+            CHECK(img.codec == "png-bilevel");
+            CHECK(is_png(img));
+            int pw = 0, ph = 0;
+            std::vector<uint8_t> palette;
+            std::vector<uint8_t> raw;
+            CHECK(png_palette1_raw(img.bytes, pw, ph, palette, raw));
+            CHECK(pw == w && ph == h);
+            const std::vector<uint8_t> expect_palette = {0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00};
+            CHECK(palette == expect_palette);
+            std::vector<uint8_t> expect_forward;
+            for (int y = 0; y < h; ++y) {
+                expect_forward.push_back(0);
+                expect_forward.insert(expect_forward.end(), rows.data() + static_cast<size_t>(y) * stride,
+                                      rows.data() + static_cast<size_t>(y + 1) * stride);
+            }
+            // 原始流中的填充位为 0；末字节高 (w % 8) 位有效，其余位保持 0。
+            CHECK(raw == expect_forward);
+        }
+        CHECK(!has_warning(r.page, ofdium::model::reason::kColorConverted));
+    }
+    // D-57：BlackIs1 true 时 MuPDF fax 输出位取反，快路径保持与通用路径一致（直接映射输出位）。
+    {
+        const std::string fax_data("\x36\xC0", 2);
+        const std::string fax_obj = pdf_stream(
+            "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray "
+            "/BitsPerComponent 1 /Filter /CCITTFaxDecode "
+            "/DecodeParms << /K -1 /Columns 8 /Rows 1 /BlackIs1 true >>",
+            fax_data);
+        const CaptureResult r = capture_pdf(
+            "d57_ccitt_gray_black_is_1.pdf",
+            make_page_pdf("/XObject << /Im0 5 0 R >>",
+                          "q 200 0 0 200 0 0 cm /Im0 Do Q\n", {fax_obj}).build());
+        CHECK(r.ok);
+        if (r.ok && r.page.images.size() == 1) {
+            const auto& img = r.page.images.front();
+            CHECK(img.codec == "png-bilevel");
+            int pw = 0, ph = 0;
+            std::vector<uint8_t> raw;
+            CHECK(png_gray1_raw(img.bytes, pw, ph, raw));
+            CHECK(pw == 8 && ph == 1);
+            CHECK(raw.size() == 2 && raw[0] == 0 && raw[1] == 0x0F);
+        }
+    }
+}
+
 void test_links_interface_reuse()
 {
     ofdium::engine::EngineError err;
@@ -1657,6 +1975,7 @@ int main()
     test_generated_axial_shading_cases();
     test_generated_path_stroke_cases();
     test_generated_mask_cases();
+    test_generated_bilevel_image_cases();
     test_links_interface_reuse();
     test_images_and_masks();
     test_fonts();

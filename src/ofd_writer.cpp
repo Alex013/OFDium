@@ -8,6 +8,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -43,7 +44,21 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-std::string fmt_num(double v, int decimals = 4)
+inline void append_int(std::string& out, int v)
+{
+    char buf[24];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    out.append(buf, static_cast<size_t>(res.ptr - buf));
+}
+
+inline void append_uint(std::string& out, unsigned int v)
+{
+    char buf[24];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    out.append(buf, static_cast<size_t>(res.ptr - buf));
+}
+
+inline void append_num(std::string& out, double v, int decimals = 4)
 {
     if (!std::isfinite(v)) {
         throw WriterInvalidDataError("non-finite geometry value in OFD output");
@@ -52,16 +67,51 @@ std::string fmt_num(double v, int decimals = 4)
     char buf[64];
     const int n = std::snprintf(buf, sizeof(buf), "%.*f", decimals, v);
     if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) {
-        // 极端有限值超出定点格式化缓冲：不得截断为错误坐标。
         throw WriterInvalidDataError("geometry value out of range for OFD output");
     }
-    std::string s(buf);
-    if (s.find('.') != std::string::npos) {
-        while (!s.empty() && s.back() == '0') s.pop_back();
-        if (!s.empty() && s.back() == '.') s.pop_back();
+    size_t len = static_cast<size_t>(n);
+    bool has_dot = false;
+    for (size_t i = 0; i < len; ++i) {
+        if (buf[i] == '.') {
+            has_dot = true;
+            break;
+        }
     }
-    if (s == "-0") s = "0";
+    if (has_dot) {
+        while (len > 0 && buf[len - 1] == '0') --len;
+        if (len > 0 && buf[len - 1] == '.') --len;
+    }
+    if (len == 2 && buf[0] == '-' && buf[1] == '0') {
+        out.push_back('0');
+        return;
+    }
+    out.append(buf, len);
+}
+
+std::string fmt_num(double v, int decimals = 4)
+{
+    std::string s;
+    append_num(s, v, decimals);
     return s;
+}
+
+inline void append_alpha(std::string& out, double alpha)
+{
+    long n = std::lround(alpha * 255.0);
+    if (n < 0) n = 0;
+    if (n > 255) n = 255;
+    char buf[16];
+    const int len = std::snprintf(buf, sizeof(buf), "%ld", n);
+    if (len > 0) out.append(buf, static_cast<size_t>(len));
+}
+
+inline void append_rgb(std::string& out, const Rgb& c)
+{
+    append_uint(out, c.r);
+    out.push_back(' ');
+    append_uint(out, c.g);
+    out.push_back(' ');
+    append_uint(out, c.b);
 }
 
 std::string xml_escape(const std::string& s)
@@ -268,6 +318,7 @@ void append_utf8(std::string& out, uint32_t cp)
 std::string make_text_code(const TextOp& item)
 {
     std::string out;
+    out.reserve(item.glyphs.size());
     for (const Glyph& g : item.glyphs) {
         const int cp = g.ucs;
         // 无效 Unicode 码点（负值、代理项、超出范围）与旧行为一致替换为 '?'。
@@ -306,12 +357,6 @@ std::string make_text_code(const TextOp& item)
         }
     }
     return out;
-}
-
-std::string rgb_value(const Rgb& c)
-{
-    return std::to_string(static_cast<int>(c.r)) + " " + std::to_string(static_cast<int>(c.g)) + " " +
-           std::to_string(static_cast<int>(c.b));
 }
 
 // 实际绘制的字形引用（每项一个字形，可能覆盖多个 TextCode 字符）。
@@ -357,21 +402,23 @@ bool needs_cg_transform(const std::vector<DrawGlyph>& draws)
 std::string cg_transform_xml(const std::vector<DrawGlyph>& draws, bool force)
 {
     if (!force && !needs_cg_transform(draws)) return {};
-    std::string out;
     for (const DrawGlyph& d : draws) {
-        if (d.gid < 0) return {};  // 不可靠 GID 时不写变换，交由字体 cmap 回退
+        if (d.gid < 0) return {};  // 不可信 GID 时不写变换，交由字体 cmap 回退
     }
+    std::string out;
     size_t i = 0;
     while (i < draws.size()) {
         if (draws[i].char_count != 1) {
-            // 多字符 -> 单字形（连字）。
-            out += "<ofd:CGTransform CodePosition=\"" + std::to_string(draws[i].char_index) +
-                   "\" CodeCount=\"" + std::to_string(draws[i].char_count) + "\" GlyphCount=\"1\"><ofd:Glyphs>" +
-                   std::to_string(draws[i].gid) + "</ofd:Glyphs></ofd:CGTransform>";
+            out += "<ofd:CGTransform CodePosition=\"";
+            append_int(out, draws[i].char_index);
+            out += "\" CodeCount=\"";
+            append_int(out, draws[i].char_count);
+            out += "\" GlyphCount=\"1\"><ofd:Glyphs>";
+            append_int(out, draws[i].gid);
+            out += "</ofd:Glyphs></ofd:CGTransform>";
             ++i;
             continue;
         }
-        // 合并连续的一对一映射，减少 XML 体积并兼容只按整段映射解析的阅读器。
         const int start = draws[i].char_index;
         std::string gids;
         int codes = 0;
@@ -379,25 +426,21 @@ std::string cg_transform_xml(const std::vector<DrawGlyph>& draws, bool force)
         int expect = start;
         while (i < draws.size() && draws[i].char_count == 1 && draws[i].char_index == expect) {
             if (glyphs > 0) gids += ' ';
-            gids += std::to_string(draws[i].gid);
+            append_int(gids, draws[i].gid);
             codes++;
             glyphs++;
             expect++;
             ++i;
         }
-        out += "<ofd:CGTransform CodePosition=\"" + std::to_string(start) + "\" CodeCount=\"" +
-               std::to_string(codes) + "\" GlyphCount=\"" + std::to_string(glyphs) + "\"><ofd:Glyphs>" + gids +
-               "</ofd:Glyphs></ofd:CGTransform>";
+        out += "<ofd:CGTransform CodePosition=\"";
+        append_int(out, start);
+        out += "\" CodeCount=\"";
+        append_int(out, codes);
+        out += "\" GlyphCount=\"";
+        append_int(out, glyphs);
+        out += "\"><ofd:Glyphs>" + gids + "</ofd:Glyphs></ofd:CGTransform>";
     }
     return out;
-}
-
-std::string alpha_value(double alpha)
-{
-    long n = std::lround(alpha * 255.0);
-    if (n < 0) n = 0;
-    if (n > 255) n = 255;
-    return std::to_string(n);
 }
 
 const char* cap_string(int cap)
@@ -458,42 +501,53 @@ BoxMm box_from_bbox(const double bbox[4], double pad_mm)
     return b;
 }
 
-std::string box_string(const BoxMm& b)
+void append_box(std::string& out, const BoxMm& b)
 {
-    return fmt_num(b.x) + " " + fmt_num(b.y) + " " + fmt_num(b.w) + " " + fmt_num(b.h);
+    append_num(out, b.x);
+    out.push_back(' ');
+    append_num(out, b.y);
+    out.push_back(' ');
+    append_num(out, b.w);
+    out.push_back(' ');
+    append_num(out, b.h);
 }
 
-std::string abbreviated_commands(const std::vector<PathCmd>& cmds, double origin_x_mm, double origin_y_mm)
+void append_abbreviated(std::string& out, const std::vector<PathCmd>& cmds, double origin_x_mm,
+                        double origin_y_mm)
 {
-    std::string out;
+    bool first = true;
     for (const PathCmd& c : cmds) {
-        if (!out.empty()) out += ' ';
-        out += c.op;
+        if (!first) out.push_back(' ');
+        first = false;
+        out.push_back(c.op);
         for (int i = 0; i < c.n; ++i) {
-            out += ' ';
-            out += fmt_num(c.p[i] - ((i % 2) == 1 ? origin_y_mm : origin_x_mm));
+            out.push_back(' ');
+            append_num(out, c.p[i] - ((i % 2) == 1 ? origin_y_mm : origin_x_mm));
         }
     }
-    return out;
 }
 
-std::string stroke_style_attrs(const StrokeStyle& style)
+void append_stroke_style(std::string& out, const StrokeStyle& style)
 {
-    std::string attrs;
-    attrs += " LineWidth=\"" + fmt_num(style.line_width) + "\"";
-    attrs += " Cap=\"" + std::string(cap_string(style.cap)) + "\"";
-    attrs += " Join=\"" + std::string(join_string(style.join)) + "\"";
-    attrs += " MiterLimit=\"" + fmt_num(style.miter) + "\"";
+    out += " LineWidth=\"";
+    append_num(out, style.line_width);
+    out += "\" Cap=\"";
+    out += cap_string(style.cap);
+    out += "\" Join=\"";
+    out += join_string(style.join);
+    out += "\" MiterLimit=\"";
+    append_num(out, style.miter);
+    out.push_back('"');
     if (!style.dashes.empty()) {
-        std::string dashes;
+        out += " DashPattern=\"";
         for (size_t i = 0; i < style.dashes.size(); ++i) {
-            if (i > 0) dashes += ' ';
-            dashes += fmt_num(style.dashes[i]);
+            if (i > 0) out.push_back(' ');
+            append_num(out, style.dashes[i]);
         }
-        attrs += " DashPattern=\"" + dashes + "\"";
-        attrs += " DashOffset=\"" + fmt_num(style.dash_phase) + "\"";
+        out += "\" DashOffset=\"";
+        append_num(out, style.dash_phase);
+        out.push_back('"');
     }
-    return attrs;
 }
 
 // 裁剪节点合法性：空路径、退化/非有限包围盒、非有限或非法路径命令一律显式拒绝。
@@ -537,22 +591,27 @@ void append_clip_xml(std::string& out, const ClipPath& cp, const BoxMm& obj_box)
     const double cy1 = cp.bbox[3];
     const double pbx = cx0 - obj_box.x;
     const double pby = cy0 - obj_box.y;
-    const std::string ad = abbreviated_commands(cp.cmds, cx0, cy0);
-    // OFDRW 对 Area/Path 的 Boundary 偏移处理有偏差；改用规范允许的 Area@CTM 做平移，
-    // Path 自身 Boundary 归零，zc310 与 OFDRW 均可正确渲染。
-    out += "<ofd:Clip><ofd:Area CTM=\"1 0 0 1 " + fmt_num(pbx) + " " + fmt_num(pby) +
-           "\"><ofd:Path Boundary=\"0 0 " + fmt_num(cx1 - cx0) + " " + fmt_num(cy1 - cy0) +
-           "\" Stroke=\"false\" Fill=\"true\" Rule=\"" + (cp.even_odd ? "Even-Odd" : "NonZero") +
-           "\"><ofd:AbbreviatedData>" + ad + "</ofd:AbbreviatedData></ofd:Path></ofd:Area></ofd:Clip>";
+    out += "<ofd:Clip><ofd:Area CTM=\"1 0 0 1 ";
+    append_num(out, pbx);
+    out.push_back(' ');
+    append_num(out, pby);
+    out += "\"><ofd:Path Boundary=\"0 0 ";
+    append_num(out, cx1 - cx0);
+    out.push_back(' ');
+    append_num(out, cy1 - cy0);
+    out += "\" Stroke=\"false\" Fill=\"true\" Rule=\"";
+    out += cp.even_odd ? "Even-Odd" : "NonZero";
+    out += "\"><ofd:AbbreviatedData>";
+    append_abbreviated(out, cp.cmds, cx0, cy0);
+    out += "</ofd:AbbreviatedData></ofd:Path></ofd:Area></ofd:Clip>";
 }
 
-std::string clips_xml(const PageIR& page, int clip_set, const BoxMm& obj_box)
+void append_clips_xml(std::string& out, const PageIR& page, int clip_set, const BoxMm& obj_box)
 {
-    if (clip_set == -1) return {};
+    if (clip_set == -1) return;
     if (clip_set < -1 || static_cast<size_t>(clip_set) >= page.clip_sets.size()) {
         throw WriterInvalidDataError("invalid clip set index");
     }
-    // 沿 parent 链由内向外收集，再逆序输出为外到内；父索引严格更小保证迭代终止，不使用递归。
     std::vector<const ClipNode*> chain;
     int index = clip_set;
     while (index >= 0) {
@@ -569,15 +628,202 @@ std::string clips_xml(const PageIR& page, int clip_set, const BoxMm& obj_box)
         }
         index = node.parent;
     }
-    std::string out;
+    out += "<ofd:Clips TransFlag=\"false\">";
     for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
         const ClipPath& cp = (*it)->path;
         if (!valid_clip_path(cp)) throw WriterInvalidDataError("invalid clip path");
-        if (out.empty()) out = "<ofd:Clips TransFlag=\"false\">";
         append_clip_xml(out, cp, obj_box);
     }
-    if (!out.empty()) out += "</ofd:Clips>";
-    return out;
+    out += "</ofd:Clips>";
+}
+
+// ---------- 页面写出预检（D-57） ----------
+// 仅做与 page_xml 等价的数值/裁剪/结构校验，不构造 XML/不哈希资源/不分配输出字符串；
+// 用于 pipeline AUTO 回退前确认本页可写出，避免预检阶段完整序列化一遍再在 add_page 重复序列化。
+inline void validate_output_number(double v, int decimals = 4)
+{
+    if (!std::isfinite(v)) {
+        throw WriterInvalidDataError("non-finite geometry value in OFD output");
+    }
+    if (std::fabs(v) < 5e-7) v = 0.0;
+    // 常规坐标远小于该阈值；仅在极端有限值可能触及 fmt_num 的 64 字节缓冲上限时才精确格式化。
+    if (std::fabs(v) < 1e40) return;
+    char buf[64];
+    const int n = std::snprintf(buf, sizeof(buf), "%.*f", decimals, v);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) {
+        throw WriterInvalidDataError("geometry value out of range for OFD output");
+    }
+}
+
+void validate_clip_reference(const PageIR& page, int clip_set)
+{
+    if (clip_set == -1) return;
+    if (clip_set < -1 || static_cast<size_t>(clip_set) >= page.clip_sets.size()) {
+        throw WriterInvalidDataError("invalid clip set index");
+    }
+    // validate_clip_nodes 已确保所有节点父链合法；此处仍确认引用节点有效，与 clips_xml 一致。
+    const ClipNode& node = page.clip_sets[static_cast<size_t>(clip_set)];
+    if (node.parent < -1 || (node.parent >= 0 && node.parent >= clip_set)) {
+        throw WriterInvalidDataError("invalid clip parent index");
+    }
+    if (!valid_clip_path(node.path)) throw WriterInvalidDataError("invalid clip path");
+}
+
+void validate_stroke_style(const StrokeStyle& style)
+{
+    validate_output_number(style.line_width);
+    validate_output_number(style.miter);
+    validate_output_number(style.dash_phase);
+    for (double dash : style.dashes) validate_output_number(dash);
+}
+
+void validate_path_commands(const std::vector<PathCmd>& cmds, double origin_x, double origin_y)
+{
+    for (const PathCmd& c : cmds) {
+        if (c.op != 'M' && c.op != 'L' && c.op != 'B' && c.op != 'C') {
+            throw WriterInvalidDataError("invalid path command in OFD output");
+        }
+        if (c.n < 0 || c.n > 6) {
+            throw WriterInvalidDataError("invalid path command in OFD output");
+        }
+        for (int i = 0; i < c.n; ++i) {
+            validate_output_number(c.p[i] - ((i % 2) == 1 ? origin_y : origin_x));
+        }
+    }
+}
+
+void validate_page_for_write(const PageIR& page)
+{
+    validate_clip_nodes(page);
+    const double pw = page.width_mm > 0.0 ? page.width_mm : 210.0;
+    const double ph = page.height_mm > 0.0 ? page.height_mm : 297.0;
+    validate_output_number(pw);
+    validate_output_number(ph);
+
+    for (const OpRef& ref : page.z_order) {
+        if (ref.kind == OpKind::Path) {
+            if (ref.index >= page.paths.size()) continue;
+            const PathOp& p = page.paths[ref.index];
+            if (p.cmds.empty()) continue;
+            const BoxMm box = box_from_bbox(p.bbox, 0.2);
+            validate_output_number(box.x);
+            validate_output_number(box.y);
+            validate_output_number(box.w);
+            validate_output_number(box.h);
+            if (p.stroke) validate_stroke_style(p.stroke_style);
+            validate_clip_reference(page, p.clip_set);
+            validate_path_commands(p.cmds, box.x, box.y);
+        }
+        else if (ref.kind == OpKind::Text) {
+            if (ref.index >= page.texts.size()) continue;
+            const TextOp& t = page.texts[ref.index];
+            if (t.glyphs.empty()) continue;
+            const std::vector<DrawGlyph> draws = collect_draw_glyphs(t);
+            if (draws.empty()) continue;
+            const BoxMm box = box_from_bbox(t.bbox, 0.25);
+            validate_output_number(box.x);
+            validate_output_number(box.y);
+            validate_output_number(box.w);
+            validate_output_number(box.h);
+            validate_output_number(t.size);
+            validate_output_number(t.dir_x);
+            validate_output_number(t.dir_y);
+            if (t.stroke) validate_stroke_style(t.stroke_style);
+            validate_clip_reference(page, t.clip_set);
+            const bool rotated = !(t.dir_x > 0.9999 && std::fabs(t.dir_y) < 0.0001);
+            const bool use_ctm = rotated || t.mirrored;
+            const double ux = t.dir_x;
+            const double uy = t.dir_y;
+            const double vx = -uy;
+            const double vy = ux;
+            const double ycol_x = t.mirrored ? -vx : vx;
+            const double ycol_y = t.mirrored ? -vy : vy;
+            const double g0x = draws[0].glyph->ox;
+            const double g0y = draws[0].glyph->oy;
+            if (use_ctm) {
+                const double y0_local = t.size > 0.0 ? t.size : 1.0;
+                const double p0x = g0x - box.x;
+                const double p0y = g0y - box.y;
+                validate_output_number(ux);
+                validate_output_number(uy);
+                validate_output_number(ycol_x);
+                validate_output_number(ycol_y);
+                validate_output_number(p0x - y0_local * ycol_x);
+                validate_output_number(p0y - y0_local * ycol_y);
+                validate_output_number(y0_local);
+                for (size_t i = 1; i < draws.size(); ++i) {
+                    const double rx = draws[i].glyph->ox - draws[i - 1].glyph->ox;
+                    const double ry = draws[i].glyph->oy - draws[i - 1].glyph->oy;
+                    validate_output_number(rx * ux + ry * uy);
+                    validate_output_number(rx * ycol_x + ry * ycol_y);
+                }
+            }
+            else {
+                validate_output_number(g0x - box.x);
+                validate_output_number(g0y - box.y);
+                for (size_t i = 1; i < draws.size(); ++i) {
+                    validate_output_number(draws[i].glyph->ox - draws[i - 1].glyph->ox);
+                    validate_output_number(draws[i].glyph->oy - draws[i - 1].glyph->oy);
+                }
+            }
+        }
+        else if (ref.kind == OpKind::Image) {
+            if (ref.index >= page.images.size()) continue;
+            const ImageOp& img = page.images[ref.index];
+            const double x0 = img.rect[0];
+            const double y0 = img.rect[1];
+            const double w = std::max(img.rect[2] - img.rect[0], 0.02);
+            const double h = std::max(img.rect[3] - img.rect[1], 0.02);
+            double a = img.matrix[0];
+            double b = img.matrix[1];
+            double c = img.matrix[2];
+            double d = img.matrix[3];
+            double e = img.matrix[4];
+            double f = img.matrix[5];
+            if (a == 0.0 && b == 0.0 && c == 0.0 && d == 0.0 && e == 0.0 && f == 0.0) {
+                a = w;
+                d = h;
+                e = x0;
+                f = y0;
+            }
+            validate_output_number(x0);
+            validate_output_number(y0);
+            validate_output_number(w);
+            validate_output_number(h);
+            validate_output_number(a);
+            validate_output_number(b);
+            validate_output_number(c);
+            validate_output_number(d);
+            validate_output_number(e - x0);
+            validate_output_number(f - y0);
+            validate_clip_reference(page, img.clip_set);
+        }
+        else if (ref.kind == OpKind::Shading) {
+            if (ref.index >= page.shadings.size()) continue;
+            const ShadingOp& sh = page.shadings[ref.index];
+            const Gradient& g = sh.gradient;
+            if (g.radial) {
+                validate_output_number(g.start[0]);
+                validate_output_number(g.start[1]);
+                validate_output_number(g.start_radius);
+                if (g.eccentricity > 1e-9) {
+                    validate_output_number(g.eccentricity, 6);
+                    validate_output_number(g.angle, 4);
+                }
+                validate_output_number(g.end[0]);
+                validate_output_number(g.end[1]);
+                validate_output_number(g.end_radius);
+            }
+            else {
+                validate_output_number(g.start[0]);
+                validate_output_number(g.start[1]);
+                validate_output_number(g.end[0]);
+                validate_output_number(g.end[1]);
+            }
+            for (const ColorStop& stop : g.stops) validate_output_number(stop.position);
+            validate_clip_reference(page, sh.clip_set);
+        }
+    }
 }
 
 // ---------- zlib raw DEFLATE 与 ZIP ----------
@@ -1190,22 +1436,38 @@ std::string Builder::page_xml(const PageIR& page)
             if (p.cmds.empty()) continue;
             const BoxMm box = box_from_bbox(p.bbox, 0.2);
             const int id = alloc_id();
-            std::string obj = "<ofd:PathObject ID=\"" + std::to_string(id) + "\" Boundary=\"" + box_string(box) +
-                              "\" Stroke=\"" + (p.stroke ? "true" : "false") + "\" Fill=\"" +
-                              (p.fill ? "true" : "false") + "\"";
+            objects += "<ofd:PathObject ID=\"";
+            append_int(objects, id);
+            objects += "\" Boundary=\"";
+            append_box(objects, box);
+            objects += "\" Stroke=\"";
+            objects += p.stroke ? "true" : "false";
+            objects += "\" Fill=\"";
+            objects += p.fill ? "true" : "false";
+            objects.push_back('"');
             if (p.fill) {
-                obj += " Rule=\"" + std::string(p.even_odd ? "Even-Odd" : "NonZero") + "\"";
+                objects += " Rule=\"";
+                objects += p.even_odd ? "Even-Odd" : "NonZero";
+                objects.push_back('"');
             }
+            if (p.stroke) append_stroke_style(objects, p.stroke_style);
+            objects += " Alpha=\"";
+            append_alpha(objects, p.alpha);
+            objects += "\">";
+            append_clips_xml(objects, page, p.clip_set, box);
             if (p.stroke) {
-                obj += stroke_style_attrs(p.stroke_style);
+                objects += "<ofd:StrokeColor Value=\"";
+                append_rgb(objects, p.color);
+                objects += "\"/>";
             }
-            obj += " Alpha=\"" + alpha_value(p.alpha) + "\">";
-            obj += clips_xml(page, p.clip_set, box);
-            if (p.stroke) obj += "<ofd:StrokeColor Value=\"" + rgb_value(p.color) + "\"/>";
-            if (p.fill) obj += "<ofd:FillColor Value=\"" + rgb_value(p.color) + "\"/>";
-            obj += "<ofd:AbbreviatedData>" + abbreviated_commands(p.cmds, box.x, box.y) +
-                   "</ofd:AbbreviatedData></ofd:PathObject>";
-            objects += obj;
+            if (p.fill) {
+                objects += "<ofd:FillColor Value=\"";
+                append_rgb(objects, p.color);
+                objects += "\"/>";
+            }
+            objects += "<ofd:AbbreviatedData>";
+            append_abbreviated(objects, p.cmds, box.x, box.y);
+            objects += "</ofd:AbbreviatedData></ofd:PathObject>";
         }
         else if (ref.kind == OpKind::Text) {
             if (ref.index >= page.texts.size()) continue;
@@ -1229,7 +1491,6 @@ std::string Builder::page_xml(const PageIR& page)
             const double uy = t.dir_y;
             const double vx = -uy;
             const double vy = ux;
-            // 镜像/反射文字：字形垂直方向（局部 y 轴）与正常相反，用 CTM 表达反射。
             const double ycol_x = t.mirrored ? -vx : vx;
             const double ycol_y = t.mirrored ? -vy : vy;
             const double g0x = draws[0].glyph->ox;
@@ -1240,8 +1501,19 @@ std::string Builder::page_xml(const PageIR& page)
                 const double p0y = g0y - box.y;
                 const double tx = p0x - y0_local * ycol_x;
                 const double ty = p0y - y0_local * ycol_y;
-                ctm_attr = " CTM=\"" + fmt_num(ux) + " " + fmt_num(uy) + " " + fmt_num(ycol_x) + " " +
-                           fmt_num(ycol_y) + " " + fmt_num(tx) + " " + fmt_num(ty) + "\"";
+                ctm_attr = " CTM=\"";
+                append_num(ctm_attr, ux);
+                ctm_attr.push_back(' ');
+                append_num(ctm_attr, uy);
+                ctm_attr.push_back(' ');
+                append_num(ctm_attr, ycol_x);
+                ctm_attr.push_back(' ');
+                append_num(ctm_attr, ycol_y);
+                ctm_attr.push_back(' ');
+                append_num(ctm_attr, tx);
+                ctm_attr.push_back(' ');
+                append_num(ctm_attr, ty);
+                ctm_attr.push_back('"');
                 first_x = 0.0;
                 first_y = y0_local;
                 for (size_t i = 1; i < draws.size(); ++i) {
@@ -1253,8 +1525,8 @@ std::string Builder::page_xml(const PageIR& page)
                         dx += ' ';
                         dy += ' ';
                     }
-                    dx += fmt_num(dxi);
-                    dy += fmt_num(dyi);
+                    append_num(dx, dxi);
+                    append_num(dy, dyi);
                     if (std::fabs(dyi) > 0.001) any_dy = true;
                 }
             }
@@ -1268,34 +1540,63 @@ std::string Builder::page_xml(const PageIR& page)
                         dx += ' ';
                         dy += ' ';
                     }
-                    dx += fmt_num(dxi);
-                    dy += fmt_num(dyi);
+                    append_num(dx, dxi);
+                    append_num(dy, dyi);
                     if (std::fabs(dyi) > 0.001) any_dy = true;
                 }
             }
-            std::string obj = "<ofd:TextObject ID=\"" + std::to_string(id) + "\" Boundary=\"" + box_string(box) +
-                              "\"" + ctm_attr + " Font=\"" + std::to_string(font_id) + "\" Size=\"" +
-                              fmt_num(t.size) + "\" Stroke=\"" + (t.stroke ? "true" : "false") + "\" Fill=\"" +
-                              (t.fill ? "true" : "false") + "\"";
-            if (t.vertical) {
-                obj += " ReadDirection=\"90\"";
+            objects += "<ofd:TextObject ID=\"";
+            append_int(objects, id);
+            objects += "\" Boundary=\"";
+            append_box(objects, box);
+            objects += "\"";
+            objects += ctm_attr;
+            objects += " Font=\"";
+            append_int(objects, font_id);
+            objects += "\" Size=\"";
+            append_num(objects, t.size);
+            objects += "\" Stroke=\"";
+            objects += t.stroke ? "true" : "false";
+            objects += "\" Fill=\"";
+            objects += t.fill ? "true" : "false";
+            objects.push_back('"');
+            if (t.vertical) objects += " ReadDirection=\"90\"";
+            if (t.stroke) append_stroke_style(objects, t.stroke_style);
+            objects += " Alpha=\"";
+            append_alpha(objects, t.alpha);
+            objects += "\">";
+            append_clips_xml(objects, page, t.clip_set, box);
+            if (t.fill) {
+                objects += "<ofd:FillColor Value=\"";
+                append_rgb(objects, t.color);
+                objects += "\"/>";
             }
             if (t.stroke) {
-                obj += stroke_style_attrs(t.stroke_style);
+                objects += "<ofd:StrokeColor Value=\"";
+                append_rgb(objects, t.color);
+                objects += "\"/>";
             }
-            obj += " Alpha=\"" + alpha_value(t.alpha) + "\">";
-            obj += clips_xml(page, t.clip_set, box);
-            if (t.fill) obj += "<ofd:FillColor Value=\"" + rgb_value(t.color) + "\"/>";
-            if (t.stroke) obj += "<ofd:StrokeColor Value=\"" + rgb_value(t.color) + "\"/>";
-            // 只有内嵌/替换字体才写 CGTransform（GID 来自字体程序本身，系统引用不保证一致）。
-            if (t.embedded != nullptr) obj += cg_transform_xml(draws, t.force_cgtransform);
-            obj += "<ofd:TextCode X=\"" + fmt_num(first_x) + "\" Y=\"" + fmt_num(first_y) + "\"";
+            if (t.embedded != nullptr) objects += cg_transform_xml(draws, t.force_cgtransform);
+            objects += "<ofd:TextCode X=\"";
+            append_num(objects, first_x);
+            objects += "\" Y=\"";
+            append_num(objects, first_y);
+            objects.push_back('"');
             if (draws.size() > 1) {
-                if (!t.vertical) obj += " DeltaX=\"" + dx + "\"";
-                if (any_dy) obj += " DeltaY=\"" + dy + "\"";
+                if (!t.vertical) {
+                    objects += " DeltaX=\"";
+                    objects += dx;
+                    objects.push_back('"');
+                }
+                if (any_dy) {
+                    objects += " DeltaY=\"";
+                    objects += dy;
+                    objects.push_back('"');
+                }
             }
-            obj += ">" + make_text_code(t) + "</ofd:TextCode></ofd:TextObject>";
-            objects += obj;
+            objects.push_back('>');
+            objects += make_text_code(t);
+            objects += "</ofd:TextCode></ofd:TextObject>";
         }
         else if (ref.kind == OpKind::Image) {
             if (ref.index >= page.images.size()) continue;
@@ -1313,69 +1614,136 @@ std::string Builder::page_xml(const PageIR& page)
             double e = img.matrix[4];
             double f = img.matrix[5];
             if (a == 0.0 && b == 0.0 && c == 0.0 && d == 0.0 && e == 0.0 && f == 0.0) {
-                // 未显式提供 matrix 的简单图片（例如整页 raster）：等价于轴对齐放置。
                 a = w;
                 d = h;
                 e = x0;
                 f = y0;
             }
-            const std::string ctm = fmt_num(a) + " " + fmt_num(b) + " " + fmt_num(c) + " " + fmt_num(d) + " " +
-                                    fmt_num(e - x0) + " " + fmt_num(f - y0);
             const BoxMm ibox{x0, y0, w, h};
-            const std::string img_clips = clips_xml(page, img.clip_set, ibox);
-            std::string obj = "<ofd:ImageObject ID=\"" + std::to_string(id) + "\" Boundary=\"" + fmt_num(x0) +
-                              " " + fmt_num(y0) + " " + fmt_num(w) + " " + fmt_num(h) + "\" CTM=\"" + ctm +
-                              "\" ResourceID=\"" + std::to_string(img_id) + "\" Alpha=\"" + alpha_value(img.alpha) +
-                              "\"";
-            if (img_clips.empty()) {
-                obj += "/>";
+            objects += "<ofd:ImageObject ID=\"";
+            append_int(objects, id);
+            objects += "\" Boundary=\"";
+            append_num(objects, x0);
+            objects.push_back(' ');
+            append_num(objects, y0);
+            objects.push_back(' ');
+            append_num(objects, w);
+            objects.push_back(' ');
+            append_num(objects, h);
+            objects += "\" CTM=\"";
+            append_num(objects, a);
+            objects.push_back(' ');
+            append_num(objects, b);
+            objects.push_back(' ');
+            append_num(objects, c);
+            objects.push_back(' ');
+            append_num(objects, d);
+            objects.push_back(' ');
+            append_num(objects, e - x0);
+            objects.push_back(' ');
+            append_num(objects, f - y0);
+            objects += "\" ResourceID=\"";
+            append_int(objects, img_id);
+            objects += "\" Alpha=\"";
+            append_alpha(objects, img.alpha);
+            objects.push_back('"');
+            if (img.clip_set == -1) {
+                objects += "/>";
             }
             else {
-                obj += ">" + img_clips + "</ofd:ImageObject>";
+                objects.push_back('>');
+                append_clips_xml(objects, page, img.clip_set, ibox);
+                objects += "</ofd:ImageObject>";
             }
-            objects += obj;
         }
         else if (ref.kind == OpKind::Shading) {
             if (ref.index >= page.shadings.size()) continue;
             const ShadingOp& sh = page.shadings[ref.index];
             const int id = alloc_id();
             const BoxMm page_box{0.0, 0.0, pw, ph};
-            std::string shd;
-            if (sh.gradient.radial) {
-                shd = "<ofd:RadialShd StartPoint=\"" + fmt_num(sh.gradient.start[0]) + " " +
-                      fmt_num(sh.gradient.start[1]) + "\" StartRadius=\"" + fmt_num(sh.gradient.start_radius);
-                if (sh.gradient.eccentricity > 1e-9) {
-                    shd += "\" Eccentricity=\"" + fmt_num(sh.gradient.eccentricity, 6) + "\" Angle=\"" +
-                           fmt_num(sh.gradient.angle, 4);
+            objects += "<ofd:PathObject ID=\"";
+            append_int(objects, id);
+            objects += "\" Boundary=\"0 0 ";
+            append_num(objects, pw);
+            objects.push_back(' ');
+            append_num(objects, ph);
+            objects += "\" Stroke=\"false\" Fill=\"true\" Rule=\"NonZero\" Alpha=\"";
+            append_alpha(objects, sh.alpha);
+            objects += "\">";
+            append_clips_xml(objects, page, sh.clip_set, page_box);
+            objects += "<ofd:FillColor>";
+            const Gradient& g = sh.gradient;
+            if (g.radial) {
+                objects += "<ofd:RadialShd StartPoint=\"";
+                append_num(objects, g.start[0]);
+                objects.push_back(' ');
+                append_num(objects, g.start[1]);
+                objects += "\" StartRadius=\"";
+                append_num(objects, g.start_radius);
+                if (g.eccentricity > 1e-9) {
+                    objects += "\" Eccentricity=\"";
+                    append_num(objects, g.eccentricity, 6);
+                    objects += "\" Angle=\"";
+                    append_num(objects, g.angle, 4);
                 }
-                shd += "\" EndPoint=\"" + fmt_num(sh.gradient.end[0]) + " " + fmt_num(sh.gradient.end[1]) +
-                       "\" EndRadius=\"" + fmt_num(sh.gradient.end_radius) + "\" Extend=\"" +
-                       std::to_string(sh.gradient.extend) + "\">";
+                objects += "\" EndPoint=\"";
+                append_num(objects, g.end[0]);
+                objects.push_back(' ');
+                append_num(objects, g.end[1]);
+                objects += "\" EndRadius=\"";
+                append_num(objects, g.end_radius);
+                objects += "\" Extend=\"";
+                append_int(objects, g.extend);
+                objects += "\">";
             }
             else {
-                shd = "<ofd:AxialShd StartPoint=\"" + fmt_num(sh.gradient.start[0]) + " " +
-                      fmt_num(sh.gradient.start[1]) + "\" EndPoint=\"" + fmt_num(sh.gradient.end[0]) + " " +
-                      fmt_num(sh.gradient.end[1]) + "\" Extend=\"" + std::to_string(sh.gradient.extend) + "\">";
+                objects += "<ofd:AxialShd StartPoint=\"";
+                append_num(objects, g.start[0]);
+                objects.push_back(' ');
+                append_num(objects, g.start[1]);
+                objects += "\" EndPoint=\"";
+                append_num(objects, g.end[0]);
+                objects.push_back(' ');
+                append_num(objects, g.end[1]);
+                objects += "\" Extend=\"";
+                append_int(objects, g.extend);
+                objects += "\">";
             }
-            for (const ColorStop& stop : sh.gradient.stops) {
-                shd += "<ofd:Segment Position=\"" + fmt_num(stop.position) + "\"><ofd:Color Value=\"" +
-                       rgb_value(stop.color) + "\"/></ofd:Segment>";
+            for (const ColorStop& stop : g.stops) {
+                objects += "<ofd:Segment Position=\"";
+                append_num(objects, stop.position);
+                objects += "\"><ofd:Color Value=\"";
+                append_rgb(objects, stop.color);
+                objects += "\"/></ofd:Segment>";
             }
-            shd += sh.gradient.radial ? "</ofd:RadialShd>" : "</ofd:AxialShd>";
-            std::string obj = "<ofd:PathObject ID=\"" + std::to_string(id) + "\" Boundary=\"0 0 " +
-                              fmt_num(pw) + " " + fmt_num(ph) + "\" Stroke=\"false\" Fill=\"true\" Rule=\"NonZero\" Alpha=\"" +
-                              alpha_value(sh.alpha) + "\">";
-            obj += clips_xml(page, sh.clip_set, page_box);
-            obj += "<ofd:FillColor>" + shd + "</ofd:FillColor>";
-            obj += "<ofd:AbbreviatedData>M 0 0 L " + fmt_num(pw) + " 0 L " + fmt_num(pw) + " " + fmt_num(ph) +
-                   " L 0 " + fmt_num(ph) + " C</ofd:AbbreviatedData></ofd:PathObject>";
-            objects += obj;
+            objects += g.radial ? "</ofd:RadialShd>" : "</ofd:AxialShd>";
+            objects += "</ofd:FillColor><ofd:AbbreviatedData>M 0 0 L ";
+            append_num(objects, pw);
+            objects += " 0 L ";
+            append_num(objects, pw);
+            objects.push_back(' ');
+            append_num(objects, ph);
+            objects += " L 0 ";
+            append_num(objects, ph);
+            objects += " C</ofd:AbbreviatedData></ofd:PathObject>";
         }
     }
 
-    return std::string(kXmlHead) + "<ofd:Page " + kOfdNs + "><ofd:Area><ofd:PhysicalBox>0 0 " + fmt_num(pw) +
-           " " + fmt_num(ph) + "</ofd:PhysicalBox></ofd:Area><ofd:Content><ofd:Layer ID=\"" +
-           std::to_string(layer_id) + "\" Type=\"Body\">" + objects + "</ofd:Layer></ofd:Content></ofd:Page>";
+    std::string out;
+    out.reserve(objects.size() + 256u);
+    out += kXmlHead;
+    out += "<ofd:Page ";
+    out += kOfdNs;
+    out += "><ofd:Area><ofd:PhysicalBox>0 0 ";
+    append_num(out, pw);
+    out.push_back(' ');
+    append_num(out, ph);
+    out += "</ofd:PhysicalBox></ofd:Area><ofd:Content><ofd:Layer ID=\"";
+    append_int(out, layer_id);
+    out += "\" Type=\"Body\">";
+    out += objects;
+    out += "</ofd:Layer></ofd:Content></ofd:Page>";
+    return out;
 }
 
 void Builder::add_page(const PageIR& page)
@@ -1936,8 +2304,7 @@ WriteResult build_zip_for_testing(const std::vector<ZipInputEntry>& entries, con
 bool preflight_page(const model::PageIR& page, std::string& error)
 {
     try {
-        Builder builder(nullptr, {}, nullptr);
-        builder.check_page(page);
+        validate_page_for_write(page);
         return true;
     }
     catch (const std::bad_alloc&) {

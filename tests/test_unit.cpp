@@ -1,3 +1,4 @@
+#include "capture_png.h"
 #include "model.h"
 #include "ofd_writer.h"
 #include "ofd_writer_internal.h"
@@ -1891,6 +1892,90 @@ int main()
 
         fs::remove_all(work, ec);
         CHECK(!ec);
+    }
+
+    // D-56：1-bit 灰度 PNG 编码器（纯 C++/zlib，不依赖 MuPDF）。
+    {
+        using namespace ofdium::engine::detail;
+        auto read_be32 = [](const uint8_t* p) -> uint32_t {
+            return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                   (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+        };
+        auto parse_png = [&](const std::vector<uint8_t>& png, uint32_t& w, uint32_t& h, std::vector<uint8_t>& idat) {
+            static const uint8_t sig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+            if (png.size() < 8 || std::memcmp(png.data(), sig, 8) != 0) return false;
+            size_t pos = 8;
+            bool saw_ihdr = false, saw_iend = false;
+            while (pos + 12 <= png.size()) {
+                const uint32_t len = read_be32(png.data() + pos);
+                if (len > png.size() - pos - 12) return false;
+                const uint8_t* type = png.data() + pos + 4;
+                const uint8_t* data = png.data() + pos + 8;
+                const uint32_t crc = read_be32(data + len);
+                const uLong expect = ::crc32(::crc32(0L, Z_NULL, 0), type, 4u + len);
+                if (crc != static_cast<uint32_t>(expect)) return false;
+                if (std::memcmp(type, "IHDR", 4) == 0) {
+                    if (len != 13) return false;
+                    w = read_be32(data);
+                    h = read_be32(data + 4);
+                    if (data[8] != 1 || data[9] != 0 || data[10] != 0 || data[11] != 0 || data[12] != 0) return false;
+                    saw_ihdr = true;
+                }
+                else if (std::memcmp(type, "IDAT", 4) == 0) {
+                    idat.insert(idat.end(), data, data + len);
+                }
+                else if (std::memcmp(type, "IEND", 4) == 0) {
+                    if (len != 0) return false;
+                    saw_iend = true;
+                }
+                pos += 12 + len;
+            }
+            return saw_ihdr && saw_iend && pos == png.size() && !idat.empty();
+        };
+        auto decode_raw = [](const std::vector<uint8_t>& idat, size_t raw_size, std::vector<uint8_t>& raw) {
+            raw.assign(raw_size, 0);
+            uLongf dest_len = static_cast<uLongf>(raw.size());
+            return ::uncompress(raw.data(), &dest_len, idat.data(), static_cast<uLong>(idat.size())) == Z_OK &&
+                   static_cast<size_t>(dest_len) == raw_size;
+        };
+
+        // 宽度 9（非 8 倍数），末字节高 1 位有效、其余填充位必须清零。
+        const uint8_t rows[4] = {0xAA, 0xFF, 0xD5, 0x80};
+        std::vector<uint8_t> png;
+        CHECK(encode_gray1_png(9, 2, rows, 2, false, png));
+        uint32_t pw = 0, ph = 0;
+        std::vector<uint8_t> idat;
+        CHECK(parse_png(png, pw, ph, idat));
+        CHECK(pw == 9 && ph == 2);
+        std::vector<uint8_t> raw;
+        CHECK(decode_raw(idat, 6, raw));
+        const std::vector<uint8_t> expect_raw = {0, 0xAA, 0x80, 0, 0xD5, 0x80};
+        CHECK(raw == expect_raw);
+
+        // 反色（index 0=白、1=黑）并再次验证填充位清零。
+        CHECK(encode_gray1_png(9, 2, rows, 2, true, png));
+        idat.clear();
+        CHECK(parse_png(png, pw, ph, idat));
+        CHECK(pw == 9 && ph == 2);
+        CHECK(decode_raw(idat, 6, raw));
+        const std::vector<uint8_t> expect_inv = {0, 0x55, 0x00, 0, 0x2A, 0x00};
+        CHECK(raw == expect_inv);
+
+        // 宽度为 8 的整数倍：全部 8 位置均有效，反色逐位取反。
+        const uint8_t row8[1] = {0xA5};
+        CHECK(encode_gray1_png(8, 1, row8, 1, true, png));
+        idat.clear();
+        CHECK(parse_png(png, pw, ph, idat));
+        CHECK(pw == 8 && ph == 1);
+        CHECK(decode_raw(idat, 2, raw));
+        CHECK(raw.size() == 2 && raw[0] == 0 && raw[1] == 0x5A);
+
+        // 非法参数显式失败且不产出字节。
+        CHECK(!encode_gray1_png(0, 1, row8, 1, false, png));
+        CHECK(png.empty());
+        CHECK(!encode_gray1_png(8, 0, row8, 1, false, png));
+        CHECK(!encode_gray1_png(8, 1, nullptr, 1, false, png));
+        CHECK(!encode_gray1_png(8, 1, row8, 2, false, png));
     }
 
     // D-55：OFD DocInfo CreatorVersion 使用公开头版本宏（单一来源，不硬编码版本号）。

@@ -87,6 +87,7 @@
 - 从图像回调获得 `fz_image`：记录宽高、位深、分量数、色彩空间、是否 image mask、是否带软蒙版。
 - **直通优先**：若该版本 MuPDF 公开接口可取得图像的原始压缩流（JPEG/JBIG2 等）且目标 OFD 编码策略允许，则直通写入资源，避免重编码损失；PoC 验证接口可用性。
 - **解码路径**：无法直通时用 MuPDF 解码为 pixmap，再编码为 PNG（无损，带 alpha）或 JPEG（仅对不透明照片类可选）；透明通道与软蒙版在解码时合成进 alpha。
+- **1-bit 黑白快路径（D-56/D-57/D-58）**：Flate/RAW 1bpc、无蒙版/Decode/色键、2 色纯黑白 Indexed（base 为 DeviceRGB/DeviceGray）或 DeviceGray 扫描图，以及 CCITTFaxDecode 的 DeviceGray 1bpc 扫描图，直接从压缩流读取打包位并编码为 1-bit 灰度 PNG；Flate `/Predictor 15` 且校验 zlib/行长度/行 filter 合法时直接把原始 Flate 字节复用为 PNG IDAT（反色调色板使用 1-bit 索引 PNG + PLTE），跳过解压与重压缩；仍记 `IMAGE_REENCODED`，不记 `COLOR_CONVERTED`。不满足条件或流尺寸不符时回退 D-56 重编码或通用路径。软蒙版采样按活跃蒙版预计算逆矩阵与 scissor 边界（`SoftMaskSampler`），主图已是 RGB/灰度且无 alpha 时复用解码 pixmap；烘焙结果按 MuPDF 反预乘公式直接写出 RGBA PNG 扫描线。
 - **色彩空间**：Gray / RGB / CMYK 尽量原样保留；ICC、Lab、Indexed、Separation 等按策略转换为 RGB 并记录 `COLOR_CONVERTED`。CMYK JPEG 的 Adobe 反转约定需专项验证。
 - **去重**：图像资源以“最终输出字节 + 格式”的哈希去重，避免同一 Logo/水印在多页重复嵌入。
 - **扫描件**：`fill_image` 覆盖整页且无复杂叠加时为纯图像页，直接走 `ImageObject`，不标记为回退。
